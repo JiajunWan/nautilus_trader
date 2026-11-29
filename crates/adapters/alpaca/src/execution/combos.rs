@@ -120,6 +120,39 @@ pub(super) fn claimed_parent(order: &BrokerOrder, cache: &Cache) -> Option<Combo
     })
 }
 
+/// Closing legs use the claimed strategy's positions when the engine books their fills.
+pub(super) fn validate_closing_leg_claims(
+    order: &BrokerOrder,
+    spread: InstrumentId,
+    account_id: AccountId,
+    cache: &Cache,
+) -> anyhow::Result<()> {
+    let owner = cache.external_order_claim(&spread);
+    for leg in order.legs.iter().flatten() {
+        match leg.position_intent.as_deref() {
+            Some("buy_to_open" | "sell_to_open") => continue,
+            Some("buy_to_close" | "sell_to_close") => (),
+            _ => anyhow::bail!(
+                "Alpaca open combo {} did not report the position intent of leg {}",
+                order.id,
+                leg.symbol,
+            ),
+        }
+        let instrument = instrument_id(&leg.symbol)?;
+        ensure!(
+            owner.is_some()
+                && cache.external_order_claim(&instrument) == owner
+                && cache
+                    .positions_open_refs(None, Some(&instrument), None, Some(&account_id), None)
+                    .iter()
+                    .all(|position| Some(position.strategy_id) == owner),
+            "Alpaca open combo {} cannot claim closing leg {instrument}: it must be claimed by the spread's strategy and have no open position owned by another strategy",
+            order.id,
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn cash_price(value: Decimal, side: OrderSide) -> Decimal {
     if side == OrderSide::Sell {
         -value

@@ -206,6 +206,12 @@ impl AlpacaExecutionClient {
             order.id,
             identity.instrument,
         );
+        combos::validate_closing_leg_claims(
+            order,
+            identity.instrument,
+            self.core.account_id,
+            &cache,
+        )?;
         Ok(Some(order.to_report_for(
             self.core.account_id,
             Some(client_id),

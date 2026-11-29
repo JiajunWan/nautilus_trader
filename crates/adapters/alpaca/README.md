@@ -402,7 +402,13 @@ The recovered order keeps its broker client ID and venue UUID. The strategy
 can cancel the parent or request a net limit change through the usual order
 methods. The adapter reads the parent once after registration to catch updates
 during startup, then follows private `trade_updates` and reconnect reconciliation.
-This adds no periodic polling. Parents outside this scope or with ambiguous
+This adds no periodic polling. Alpaca must report each leg's opening or closing
+intent. With Alpaca's NETTING OMS, the strategy must explicitly claim each
+closing leg instrument. Any open position on that leg in the account must
+belong to the same strategy. An unresolved leg intent or claim fails
+reconciliation with the parent and leg identifiers.
+
+Parents outside this scope or with ambiguous
 ownership stay unmanaged. Broker positions still report the individual legs.
 
 To verify a dedicated working Paper vertical from an empty node, run the

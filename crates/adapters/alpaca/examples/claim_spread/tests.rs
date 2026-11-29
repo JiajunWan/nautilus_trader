@@ -45,7 +45,7 @@ const SHORT: &str = "SPY261218C00655000";
 const CLIENT: &str = "MANUAL-PARENT";
 const VENUE: &str = "167f185b-7880-44dd-a04e-1bd276794782";
 
-fn parent(status: &str) -> Value {
+fn parent(status: &str, closing: bool) -> Value {
     let t = get_atomic_clock_realtime().get_time_ns().to_rfc3339();
     let filled = status == "filled";
     let leg = |symbol, side, intent, price| {
@@ -57,9 +57,13 @@ fn parent(status: &str) -> Value {
         })
     };
     json!({"id":VENUE,"client_order_id":CLIENT,"symbol":null,"side":null,"asset_class":null,"order_class":"mleg",
-        "qty":"1","type":"limit","time_in_force":"day","limit_price":"0.45","status":status,
-        "filled_qty":if filled {"1"} else {"0"},"filled_avg_price":filled.then_some("0.40"),"filled_at":filled.then_some(&t),
-        "created_at":t,"legs":[leg(SHORT,"sell","sell_to_open","1.40"),leg(LONG,"buy","buy_to_open","1.80")]})
+    "qty":"1","type":"limit","time_in_force":"day","limit_price":if closing {"-0.45"} else {"0.45"},"status":status,
+    "filled_qty":if filled {"1"} else {"0"},"filled_avg_price":filled.then_some(if closing {"-0.40"} else {"0.40"}),"filled_at":filled.then_some(&t),
+    "created_at":t,"legs":if closing {
+        [leg(SHORT,"buy","buy_to_close","1.40"),leg(LONG,"sell","sell_to_close","1.80")]
+    } else {
+        [leg(SHORT,"sell","sell_to_open","1.40"),leg(LONG,"buy","buy_to_open","1.80")]
+    }})
 }
 
 async fn contract(Path(symbol): Path<String>) -> Json<Value> {
@@ -102,6 +106,8 @@ enum Outcome {
     ReconnectFill,
     RegistrationFill,
     MissingDefinition,
+    ClosingWithLegClaims,
+    ClosingWithoutLegClaims,
 }
 
 #[rstest]
@@ -110,10 +116,17 @@ enum Outcome {
 #[case::fill_during_disconnect(Outcome::ReconnectFill)]
 #[case::fill_before_stream_tracking(Outcome::RegistrationFill)]
 #[case::missing_leg_definition(Outcome::MissingDefinition)]
+#[case::closing_with_leg_claims(Outcome::ClosingWithLegClaims)]
+#[case::closing_without_leg_claims(Outcome::ClosingWithoutLegClaims)]
 #[tokio::test]
 async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
     let fills = !matches!(outcome, Outcome::Cancel);
     let missing_definition = matches!(outcome, Outcome::MissingDefinition);
+    let closing = matches!(
+        outcome,
+        Outcome::ClosingWithLegClaims | Outcome::ClosingWithoutLegClaims
+    );
+    let missing_leg_claim = matches!(outcome, Outcome::ClosingWithoutLegClaims);
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cfg = AlpacaExecutionClientConfig::builder()
@@ -144,7 +157,12 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
             "/v2/account/activities/FILL",
             get(|| async { Json(json!([])) }),
         )
-        .route("/v2/positions", get(|| async { Json(json!([])) }))
+        .route("/v2/positions", get(move || async move {
+            Json(if closing {json!([
+                {"asset_class":"us_option","symbol":LONG,"qty":"1","side":"long","avg_entry_price":"1.90"},
+                {"asset_class":"us_option","symbol":SHORT,"qty":"-1","side":"short","avg_entry_price":"1.35"}
+            ])} else {json!([])})
+        }))
         .route(
             "/v2/options/contracts/{symbol}",
             get(move |path: Path<String>| async move {
@@ -165,7 +183,7 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
                     if filled && q["status"] == "open" {
                         return Json(json!([]));
                     }
-                    let mut p = parent(if filled { "filled" } else { "new" });
+                    let mut p = parent(if filled { "filled" } else { "new" }, closing);
                     if q.get("nested").map(String::as_str) == Some("true") {
                         assert_eq!(q["status"], "open");
                     } else {
@@ -193,6 +211,7 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
                         } else {
                             "new"
                         },
+                        closing,
                     );
                     if during_registration && reads == 0 {
                         p["legs"] = Value::Null;
@@ -211,11 +230,20 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
     let short = InstrumentId::from(format!("{SHORT}.ALPACA").as_str());
     let spread = new_generic_spread_id(&[(long, 1), (short, -1)]).unwrap();
     let mut node = build_node(cfg, spread, CLIENT.into(), VENUE.into()).unwrap();
+    if closing {
+        let legs: &[_] = if missing_leg_claim {
+            &[short]
+        } else {
+            &[long, short]
+        };
+        node.register_external_order_claims(StrategyId::from("CLAIM-001"), legs)
+            .unwrap();
+    }
     let cache = node.kernel().cache();
     assert!(cache.borrow().order(&CLIENT.into()).is_none());
     let broker = async {
         let mut socket = authenticate(&ws).await;
-        if missing_definition {
+        if missing_definition || missing_leg_claim {
             return socket;
         }
         assert_eq!(cancels.recv().await.unwrap(), VENUE);
@@ -229,7 +257,7 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
             return socket;
         }
         let event = if fills { "fill" } else { "canceled" };
-        let p = parent(if fills { "filled" } else { "canceled" });
+        let p = parent(if fills { "filled" } else { "canceled" }, closing);
         let frame = json!({"stream":"trade_updates","data":{"event":event,"timestamp":p["created_at"],"order":p}});
         for _ in 0..2 {
             socket.send(Message::text(frame.to_string())).await.unwrap();
@@ -241,11 +269,16 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
     })
     .await
     .unwrap();
-    if missing_definition {
+    if missing_definition || missing_leg_claim {
         let error = format!("{:#}", order.unwrap_err());
         assert!(error.contains(VENUE), "{error}");
         assert!(error.contains(LONG), "{error}");
-        assert!(error.contains("spread definition"), "{error}");
+        let message = if missing_definition {
+            "spread definition"
+        } else {
+            "cannot claim closing leg"
+        };
+        assert!(error.contains(message), "{error}");
         assert!(cache.borrow().order(&CLIENT.into()).is_none());
         assert!(cancels.try_recv().is_err());
         assert_eq!(posts.load(Ordering::SeqCst), 0);
@@ -254,7 +287,15 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
     }
     let order = order.unwrap();
     assert_eq!(order.instrument_id(), spread);
-    assert_eq!(order.order_side(), OrderSide::Buy);
+    assert_eq!(
+        order.order_side(),
+        if closing {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        }
+    );
+    assert_eq!(order.is_reduce_only(), closing);
     assert_eq!(order.strategy_id(), StrategyId::from("CLAIM-001"));
     assert_eq!(
         order.status(),
@@ -268,7 +309,7 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
     let cache = cache.borrow();
     for (leg, side) in [(long, OrderSide::Buy), (short, OrderSide::Sell)] {
         let positions = cache.positions_open(None, Some(&leg), None, None, None);
-        assert_eq!(positions.len(), usize::from(fills));
+        assert_eq!(positions.len(), usize::from(fills && !closing));
         if let Some(position) = positions.first() {
             assert_eq!(position.entry, side);
             assert_eq!(position.quantity, Quantity::from(1));
