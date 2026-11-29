@@ -100,6 +100,15 @@ impl fmt::Debug for AlpacaHttpClient {
 }
 
 impl AlpacaHttpClient {
+    pub(crate) fn for_market_data(config: &AlpacaDataClientConfig) -> anyhow::Result<Self> {
+        Self::new(
+            config.market_http_url(),
+            &config.market_credentials()?,
+            config.http_timeout_secs,
+            config.proxy_url.as_ref().map(SecretString::expose_secret),
+        )
+    }
+
     pub(crate) fn for_execution(config: &AlpacaExecutionClientConfig) -> anyhow::Result<Self> {
         Self::new(
             config.trading_http_url(),

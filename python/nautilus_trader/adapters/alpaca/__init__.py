@@ -30,9 +30,12 @@ __all__ = [
     "AlpacaExecutionClientConfig",
     "AlpacaExecutionClientFactory",
     "AlpacaOptionFeed",
+    "AlpacaOptionSnapshot",
     "AlpacaOvernightFeed",
     "AlpacaStockFeed",
     "request_option_catalog",
+    "request_option_chain_snapshot",
+    "request_option_snapshots",
 ]
 
 fixup_module_names(globals(), __name__)

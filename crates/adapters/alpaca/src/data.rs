@@ -98,13 +98,7 @@ impl AlpacaDataClient {
     /// Returns an error if Alpaca credentials or HTTP transport cannot be configured.
     pub fn new(client_id: ClientId, config: &AlpacaDataClientConfig) -> anyhow::Result<Self> {
         let trading = AlpacaHttpClient::for_trading_data(config)?;
-        let market_credentials = config.market_credentials()?;
-        let market = AlpacaHttpClient::new(
-            config.market_http_url(),
-            &market_credentials,
-            config.http_timeout_secs,
-            config.proxy_url.as_ref().map(SecretString::expose_secret),
-        )?;
+        let market = AlpacaHttpClient::for_market_data(config)?;
         Ok(Self {
             client_id,
             config: config.clone(),
@@ -773,7 +767,7 @@ async fn trade_history(
                     option_history::<HistoricalOptionTrade>(http, id, HistoryKind::Trades, spec)
                         .await?
                         .iter()
-                        .map(|row| row.tick(id))
+                        .map(|row| row.tick(id, None))
                         .collect()
                 }
             }

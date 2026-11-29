@@ -70,6 +70,45 @@ fn py_request_option_catalog<'py>(
     })
 }
 
+/// Fetches one to 100 OCC contracts in a single snapshot query (including spread legs).
+#[pyfunction(name = "request_option_snapshots")]
+#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.alpaca")]
+#[gen_stub(override_return_type(type_repr = "typing.Awaitable[dict[str, AlpacaOptionSnapshot]]", imports = ("typing",)))]
+fn py_request_option_snapshots<'py>(
+    py: Python<'py>,
+    config: AlpacaDataClientConfig,
+    symbols: Vec<String>,
+) -> PyResult<Bound<'py, PyAny>> {
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::request_option_snapshots(&config, &symbols)
+            .await
+            .map_err(|err| to_pyruntime_err(format!("{err:#}")))
+    })
+}
+
+/// Fetches every page of one underlying, optionally filtered by exact OCC root and ISO expiry.
+#[pyfunction(name = "request_option_chain_snapshot", signature = (config, underlying, root=None, expiration_date=None))]
+#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.alpaca")]
+#[gen_stub(override_return_type(type_repr = "typing.Awaitable[dict[str, AlpacaOptionSnapshot]]", imports = ("typing",)))]
+fn py_request_option_chain_snapshot<'py>(
+    py: Python<'py>,
+    config: AlpacaDataClientConfig,
+    underlying: String,
+    root: Option<String>,
+    expiration_date: Option<String>,
+) -> PyResult<Bound<'py, PyAny>> {
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::request_option_chain_snapshot(
+            &config,
+            &underlying,
+            root.as_deref(),
+            expiration_date.as_deref(),
+        )
+        .await
+        .map_err(|err| to_pyruntime_err(format!("{err:#}")))
+    })
+}
+
 /// Exposed through `nautilus_trader.adapters.alpaca`.
 ///
 /// # Errors
@@ -81,6 +120,9 @@ pub fn alpaca(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(stringify!(ALPACA_CLIENT_ID), *ALPACA_CLIENT_ID)?;
     m.add(stringify!(ALPACA_VENUE), *ALPACA_VENUE)?;
     m.add_function(wrap_pyfunction!(py_request_option_catalog, m)?)?;
+    m.add_function(wrap_pyfunction!(py_request_option_snapshots, m)?)?;
+    m.add_function(wrap_pyfunction!(py_request_option_chain_snapshot, m)?)?;
+    m.add_class::<crate::AlpacaOptionSnapshot>()?;
     m.add_class::<AlpacaEnvironment>()?;
     m.add_class::<AlpacaStockFeed>()?;
     m.add_class::<AlpacaOvernightFeed>()?;

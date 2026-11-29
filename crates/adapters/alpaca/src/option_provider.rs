@@ -554,7 +554,7 @@ pub(crate) async fn physical_delivery(
 
 // Preserve legacy requests such as option_underlying=SPXW. New callers can always
 // request an exact (underlying, root) pair, including roots absent from this registry.
-fn underlying_and_root(symbol: &str) -> (&str, Option<&str>) {
+pub(crate) fn underlying_and_root(symbol: &str) -> (&str, Option<&str>) {
     for product in INDEX_PRODUCTS {
         if product.symbol != symbol && product.series.iter().any(|series| series.root == symbol) {
             return (product.symbol, Some(symbol));

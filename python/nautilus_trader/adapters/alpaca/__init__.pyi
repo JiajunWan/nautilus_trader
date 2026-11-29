@@ -16,9 +16,12 @@ __all__ = [
     "AlpacaExecutionClientConfig",
     "AlpacaExecutionClientFactory",
     "AlpacaOptionFeed",
+    "AlpacaOptionSnapshot",
     "AlpacaOvernightFeed",
     "AlpacaStockFeed",
     "request_option_catalog",
+    "request_option_chain_snapshot",
+    "request_option_snapshots",
 ]
 
 ALPACA: str
@@ -107,6 +110,21 @@ class AlpacaExecutionClientFactory:
     def name(self) -> str: ...
 
 @typing.final
+class AlpacaOptionSnapshot:
+    @property
+    def feed(self) -> AlpacaOptionFeed: ...
+    @property
+    def observed_ns(self) -> int: ...
+    @property
+    def quote(self) -> model.QuoteTick | None: ...
+    @property
+    def trade(self) -> model.TradeTick | None: ...
+    @property
+    def implied_volatility(self) -> float | None: ...
+    @property
+    def greeks(self) -> model.OptionGreeks | None: ...
+
+@typing.final
 class AlpacaEnvironment(enum.Enum):
     PAPER = ...
     LIVE = ...
@@ -133,3 +151,12 @@ def request_option_catalog(
     expiration_date_gte: str | None = None,
     expiration_date_lte: str | None = None,
 ) -> typing.Awaitable[list[dict[str, typing.Any]]]: ...
+def request_option_chain_snapshot(
+    config: AlpacaDataClientConfig,
+    underlying: str,
+    root: str | None = None,
+    expiration_date: str | None = None,
+) -> typing.Awaitable[dict[str, AlpacaOptionSnapshot]]: ...
+def request_option_snapshots(
+    config: AlpacaDataClientConfig, symbols: typing.Sequence[str]
+) -> typing.Awaitable[dict[str, AlpacaOptionSnapshot]]: ...

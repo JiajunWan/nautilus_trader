@@ -161,6 +161,46 @@ cargo run -p nautilus-alpaca --features examples --example alpaca-option-data --
 See [Alpaca Index Options](https://docs.alpaca.markets/us/docs/index-options)
 and [real-time option data](https://docs.alpaca.markets/us/docs/real-time-option-data).
 
+### On-demand option snapshots
+
+Use the Market Data REST snapshot to select contracts by delta or IV. Both
+async calls return a dictionary keyed by full OCC symbol. A chain request
+follows all pages and accepts an exact expiry and root. A contract request
+accepts one to 100 OCC symbols, including the legs of a spread.
+
+```python
+from nautilus_trader.adapters.alpaca import (
+    AlpacaDataClientConfig,
+    request_option_chain_snapshot,
+    request_option_snapshots,
+)
+
+config = AlpacaDataClientConfig()
+chain = await request_option_chain_snapshot(config, "SPXW", expiration_date="2026-12-04")
+selected = [s for s, row in chain.items() if row.greeks and 0.25 <= row.greeks.delta <= 0.35]
+if selected:
+    contract = await request_option_snapshots(config, selected[:1])
+```
+
+The default snapshot feed is OPRA. Set `option_feed=AlpacaOptionFeed.INDICATIVE`
+for indicative data. Each observation identifies the requested feed. Trades
+and quotes retain their source timestamps. Alpaca supplies no calculation
+timestamp for its model Greeks, so both `OptionGreeks` timestamps use the page
+receipt time (`observed_ns`). A chain can span multiple observation times.
+Check `implied_volatility` independently of `greeks`. IV uses fractional units,
+and a missing sensitivity makes the five-value `OptionGreeks` unavailable.
+Alpaca documents missing Greeks on same-day expirations and when quotes or model inputs are unavailable.
+An omitted contract has no entry. For spreads, the response contains each
+leg's own sensitivities. Calls run only when requested.
+[Alpaca Market Data FAQ](https://docs.alpaca.markets/us/docs/market-data-faq#why-are-greeks--implied-volatility-missing-for-some-contract-symbols)
+
+The read-only Paper example prints JSON for either query:
+
+```sh
+cargo run -p nautilus-alpaca --example alpaca-option-snapshots -- --chain SPY 2026-12-04
+cargo run -p nautilus-alpaca --example alpaca-option-snapshots -- --contracts SPY261204C00700000
+```
+
 ## Orders
 
 The adapter handles whole-share orders. Ordinary market and limit orders

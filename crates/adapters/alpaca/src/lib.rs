@@ -25,8 +25,12 @@ pub use http::request_option_catalog;
 mod market_data;
 mod market_stream;
 mod option_provider;
+mod option_snapshot;
 mod option_spread;
 pub use option_provider::OptionCatalogEntry;
+pub use option_snapshot::{
+    AlpacaOptionSnapshot, request_option_chain_snapshot, request_option_snapshots,
+};
 pub(crate) mod provider;
 #[cfg(feature = "python")]
 pub mod python;

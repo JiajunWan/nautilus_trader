@@ -249,7 +249,11 @@ pub(crate) struct HistoricalOptionTrade {
 }
 
 impl HistoricalOptionTrade {
-    pub(crate) fn tick(&self, id: InstrumentId) -> anyhow::Result<TradeTick> {
+    pub(crate) fn tick(
+        &self,
+        id: InstrumentId,
+        ts_init: Option<UnixNanos>,
+    ) -> anyhow::Result<TradeTick> {
         let ts_event = iso8601_to_unix_nanos(&self.time)?;
         let price = self.price.normalize();
         TradeTick::new_checked(
@@ -266,7 +270,7 @@ impl HistoricalOptionTrade {
                 &self.condition,
             )?,
             ts_event,
-            ts_event,
+            ts_init.unwrap_or(ts_event),
         )
     }
 }
