@@ -204,6 +204,34 @@ pub(super) async fn snapshot(
 }
 
 impl Snapshot {
+    /// Bracket the position read with observations of working combo parents. If a
+    /// parent stops working in that interval, read its resulting leg positions again.
+    pub(super) async fn positions_and_open_parents(
+        &self,
+        http: &AlpacaHttpClient,
+    ) -> anyhow::Result<(Vec<reports::Position>, Vec<BrokerOrder>)> {
+        let mut previous: HashSet<_> = self
+            .orders
+            .values()
+            .filter(|p| p.is_working_combo())
+            .map(|p| p.id.clone())
+            .collect();
+        for _ in 0..3 {
+            let positions = reports::positions(http).await?;
+            let parents = reports::open_combo_parents(http).await?;
+            let current = parents
+                .iter()
+                .filter(|p| p.is_working_combo())
+                .map(|p| p.id.clone())
+                .collect();
+            if previous.is_subset(&current) {
+                return Ok((positions, parents));
+            }
+            previous = current;
+        }
+        anyhow::bail!("Alpaca working combo parents changed during each position snapshot")
+    }
+
     pub(super) fn resolve_groups(
         &mut self,
         state: &mut OrderState,
@@ -304,6 +332,62 @@ mod tests {
 
     use super::*;
     use crate::config::AlpacaDataClientConfig;
+
+    #[tokio::test]
+    async fn picks_up_leg_exposure_if_parent_fills_during_position_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axum::{Json, Router, routing::get};
+
+        let open_parent = serde_json::from_value(json!({
+            "id":"parent","client_order_id":"manual","order_class":"mleg","type":"limit",
+            "qty":"1","filled_qty":"0","limit_price":"1","status":"new",
+            "time_in_force":"day","created_at":"2026-11-18T18:00:00Z",
+        }))
+        .unwrap();
+        let snapshot = Snapshot {
+            orders: BTreeMap::from([("parent".into(), open_parent)]),
+            activities: vec![],
+            probed_orders: HashMap::new(),
+            complete: true,
+        };
+        let filled = Arc::new(AtomicBool::new(false));
+        let positions_read = filled.clone();
+        let app=Router::new()
+            .route("/v2/positions",get(move || {
+                let updated = positions_read.load(Ordering::SeqCst);
+                async move {Json(if updated {json!([
+                    {"asset_class":"us_option","symbol":"SPY261218C00650000","qty":"1","side":"long","avg_entry_price":"1.80"},
+                    {"asset_class":"us_option","symbol":"SPY261218C00655000","qty":"1","side":"short","avg_entry_price":"1.40"}
+                ])}else{json!([])})}
+            }))
+            .route("/v2/orders",get(move || {
+                filled.store(true,Ordering::SeqCst);
+                async {Json(json!([]))}
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = AlpacaDataClientConfig::builder()
+            .api_key("fixture".into())
+            .api_secret("fixture".into())
+            .base_url_http_trading(format!("http://{}", listener.local_addr().unwrap()))
+            .build();
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let (positions, parents) = snapshot
+            .positions_and_open_parents(&AlpacaHttpClient::for_trading_data(&config).unwrap())
+            .await
+            .unwrap();
+        assert!(parents.is_empty());
+        assert_eq!(positions.len(), 2);
+        assert_eq!(
+            positions[0].signed_qty().unwrap(),
+            rust_decimal::Decimal::ONE
+        );
+        assert_eq!(
+            positions[1].signed_qty().unwrap(),
+            -rust_decimal::Decimal::ONE
+        );
+        server.abort();
+    }
 
     #[tokio::test]
     async fn reconciles_independent_active_order_lookups_concurrently() {

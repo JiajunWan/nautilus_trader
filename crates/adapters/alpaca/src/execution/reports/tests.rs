@@ -24,7 +24,7 @@ use nautilus_live::testing::ExecutionHarness;
 use nautilus_model::{
     enums::{OrderStatus, OrderType},
     identifiers::{ClientId, TraderId},
-    orders::OrderTestBuilder,
+    orders::{Order, OrderTestBuilder},
 };
 use rstest::rstest;
 use serde_json::{Value, json};

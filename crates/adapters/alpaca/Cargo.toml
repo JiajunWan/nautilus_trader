@@ -94,3 +94,8 @@ path = "examples/option_lifecycle.rs"
 [[example]]
 name = "alpaca-option-snapshots"
 path = "examples/option_snapshots.rs"
+
+[[example]]
+name = "alpaca-paper-claim-spread"
+path = "examples/claim_spread.rs"
+required-features = ["examples"]

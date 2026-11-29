@@ -112,6 +112,127 @@ fn response(id: &str, status: &str, [long, short]: [&str; 2]) -> Value {
     })
 }
 
+fn spread_claims(ids: &[InstrumentId]) -> Cache {
+    let mut cache = Cache::default();
+    cache
+        .set_external_order_claims("OWNER-001".into(), ids)
+        .unwrap();
+    cache
+}
+
+#[rstest]
+#[case("COMBO-OPEN", OrderSide::Buy, false)]
+#[case("COMBO-CLOSE", OrderSide::Sell, true)]
+fn claims_exact_signed_ratio_in_either_leg_order(
+    #[case] client: &str,
+    #[case] side: OrderSide,
+    #[case] closing: bool,
+) {
+    let mut p = response(client, "new", INDEX_LEGS);
+    p["legs"][1]["qty"] = json!("2");
+    p["legs"][1]["ratio_qty"] = Value::Null;
+    p["legs"].as_array_mut().unwrap().reverse();
+    let ids = INDEX_LEGS.map(|symbol| crate::provider::instrument_id(symbol).unwrap());
+    let spread = new_generic_spread_id(&[(ids[0], 1), (ids[1], -2)]).unwrap();
+    let broker: BrokerOrder = serde_json::from_value(p).unwrap();
+    let identity = combos::claimed_parent(&broker, &spread_claims(&[spread])).unwrap();
+    assert_eq!(identity.instrument, spread);
+    assert_eq!(identity.side, side);
+    assert_eq!(identity.reduce_only, closing);
+    let report = broker
+        .to_report_for(
+            "ALPACA-001".into(),
+            Some(client.into()),
+            0.into(),
+            Some(identity),
+        )
+        .unwrap();
+    assert_eq!(
+        report.price,
+        Some(Price::from(if closing { "1.25" } else { "1.95" }))
+    );
+    let inverse = new_generic_spread_id(&[(ids[0], -1), (ids[1], 2)]).unwrap();
+    for claims in [vec![], vec![ids[0]], vec![spread, inverse]] {
+        assert!(combos::claimed_parent(&broker, &spread_claims(&claims)).is_none());
+    }
+}
+
+#[rstest]
+#[case(3)]
+#[case(4)]
+fn claims_butterfly_and_condor_by_all_legs(#[case] count: usize) {
+    let mut parent = response("COMBO-OPEN", "new", INDEX_LEGS);
+    let legs = parent["legs"].as_array_mut().unwrap();
+    for (symbol, side) in [
+        ("SPXW261120C07405000", "sell"),
+        ("SPXW261120C07410000", "buy"),
+    ]
+    .into_iter()
+    .take(count - 2)
+    {
+        let mut leg = legs[0].clone();
+        leg["id"] = json!(symbol);
+        leg["symbol"] = json!(symbol);
+        leg["side"] = json!(side);
+        leg["position_intent"] = Value::Null;
+        legs.push(leg);
+    }
+    if count == 3 {
+        legs[1]["qty"] = json!("2");
+        legs[1]["ratio_qty"] = json!("2");
+        legs[2]["side"] = json!("buy");
+    }
+    let ratios = legs
+        .iter()
+        .map(|leg| {
+            let magnitude: i64 = leg["qty"].as_str().unwrap().parse().unwrap();
+            (
+                crate::provider::instrument_id(leg["symbol"].as_str().unwrap()).unwrap(),
+                if leg["side"] == "buy" {
+                    magnitude
+                } else {
+                    -magnitude
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let spread = new_generic_spread_id(&ratios).unwrap();
+    let other = new_generic_spread_id(&ratios[..2]).unwrap();
+    let order = serde_json::from_value(parent).unwrap();
+    assert!(combos::claimed_parent(&order, &spread_claims(&[other])).is_none());
+    assert_eq!(
+        combos::claimed_parent(&order, &spread_claims(&[spread]))
+            .unwrap()
+            .instrument,
+        spread
+    );
+}
+
+#[rstest]
+#[case("/legs/1/symbol",json!(LONG))]
+#[case("/legs/1/id",json!("COMBO-OPEN-A"))]
+#[case("/legs/1/ratio_qty",json!("1.5"))]
+#[case("/legs/0/qty",json!("2"))]
+#[case("/legs/0/position_intent",json!("sell_to_open"))]
+#[case("/legs", Value::Null)]
+#[case("/qty",json!("2"))]
+#[case("/filled_qty",json!("1"))]
+#[case("/status",json!("pending_replace"))]
+#[case("/type",json!("market"))]
+fn skips_unsupported_or_inconsistent_parent(#[case] pointer: &str, #[case] value: Value) {
+    let mut p = response("COMBO-OPEN", "accepted", INDEX_LEGS);
+    *p.pointer_mut(pointer).unwrap() = value;
+    let ids = INDEX_LEGS.map(|symbol| crate::provider::instrument_id(symbol).unwrap());
+    let spread = new_generic_spread_id(&[(ids[0], 1), (ids[1], -1)]).unwrap();
+    assert!(
+        combos::claimed_parent(
+            &serde_json::from_value(p).unwrap(),
+            &spread_claims(&[spread])
+        )
+        .is_none()
+    );
+}
+
 fn update(order: &Value, event: &str) -> Message {
     Message::Text(
         json!({

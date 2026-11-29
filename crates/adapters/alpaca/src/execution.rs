@@ -184,6 +184,82 @@ impl AlpacaExecutionClient {
         })
     }
 
+    fn external_combo_report(
+        &self,
+        order: &BrokerOrder,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<Option<OrderStatusReport>> {
+        let cache = self.core.cache();
+        let Some(identity) = combos::claimed_parent(order, &cache) else {
+            return Ok(None);
+        };
+        // A configured claim alone does not qualify the leg contracts.
+        if !matches!(
+            cache.instrument(&identity.instrument),
+            Some(InstrumentAny::OptionSpread(_))
+        ) {
+            return Ok(None);
+        }
+        let client_id = order.client_id()?;
+        if cache.order(&client_id).is_some() {
+            return Ok(None);
+        }
+        Ok(Some(order.to_report_for(
+            self.core.account_id,
+            Some(client_id),
+            ts_init,
+            Some(identity),
+        )?))
+    }
+
+    fn register_recovered_order(
+        &self,
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+        instrument_id: InstrumentId,
+        strategy_id: StrategyId,
+    ) -> anyhow::Result<()> {
+        let mut state = self.order_state()?;
+        state.bind_venue_id(venue_order_id, client_order_id);
+        if !option_spread::is_spread(instrument_id) || strategy_id.is_external() {
+            return Ok(());
+        }
+        let order = self.core.get_order(&client_order_id)?;
+        ensure!(
+            order.instrument_id() == instrument_id && order.strategy_id() == strategy_id,
+            "Alpaca external parent identity mismatch"
+        );
+        if order.is_closed()
+            || state
+                .working_order(client_order_id, venue_order_id)
+                .is_some()
+        {
+            return Ok(());
+        }
+        state.register(&order);
+        drop(state);
+        // An update can arrive after the startup snapshot but before the engine calls us.
+        let http = self.http.clone();
+        let orders = Arc::clone(&self.orders);
+        let emitter = self.emitter.clone();
+        self.spawn("register_external_combo", async move {
+            if let Some(parent) = reports::order(&http, None, Some(venue_order_id)).await? {
+                let ts =
+                    reports::timestamp(parent.updated_at.as_deref().unwrap_or(&parent.created_at))?;
+                apply_combo(&http, &orders, &emitter, &parent, ts, || true).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn has_spread_claims(&self) -> bool {
+        self.core
+            .cache()
+            .external_order_claim_instrument_ids(None)
+            .into_iter()
+            .any(|id| id.venue == *ALPACA && option_spread::is_spread(id))
+    }
+
     fn order_state(&self) -> anyhow::Result<MutexGuard<'_, OrderState>> {
         lock_state(&self.orders)
     }
@@ -403,13 +479,17 @@ impl ExecutionClient for AlpacaExecutionClient {
         &self,
         client_order_id: ClientOrderId,
         venue_order_id: VenueOrderId,
-        _instrument_id: InstrumentId,
-        _strategy_id: StrategyId,
+        instrument_id: InstrumentId,
+        strategy_id: StrategyId,
         _ts_init: UnixNanos,
     ) {
-        match self.order_state() {
-            Ok(mut state) => state.bind_venue_id(venue_order_id, client_order_id),
-            Err(e) => log::error!("Cannot register Alpaca external order {client_order_id}: {e}"),
+        if let Err(e) = self.register_recovered_order(
+            client_order_id,
+            venue_order_id,
+            instrument_id,
+            strategy_id,
+        ) {
+            log::error!("Cannot register Alpaca external order {client_order_id}: {e:#}");
         }
     }
 
@@ -794,7 +874,10 @@ impl ExecutionClient for AlpacaExecutionClient {
             state.remember_advanced_instructions(&order)?;
             state.confirm_replacement(&order, &self.emitter, report.ts_last)?;
         }
-        Ok(report)
+        match report {
+            Some(report) => Ok(Some(report)),
+            None => self.external_combo_report(&order, now()),
+        }
     }
 
     async fn generate_order_status_reports(
@@ -824,7 +907,11 @@ impl ExecutionClient for AlpacaExecutionClient {
             .into_iter()
             .filter(|order| order.replaced_by.is_none())
         {
-            if let Some(report) = state.order_report(&order, self.core.account_id, None, now())?
+            let report = match state.order_report(&order, self.core.account_id, None, now())? {
+                Some(report) => Some(report),
+                None => self.external_combo_report(&order, now())?,
+            };
+            if let Some(report) = report
                 && cmd
                     .instrument_id
                     .is_none_or(|id| id == report.instrument_id)
@@ -886,15 +973,24 @@ impl ExecutionClient for AlpacaExecutionClient {
             .transpose()?
             .map(|duration| ts_init.saturating_sub(duration));
         let mut snapshot = reconciliation::snapshot(&self.http, &self.orders, start, true).await?;
-        let positions = reports::positions(&self.http).await?;
+        let (positions, parents) = if self.has_spread_claims() {
+            snapshot.positions_and_open_parents(&self.http).await?
+        } else {
+            (reports::positions(&self.http).await?, Vec::new())
+        };
         let account_id = self.core.account_id;
         let mut status =
             ExecutionMassStatus::new(self.core.client_id, account_id, *ALPACA, ts_init, None);
-        let (orders, fills) = {
+        let (mut orders, fills) = {
             let mut state = self.order_state()?;
             snapshot.resolve_groups(&mut state, &self.emitter)?;
             snapshot.mass_reports(&mut state, account_id, start, ts_init)?
         };
+        for parent in &parents {
+            if let Some(report) = self.external_combo_report(parent, ts_init)? {
+                orders.push(report);
+            }
+        }
         status.set_report_window(start, start.is_some() && snapshot.complete);
         let mut positions = positions
             .into_iter()
@@ -980,6 +1076,50 @@ async fn lookup_order(
         .find(|leg| leg.id == venue.as_str())
         .with_context(|| format!("Alpaca group {root} did not return child {venue}"))?;
     Ok(Some(leg))
+}
+
+async fn apply_combo(
+    http: &AlpacaHttpClient,
+    state: &Mutex<OrderState>,
+    emitter: &ExecutionEventEmitter,
+    snapshot: &BrokerOrder,
+    ts_event: UnixNanos,
+    is_current: impl Fn() -> bool,
+) -> anyhow::Result<bool> {
+    let apply = |parent: &BrokerOrder| {
+        let mut state = lock_state(state)?;
+        if !is_current() {
+            return Ok(false);
+        }
+        state.handle_combo(parent, emitter, ts_event)?;
+        anyhow::Ok(true)
+    };
+    let result = apply(snapshot);
+    if result.is_ok() || snapshot.status != "filled" {
+        return result;
+    }
+    // Both the stream and a REST parent can show a fill before the final leg details.
+    let venue_id = snapshot.venue_id()?;
+    for attempt in 0..3 {
+        if attempt != 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if !is_current() {
+            return Ok(false);
+        }
+        let response = reports::exact_order(http, venue_id).await;
+        if !is_current() {
+            return Ok(false);
+        }
+        let order = response?;
+        if order.status == "filled" {
+            let result = apply(&order);
+            if result.is_ok() {
+                return result;
+            }
+        }
+    }
+    result
 }
 
 fn lock_state(state: &Mutex<OrderState>) -> anyhow::Result<MutexGuard<'_, OrderState>> {
@@ -1271,52 +1411,21 @@ impl StreamTask {
         Ok(Some(attempt))
     }
 
-    fn apply_combo_snapshot(
-        &self,
-        epoch: u64,
-        snapshot: &BrokerOrder,
-        ts_event: UnixNanos,
-    ) -> anyhow::Result<bool> {
-        let mut state = lock_state(&self.state)?;
-        if !self.is_current(epoch) {
-            return Ok(false);
-        }
-        state.handle_combo(snapshot, &self.emitter, ts_event)?;
-        Ok(true)
-    }
-
     async fn apply_combo(
         &self,
         epoch: u64,
         snapshot: &BrokerOrder,
         ts_event: UnixNanos,
     ) -> anyhow::Result<bool> {
-        let result = self.apply_combo_snapshot(epoch, snapshot, ts_event);
-        if result.is_ok() || snapshot.status != "filled" {
-            return result;
-        }
-        // The fill notification can precede the last leg snapshot on the parent
-        let venue_id = snapshot.venue_id()?;
-        for attempt in 0..3 {
-            if attempt != 0 {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            if !self.is_current(epoch) {
-                return Ok(false);
-            }
-            let response = reports::exact_order(&self.http, venue_id).await;
-            if !self.is_current(epoch) {
-                return Ok(false);
-            }
-            let order = response?;
-            if order.status == "filled" {
-                let result = self.apply_combo_snapshot(epoch, &order, ts_event);
-                if result.is_ok() {
-                    return result;
-                }
-            }
-        }
-        result
+        apply_combo(
+            &self.http,
+            &self.state,
+            &self.emitter,
+            snapshot,
+            ts_event,
+            || self.is_current(epoch),
+        )
+        .await
     }
 
     async fn reconcile(&self, epoch: u64, last_seen: UnixNanos) -> anyhow::Result<bool> {

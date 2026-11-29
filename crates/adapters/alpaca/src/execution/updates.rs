@@ -436,7 +436,12 @@ impl OrderState {
             return Ok(());
         }
         let combo = order.is_combo().then_some(&tracked.order);
-        let report = order.to_report_for(emitter.account_id(), Some(client_id), ts_event, combo)?;
+        let report = order.to_report_for(
+            emitter.account_id(),
+            Some(client_id),
+            ts_event,
+            combo.map(Into::into),
+        )?;
         tracked.set_venue_id(venue_id, &mut self.active);
         self.venue_client_ids.insert(venue_id, client_id);
         emitter.emit_order_updated(
@@ -513,9 +518,12 @@ impl OrderState {
             return Ok(None);
         }
         let client_id = client_id.or(Some(order.client_id()?));
-        Ok(Some(
-            order.to_report_for(account_id, client_id, ts_init, combo)?,
-        ))
+        Ok(Some(order.to_report_for(
+            account_id,
+            client_id,
+            ts_init,
+            combo.map(Into::into),
+        )?))
     }
 
     pub(super) fn handle_combo(

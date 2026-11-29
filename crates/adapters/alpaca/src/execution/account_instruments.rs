@@ -138,7 +138,7 @@ impl AlpacaExecutionClient {
                 {
                     insert_symbol(&order.symbol);
                 }
-                // Native combo reports require a known Nautilus parent order
+                // Include the definitions of locally tracked combo parents.
                 match self.order_state() {
                     Ok(state) => {
                         for order in orders
@@ -165,6 +165,14 @@ impl AlpacaExecutionClient {
             }
             Err(e) => log::warn!("Alpaca open order discovery timed out: {e}"),
         }
+        // A claimed spread needs its qualified definition before the engine can import the parent.
+        ids.extend(
+            self.core
+                .cache()
+                .external_order_claim_instrument_ids(None)
+                .into_iter()
+                .filter(|id| id.venue == *crate::common::ALPACA && option_spread::is_spread(*id)),
+        );
         ids
     }
 }

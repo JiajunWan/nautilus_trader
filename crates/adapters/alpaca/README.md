@@ -339,9 +339,8 @@ translates the Sell limit to Alpaca's signed cash-flow price of -0.35.
 
 The adapter submits one Alpaca `mleg` order and cancels it by parent UUID.
 It uses the parent net fill to update the combo order and the broker's leg
-fills to update the option positions. On reconciliation the adapter reports
-known parent orders from the local cache and reconciles positions by OCC
-symbol. Orders submitted outside Nautilus have no cached combo identity.
+fills to update the option positions. Startup reconciles leg positions by OCC symbol and can recover a working
+parent through a strategy's external order claim, as described below.
 Use `modify_order` on the parent to change its net limit. The adapter
 preserves leg ratios and the single-lot size. Alpaca may disable multi-leg
 replacement for an account. Spread quotes are unavailable. See [Alpaca multi-leg orders](https://docs.alpaca.markets/us/docs/options-level-3-trading)
@@ -391,12 +390,28 @@ the list from the `Strategy::external_order_instrument_ids` hook. Set
 `filter_unclaimed_external_orders` to omit orders without a strategy claim.
 Ownership of previously cached Nautilus orders is preserved.
 
-Reload the original Nautilus order cache to recover a native multi-leg parent
-after a restart. The parent uses the broker's net execution price and quantity.
-Startup recovers leg positions from the broker's position snapshots. Individual
-combo leg executions are not imported as independent orders. Without the
-original Nautilus combo identity, an external multi-leg parent is left
-unmanaged, while its exposure remains visible in the leg position snapshots.
+With an empty cache, claim the complete spread ID (for example,
+`external_order_instrument_ids=[spread_id]` for the vertical above).
+Alpaca records the direction and ratio of each leg. Exactly one orientation
+of the spread must have a strategy owner. A claim covers every eligible
+working parent for that spread in the account, including manually placed orders.
+
+Startup reads nested open option orders when there are spread claims. It can
+recover a one-lot, unfilled Limit DAY parent with two to four qualified legs.
+The recovered order keeps its broker client ID and venue UUID. The strategy
+can cancel the parent or request a net limit change through the usual order
+methods. The adapter reads the parent once after registration to catch updates
+during startup, then follows private `trade_updates` and reconnect reconciliation.
+This adds no periodic polling. Parents outside this scope or with ambiguous
+ownership stay unmanaged. Broker positions still report the individual legs.
+
+To verify a dedicated working Paper vertical from an empty node, run the
+following command with its original IDs and signed leg symbols. Once the
+strategy verifies ownership, it requests cancellation of that exact UUID.
+
+```bash
+cargo run --locked -p nautilus-alpaca --features examples --example alpaca-paper-claim-spread -- TEST_CLIENT_ID BROKER_UUID POSITIVE_LEG_OCC NEGATIVE_LEG_OCC
+```
 
 ## Account snapshots
 

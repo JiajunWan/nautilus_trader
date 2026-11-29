@@ -16,11 +16,12 @@
 //! Encodes native option combos and maps Alpaca parent/leg executions.
 
 use anyhow::{Context, ensure};
+use nautilus_common::cache::Cache;
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderType, TimeInForce},
     events::{OrderDeniedReason, OrderFilled},
-    identifiers::{AccountId, ClientOrderId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId, new_generic_spread_id},
     orders::{Order, OrderAny},
     reports::FillReport,
     types::{Currency, Money, Price, Quantity},
@@ -33,6 +34,91 @@ use super::{
     reports::{BrokerOrder, order_side, quantity, timestamp, trade_id},
 };
 use crate::{option_spread, provider::instrument_id};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ComboIdentity {
+    pub instrument: InstrumentId,
+    pub side: OrderSide,
+    pub reduce_only: bool,
+}
+
+impl From<&OrderAny> for ComboIdentity {
+    fn from(order: &OrderAny) -> Self {
+        Self {
+            instrument: order.instrument_id(),
+            side: order.order_side(),
+            reduce_only: order.is_reduce_only(),
+        }
+    }
+}
+
+/// Only working parents that can subsequently use the native one-lot execution path.
+/// Alpaca's leg sides describe the transaction. Either orientation can name the spread.
+pub(super) fn claimed_parent(order: &BrokerOrder, cache: &Cache) -> Option<ComboIdentity> {
+    if !order.is_working_combo()
+        || order.order_type != "limit"
+        || order.time_in_force != "day"
+        || order.qty != Some(Decimal::ONE)
+        || order.limit_price?.is_zero()
+    {
+        return None;
+    }
+    let legs = order.legs.as_deref()?;
+    if !(2..=4).contains(&legs.len()) {
+        return None;
+    }
+    let mut ratios = Vec::with_capacity(legs.len());
+    let mut reduce_only = true;
+    for (index, leg) in legs.iter().enumerate() {
+        let ratio = leg.ratio_qty.or(leg.qty)?;
+        let magnitude = i32::try_from(ratio).ok()?;
+        if magnitude <= 0
+            || ratio != Decimal::from(magnitude)
+            || leg.asset_class != "us_option"
+            || !crate::option_provider::is_option_symbol(&leg.symbol)
+            || leg.qty.is_some_and(|qty| qty != ratio)
+            || !leg.filled_qty.is_zero()
+            || leg.id.is_empty()
+            || leg.id == order.id
+            || legs[..index].iter().any(|other| other.id == leg.id)
+        {
+            return None;
+        }
+        let side = order_side(&leg.side).ok()?;
+        match (side, leg.position_intent.as_deref()) {
+            (OrderSide::Buy, Some("buy_to_close")) | (OrderSide::Sell, Some("sell_to_close")) => {}
+            (OrderSide::Buy, Some("buy_to_open"))
+            | (OrderSide::Sell, Some("sell_to_open"))
+            | (_, None) => reduce_only = false,
+            _ => return None,
+        }
+        let signed = if side == OrderSide::Buy {
+            magnitude
+        } else {
+            -magnitude
+        };
+        ratios.push((instrument_id(&leg.symbol).ok()?, i64::from(signed)));
+    }
+    let buy = new_generic_spread_id(&ratios).ok()?;
+    for (_, ratio) in &mut ratios {
+        *ratio = -*ratio;
+    }
+    let sell = new_generic_spread_id(&ratios).ok()?;
+    let (instrument, side) = match (
+        cache.external_order_claim(&buy),
+        cache.external_order_claim(&sell),
+    ) {
+        (Some(_), None) => (buy, OrderSide::Buy),
+        (None, Some(_)) => (sell, OrderSide::Sell),
+        _ => return None,
+    };
+    option_spread::legs(instrument).ok()?;
+    Some(ComboIdentity {
+        instrument,
+        side,
+        reduce_only,
+    })
+}
 
 pub(super) fn cash_price(value: Decimal, side: OrderSide) -> Decimal {
     if side == OrderSide::Sell {

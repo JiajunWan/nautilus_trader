@@ -25,7 +25,6 @@ use nautilus_model::{
     },
     events::AccountState,
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
-    orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
@@ -169,6 +168,7 @@ pub(super) struct BrokerOrder {
     pub order_type: String,
     pub time_in_force: String,
     pub qty: Option<Decimal>,
+    pub ratio_qty: Option<Decimal>,
     pub filled_qty: Decimal,
     pub filled_at: Option<String>,
     pub filled_avg_price: Option<Decimal>,
@@ -188,6 +188,16 @@ pub(super) struct BrokerOrder {
 impl BrokerOrder {
     pub(super) fn is_combo(&self) -> bool {
         self.order_class.as_deref() == Some("mleg") && self.symbol.is_empty()
+    }
+
+    pub(super) fn is_working_combo(&self) -> bool {
+        self.is_combo()
+            && self.replaced_by.is_none()
+            && matches!(
+                self.status.as_str(),
+                "new" | "accepted" | "accepted_for_bidding"
+            )
+            && self.filled_qty.is_zero()
     }
 
     pub(super) fn confirms_replacement(&self) -> bool {
@@ -236,10 +246,10 @@ impl BrokerOrder {
         account_id: AccountId,
         client_order_id: Option<ClientOrderId>,
         ts_init: UnixNanos,
-        combo: Option<&OrderAny>,
+        combo: Option<super::combos::ComboIdentity>,
     ) -> anyhow::Result<OrderStatusReport> {
         let (instrument, side) = match combo {
-            Some(order) => (order.instrument_id(), order.order_side()),
+            Some(combo) => (combo.instrument, combo.side),
             None => (instrument_id(&self.symbol)?, order_side(&self.side)?),
         };
         let native_price = |value| {
@@ -268,7 +278,7 @@ impl BrokerOrder {
             None,
         )
         .with_reduce_only(
-            combo.is_some_and(Order::is_reduce_only)
+            combo.is_some_and(|combo| combo.reduce_only)
                 || self.asset_class == "us_option"
                     && matches!(
                         self.position_intent.as_deref(),
@@ -462,6 +472,8 @@ struct OrdersQuery<'a> {
     limit: u16,
     direction: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    nested: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     after: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     until: Option<Timestamp>,
@@ -475,6 +487,23 @@ fn next_page_id<T>(page: &[T], limit: u16, id: impl FnOnce(&T) -> &str) -> Optio
     page.last()
         .filter(|_| page.len() == usize::from(limit))
         .map(|row| id(row).to_owned())
+}
+
+pub(super) async fn open_combo_parents(
+    http: &AlpacaHttpClient,
+) -> anyhow::Result<Vec<BrokerOrder>> {
+    let query = OrdersQuery {
+        status: "open",
+        asset_class: "us_option",
+        limit: 500,
+        direction: "asc",
+        nested: Some(true),
+        after: None,
+        until: None,
+        after_order_id: None,
+        symbols: None,
+    };
+    fetch_orders(http, query, BrokerOrder::is_combo).await
 }
 
 pub(super) async fn orders(
@@ -495,6 +524,7 @@ pub(super) async fn orders(
         },
         limit: 500,
         direction: "asc",
+        nested: combo.then_some(true),
         after: start.map(|ts| ts.to_datetime_utc()),
         until: end.map(|ts| ts.to_datetime_utc()),
         after_order_id: None,
