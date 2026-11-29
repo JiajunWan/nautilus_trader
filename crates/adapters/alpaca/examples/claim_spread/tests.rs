@@ -101,6 +101,7 @@ enum Outcome {
     Fill,
     ReconnectFill,
     RegistrationFill,
+    MissingDefinition,
 }
 
 #[rstest]
@@ -108,9 +109,11 @@ enum Outcome {
 #[case::fill_during_cancel(Outcome::Fill)]
 #[case::fill_during_disconnect(Outcome::ReconnectFill)]
 #[case::fill_before_stream_tracking(Outcome::RegistrationFill)]
+#[case::missing_leg_definition(Outcome::MissingDefinition)]
 #[tokio::test]
 async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
     let fills = !matches!(outcome, Outcome::Cancel);
+    let missing_definition = matches!(outcome, Outcome::MissingDefinition);
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cfg = AlpacaExecutionClientConfig::builder()
@@ -142,7 +145,18 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
             get(|| async { Json(json!([])) }),
         )
         .route("/v2/positions", get(|| async { Json(json!([])) }))
-        .route("/v2/options/contracts/{symbol}", get(contract))
+        .route(
+            "/v2/options/contracts/{symbol}",
+            get(move |path: Path<String>| async move {
+                if missing_definition && path.0 == LONG {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"message":"contract unavailable"})),
+                    );
+                }
+                (StatusCode::OK, contract(path).await)
+            }),
+        )
         .route(
             "/v2/orders",
             get(move |Query(q): Query<HashMap<String, String>>| {
@@ -201,6 +215,9 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
     assert!(cache.borrow().order(&CLIENT.into()).is_none());
     let broker = async {
         let mut socket = authenticate(&ws).await;
+        if missing_definition {
+            return socket;
+        }
         assert_eq!(cancels.recv().await.unwrap(), VENUE);
         if matches!(outcome, Outcome::ReconnectFill) {
             registered.notified().await;
@@ -224,6 +241,17 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
     })
     .await
     .unwrap();
+    if missing_definition {
+        let error = format!("{:#}", order.unwrap_err());
+        assert!(error.contains(VENUE), "{error}");
+        assert!(error.contains(LONG), "{error}");
+        assert!(error.contains("spread definition"), "{error}");
+        assert!(cache.borrow().order(&CLIENT.into()).is_none());
+        assert!(cancels.try_recv().is_err());
+        assert_eq!(posts.load(Ordering::SeqCst), 0);
+        server.abort();
+        return;
+    }
     let order = order.unwrap();
     assert_eq!(order.instrument_id(), spread);
     assert_eq!(order.order_side(), OrderSide::Buy);

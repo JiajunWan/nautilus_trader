@@ -193,17 +193,19 @@ impl AlpacaExecutionClient {
         let Some(identity) = combos::claimed_parent(order, &cache) else {
             return Ok(None);
         };
-        // A configured claim alone does not qualify the leg contracts.
-        if !matches!(
-            cache.instrument(&identity.instrument),
-            Some(InstrumentAny::OptionSpread(_))
-        ) {
-            return Ok(None);
-        }
         let client_id = order.client_id()?;
         if cache.order(&client_id).is_some() {
             return Ok(None);
         }
+        ensure!(
+            matches!(
+                cache.instrument(&identity.instrument),
+                Some(InstrumentAny::OptionSpread(_))
+            ),
+            "Alpaca open combo {} matches a strategy claim but its spread definition {} is unavailable",
+            order.id,
+            identity.instrument,
+        );
         Ok(Some(order.to_report_for(
             self.core.account_id,
             Some(client_id),
