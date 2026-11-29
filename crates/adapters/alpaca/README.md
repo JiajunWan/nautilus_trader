@@ -30,6 +30,13 @@ External live bars use one-minute LAST aggregation. Historical bars retain the
 Alpaca opening timestamp as `ts_event` and use the bar-window close for
 `ts_init`. Historical quotes and trades use the event timestamp for both fields.
 
+Streamed stock and option quotes and historical stock `QuoteTick` responses
+require a positive price and size on both sides. Valid locked quotes are
+published. When either side is withdrawn, the cache retains its last complete
+quote, so consumers should check its age. Historical requests with a limit can
+return fewer quotes after filtering the fetched rows. On-demand option snapshots
+retain the venue data.
+
 Market data credentials default to the trading environment's credentials.
 Set `market_data_api_key` and `market_data_api_secret` together when the
 data entitlement is held by a different Alpaca account. This leaves order

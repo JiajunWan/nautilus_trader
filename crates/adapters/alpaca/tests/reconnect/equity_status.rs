@@ -100,7 +100,10 @@ impl DataActor for ResumeStrategy {
     clippy::result_large_err,
     reason = "tungstenite fixes the handshake callback error type"
 )]
-async fn subscribed_sip(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+pub(super) async fn subscribed_sip(
+    listener: &TcpListener,
+    channel: &str,
+) -> WebSocketStream<TcpStream> {
     let mut socket = accept_hdr_async(
         listener.accept().await.unwrap().0,
         |req: &Request, resp: Response| {
@@ -116,8 +119,8 @@ async fn subscribed_sip(listener: &TcpListener) -> WebSocketStream<TcpStream> {
             json!([{"T":"success","msg":"authenticated"}]),
         ),
         (
-            json!({"action":"subscribe","statuses":["AAPL"]}),
-            json!([{"T":"subscription","statuses":["AAPL"]}]),
+            json!({"action":"subscribe",(channel):["AAPL"]}),
+            json!([{"T":"subscription",(channel):["AAPL"]}]),
         ),
     ] {
         let frame = socket.next().await.unwrap().unwrap();
@@ -201,13 +204,15 @@ async fn rust_strategy_submits_once_per_sip_volatility_resumption() {
     let handle = node.handle();
     let cache = node.kernel().cache();
     let broker = async {
-        let (mut sip, mut private_socket) =
-            tokio::join!(subscribed_sip(&market), accept_private(&private));
+        let (mut sip, mut private_socket) = tokio::join!(
+            subscribed_sip(&market, "statuses"),
+            accept_private(&private)
+        );
         let mut posted_ids = Vec::new();
         for (round, start_minute) in [5, 20].into_iter().enumerate() {
             if round == 1 {
                 drop(sip);
-                sip = subscribed_sip(&market).await;
+                sip = subscribed_sip(&market, "statuses").await;
             }
             for (code, reason, minute, action, expected_posts) in [
                 ("H", "T1", start_minute - 2, Halt, round),

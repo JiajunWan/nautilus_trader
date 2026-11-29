@@ -44,7 +44,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     common::{connect_websocket, credential::AlpacaCredentials, with_broker_code},
-    market_data::{StockBar, StockQuote, StockStatus, StockTrade},
+    market_data::{StockBar, StockQuote, StockStatus, StockTrade, quote_has_two_sides},
     provider::instrument_id,
 };
 
@@ -608,9 +608,7 @@ fn dispatch(
                 Data::Bar(bar.bar(bar_type, ts_init)?)
             }
         };
-        sender
-            .send(DataEvent::Data(data))
-            .context("Sending Alpaca market data")?;
+        publish_market_data(sender, data)?;
     }
     Ok(response)
 }
@@ -632,12 +630,22 @@ fn dispatch_options(
             _ => {}
         }
         if let Some(data) = message.data()? {
-            sender
-                .send(DataEvent::Data(data))
-                .context("Sending Alpaca option market data")?;
+            publish_market_data(sender, data)?;
         }
     }
     Ok(None)
+}
+
+fn publish_market_data(sender: &EventSender<DataEvent>, data: Data) -> anyhow::Result<()> {
+    // A withdrawn quote side must not act as a zero-price trigger in the order emulator.
+    if let Data::Quote(quote) = &data
+        && !quote_has_two_sides(quote)
+    {
+        return Ok(());
+    }
+    sender
+        .send(DataEvent::Data(data))
+        .context("Sending Alpaca market data")
 }
 
 pub(crate) fn validate_live_bar(bar_type: BarType) -> anyhow::Result<()> {
@@ -700,6 +708,44 @@ mod tests {
         );
         assert_eq!(bar.close.to_string(), "203.0000");
         assert_eq!(bar.volume.to_string(), "71");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::sip(WireFormat::Json, "AAPL")]
+    #[case::opra(WireFormat::MsgPack, "AAPL261218C00250000")]
+    fn publishes_only_two_sided_live_quotes(#[case] format: WireFormat, #[case] symbol: &str) {
+        let quotes: Vec<_> = [
+            (0.0, 0, 2.84, 5),
+            (2.80, 3, 0.0, 0),
+            (0.0, 3, 2.84, 5),
+            (2.80, 3, 0.0, 5),
+            (2.80, 0, 2.84, 5),
+            (2.80, 3, 2.84, 0),
+            (2.84, 3, 2.84, 5),
+        ]
+        .into_iter()
+        .map(|(bid, bid_size, ask, ask_size)| {
+            json!({
+                "T":"q", "S":symbol, "t":"2026-11-23T15:00:00Z",
+                "bp":bid, "bs":bid_size, "ap":ask, "as":ask_size,
+            })
+        })
+        .collect();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        match format {
+            WireFormat::Json => dispatch(&serde_json::to_vec(&quotes).unwrap(), &tx.into()),
+            WireFormat::MsgPack => {
+                dispatch_options(&rmp_serde::to_vec_named(&quotes).unwrap(), &tx.into())
+            }
+        }
+        .unwrap();
+
+        let DataEvent::Data(Data::Quote(locked)) = rx.try_recv().unwrap() else {
+            panic!("Expected locked quote")
+        };
+        assert_eq!(locked.bid_price, locked.ask_price);
+        assert!(locked.bid_price.is_positive());
         assert!(rx.try_recv().is_err());
     }
 

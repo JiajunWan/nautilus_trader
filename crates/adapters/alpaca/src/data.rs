@@ -64,7 +64,7 @@ use crate::{
     http::AlpacaHttpClient,
     market_data::{
         HistoricalOptionTrade, HistoryKind, HistoryRequest, StockBar, StockQuote, StockTrade,
-        historical, merge_history, option_history, timeframe,
+        historical, merge_history, option_history, quote_has_two_sides, timeframe,
     },
     market_stream::{StockChannel, StockStream, StockSubscriptions, validate_live_bar},
     option_provider::{is_option_symbol, load_option_chain},
@@ -585,7 +585,10 @@ impl DataClient for AlpacaDataClient {
                 &request.instrument_ids,
                 HistoryKind::Quotes,
                 &spec,
-                |row: &StockQuote, id| row.tick(id, None),
+                |row: &StockQuote, id| {
+                    let quote = row.tick(id, None)?;
+                    Ok(quote_has_two_sides(&quote).then_some(quote))
+                },
                 |quote| (quote.ts_event, quote.instrument_id),
             )
             .await?;
@@ -657,7 +660,7 @@ impl DataClient for AlpacaDataClient {
                     &[id],
                     HistoryKind::Bars,
                     &spec,
-                    |row: &StockBar, _| row.bar(bar_type, None),
+                    |row: &StockBar, _| row.bar(bar_type, None).map(Some),
                     |bar| bar.ts_event,
                 )
                 .await?
@@ -711,7 +714,7 @@ async fn stock_history<W: DeserializeOwned, T, K: Ord>(
     ids: &[InstrumentId],
     kind: HistoryKind,
     spec: &HistoryRequest,
-    parse: impl Fn(&W, InstrumentId) -> anyhow::Result<T> + Copy,
+    parse: impl Fn(&W, InstrumentId) -> anyhow::Result<Option<T>> + Copy,
     key: impl Fn(&T) -> K,
 ) -> anyhow::Result<Vec<T>> {
     struct Source {
@@ -727,7 +730,7 @@ async fn stock_history<W: DeserializeOwned, T, K: Ord>(
             historical::<W>(http, id, kind, spec, feed)
                 .await?
                 .iter()
-                .map(|row| parse(row, id))
+                .filter_map(|row| parse(row, id).transpose())
                 .collect::<anyhow::Result<Vec<_>>>()
         })
         .buffered(MAX_HISTORY_REQUESTS)

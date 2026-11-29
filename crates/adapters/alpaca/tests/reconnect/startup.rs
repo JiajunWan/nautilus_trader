@@ -26,19 +26,19 @@ use axum::{
 use futures_util::SinkExt;
 use nautilus_alpaca::{
     common::{ALPACA_EXTENDED_HOURS_TAG, ALPACA_VENUE, enums::AlpacaEnvironment},
-    config::AlpacaExecutionClientConfig,
+    config::{AlpacaDataClientConfig, AlpacaExecutionClientConfig},
     execution::{
         AlpacaExecutionClient,
         fees::{AlpacaFeeSyncSettings, AlpacaFeeSyncUpdate},
     },
-    factories::AlpacaExecutionClientFactory,
+    factories::{AlpacaDataClientFactory, AlpacaExecutionClientFactory},
 };
 use nautilus_common::{
     actor::DataActor,
     cache::Cache,
     clients::ExecutionClient,
-    live::runner::{get_data_event_sender, set_data_event_sender, set_exec_event_sender},
-    messages::{DataEvent, ExecutionEvent, ExecutionReport},
+    live::runner::{set_data_event_sender, set_exec_event_sender},
+    messages::{ExecutionEvent, ExecutionReport},
     msgbus::{self, ShareableMessageHandler},
 };
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
@@ -71,7 +71,7 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{accept_private, order, stream_update};
+use super::{accept_private, equity_status::subscribed_sip, order, stream_update};
 
 #[derive(Debug)]
 struct ExtendedStopStrategy {
@@ -91,24 +91,39 @@ impl DataActor for ExtendedStopStrategy {
 }
 
 #[rstest]
-#[case::fixed(OrderType::StopLimit, TimeInForce::Day)]
-#[case::trailing(OrderType::TrailingStopLimit, TimeInForce::Gtc)]
+#[case::default(OrderType::StopLimit, TimeInForce::Day, TriggerType::Default)]
+#[case::bid_ask(OrderType::StopLimit, TimeInForce::Day, TriggerType::BidAsk)]
+#[case::trailing(OrderType::TrailingStopLimit, TimeInForce::Gtc, TriggerType::BidAsk)]
 #[tokio::test]
 async fn restores_emulated_extended_hours_then_sends_limit(
     #[case] order_type: OrderType,
     #[case] time_in_force: TimeInForce,
+    #[case] trigger: TriggerType,
 ) {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let market = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", http.local_addr().unwrap());
+    let data = AlpacaDataClientConfig::builder()
+        .api_key("test".into())
+        .api_secret("test".into())
+        .base_url_http(origin.clone())
+        .base_url_http_trading(origin.clone())
+        .base_url_ws_public(format!("ws://{}", market.local_addr().unwrap()))
+        .update_instruments_interval_mins(0)
+        .build();
     let config = AlpacaExecutionClientConfig::builder()
         .api_key("fixture-key".into())
         .api_secret("fixture-secret".into())
-        .base_url_http(format!("http://{}", http.local_addr().unwrap()))
+        .base_url_http(origin)
         .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
         .build();
 
     let (orders_tx, mut posts) = mpsc::unbounded_channel();
     let app = Router::new()
+        .route("/v2/assets", get(|| async {
+            Json(json!([{"symbol":"AAPL","class":"us_equity","exchange":"NASDAQ","status":"active","tradable":true,"fractionable":true}]))
+        }))
         .route(
             "/v2/account",
             get(|| async {
@@ -154,6 +169,12 @@ async fn restores_emulated_extended_hours_then_sends_limit(
         })
         .unwrap()
         .with_reconciliation(false)
+        .add_data_client(
+            None,
+            Box::new(AlpacaDataClientFactory),
+            Box::new(data.clone()),
+        )
+        .unwrap()
         .add_exec_client(
             Some(client_id.to_string()),
             Box::new(AlpacaExecutionClientFactory),
@@ -185,14 +206,14 @@ async fn restores_emulated_extended_hours_then_sends_limit(
                 .client_order_id(order_id)
                 .side(OrderSide::Sell)
                 .quantity(Quantity::from(1))
-                .price(Price::from("99.00"))
-                .trigger_price(Price::from("100.00"))
+                .price(Price::from("2.40"))
+                .trigger_price(Price::from("2.50"))
                 .time_in_force(time_in_force)
                 .tags(vec![ALPACA_EXTENDED_HOURS_TAG.into()])
-                .emulation_trigger(TriggerType::BidAsk);
+                .emulation_trigger(trigger);
             if order_type == OrderType::TrailingStopLimit {
                 builder
-                    .trailing_offset(Decimal::ONE)
+                    .trailing_offset(Decimal::new(5, 1))
                     .limit_offset(Decimal::ONE)
                     .trailing_offset_type(TrailingOffsetType::Price);
             }
@@ -209,7 +230,8 @@ async fn restores_emulated_extended_hours_then_sends_limit(
 
         let handle = node.handle();
         let broker = async {
-            let mut socket = accept_private(&ws).await;
+            let (mut socket, mut sip) =
+                tokio::join!(accept_private(&ws), subscribed_sip(&market, "quotes"));
             while !handle.is_running()
                 || !cache
                     .borrow()
@@ -222,19 +244,31 @@ async fn restores_emulated_extended_hours_then_sends_limit(
 
             if restart {
                 let now = get_atomic_clock_realtime().get_time_ns();
-                let quote = QuoteTick::new(
-                    instrument_id,
-                    Price::from("99.50"),
-                    Price::from("99.51"),
-                    Quantity::from(10),
-                    Quantity::from(10),
-                    now,
-                    now,
+                let quote = |bid: f64, size: u32| {
+                    json!({
+                        "T":"q","S":"AAPL","bp":bid,"bs":size,"ap":3.10,"as":5,
+                        "t":now.to_rfc3339()
+                    })
+                };
+                // The final safe bid is a processing barrier after the withdrawal in the same frame.
+                let before = json!([quote(3.00, 5), quote(0.00, 0), quote(3.01, 5)]);
+                sip.send(Message::text(before.to_string())).await.unwrap();
+                let barrier_bid = Price::from("3.01");
+                while cache
+                    .borrow()
+                    .quote(&instrument_id)
+                    .is_none_or(|q| q.bid_price != barrier_bid)
+                {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    cache.borrow().order(&order_id).unwrap().status(),
+                    OrderStatus::Emulated
                 );
-                let sender = get_data_event_sender();
-                sender.send(DataEvent::Data(Data::Quote(quote))).unwrap();
-                sender.send(DataEvent::Data(Data::Quote(quote))).unwrap();
+                assert!(posts.try_recv().is_err());
 
+                let crossed = json!([quote(2.40, 5), quote(2.40, 5)]);
+                sip.send(Message::text(crossed.to_string())).await.unwrap();
                 let (body, response) = posts.recv().await.unwrap();
                 assert_eq!(body["client_order_id"], "PAPER-STOP");
                 assert_eq!(body["type"], "limit");
@@ -262,9 +296,9 @@ async fn restores_emulated_extended_hours_then_sends_limit(
                 serialized_events = Some(serde_json::to_vec(&pending.events()).unwrap());
             }
             handle.stop();
-            socket
+            (sip, socket)
         };
-        let (result, _socket) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (result, _sockets) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(node.run(), broker)
         })
         .await

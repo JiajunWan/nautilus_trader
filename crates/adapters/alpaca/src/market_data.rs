@@ -156,6 +156,13 @@ stock_payload! {
     }
 }
 
+pub(crate) fn quote_has_two_sides(quote: &QuoteTick) -> bool {
+    quote.bid_price.is_positive()
+        && quote.ask_price.is_positive()
+        && quote.bid_size.is_positive()
+        && quote.ask_size.is_positive()
+}
+
 impl StockQuote {
     pub(crate) fn tick(
         &self,

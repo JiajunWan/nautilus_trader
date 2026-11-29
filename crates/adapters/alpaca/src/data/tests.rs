@@ -589,6 +589,53 @@ async fn reset_cancels_an_in_flight_periodic_refresh() {
 }
 
 #[tokio::test]
+async fn historical_quotes_skip_withdrawals_before_the_global_limit() {
+    let (mut cfg, mut requests, mut events) = fixture().await;
+    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
+    let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    let spy = InstrumentId::from("SPY.ALPACA");
+    let request_id = UUID4::new();
+    client
+        .request_quotes(RequestQuotes::new(
+            vec![InstrumentId::from("AAPL.ALPACA"), spy],
+            None,
+            None,
+            NonZeroUsize::new(1),
+            None,
+            request_id,
+            0.into(),
+            None,
+        ))
+        .unwrap();
+    for _ in 0..2 {
+        let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        let quote = match uri.path() {
+            "/v2/stocks/AAPL/quotes" => {
+                json!({"bp":0,"bs":0,"ap":3.10,"as":5,"t":"2026-11-25T15:00:00Z"})
+            }
+            "/v2/stocks/SPY/quotes" => {
+                json!({"bp":2.4,"bs":5,"ap":2.4,"as":5,"t":"2026-11-25T15:00:01Z"})
+            }
+            path => panic!("unexpected path {path}"),
+        };
+        let body = json!({"quotes":[quote], "next_page_token":"unused"});
+        reply.send((StatusCode::OK, Json(body))).unwrap();
+    }
+    let Some(DataEvent::Response(DataResponse::Quotes(response))) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("expected a quotes response");
+    };
+    assert_eq!(response.correlation_id, request_id);
+    let [quote] = response.data.as_ref() else {
+        panic!("expected only the locked quote");
+    };
+    assert_eq!(quote.instrument_id, spy);
+    assert_eq!(quote.bid_price, quote.ask_price);
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn merges_paginated_option_and_stock_trades_through_the_data_client() {
     let (mut cfg, mut requests, mut events) = fixture().await;
     cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
