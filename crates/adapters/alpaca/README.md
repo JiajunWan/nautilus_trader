@@ -363,9 +363,17 @@ account positions query, startup reports a flat position for each previously
 open or traded equity or option contract absent from the snapshot. This lets
 Nautilus recover offline closing fills and their realized PnL on restart.
 
-Order history uses the last broker order ID on each full page to continue, even
-when orders share a submission timestamp. Alpaca accepts time bounds on the first
-request. On subsequent pages the adapter stops at the original exclusive end time.
+Startup and reconnect history use the last broker order ID on each full page to
+continue, even when orders share a submission timestamp. Alpaca accepts time bounds
+on the first request. On subsequent pages the adapter stops at the original
+exclusive end time.
+
+Periodic open-order checks page through the current working orders without a
+submission-time cutoff. When you explicitly request full order reports, Alpaca
+only indexes submission time. The adapter pages through the requested scope
+and retains closed orders by their last update time, including older orders
+canceled or filled inside the inclusive report window. Full-history checks
+can read additional pages on accounts with a long order history.
 
 Alpaca uses a weighted average for intraday equity positions and compressed FIFO
 for overnight holdings. Equity reports supply the broker average to establish a

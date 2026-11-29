@@ -908,20 +908,10 @@ impl ExecutionClient for AlpacaExecutionClient {
                 "Missing Alpaca group parent {root}"
             );
         }
-        let orders = reports::orders(
-            &self.http,
-            cmd.instrument_id,
-            cmd.open_only,
-            cmd.start,
-            cmd.end,
-        )
-        .await?;
+        let orders = reports::orders_for_status_reports(&self.http, cmd).await?;
         let mut state = self.order_state()?;
         let mut result = Vec::new();
-        for order in orders
-            .into_iter()
-            .filter(|order| order.replaced_by.is_none())
-        {
+        for order in orders {
             let report = match state.order_report(&order, self.core.account_id, None, now())? {
                 Some(report) => Some(report),
                 None => self.external_combo_report(&order, cmd.instrument_id, now())?,

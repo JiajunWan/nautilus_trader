@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use anyhow::{Context, ensure};
 use jiff::Timestamp;
+use nautilus_common::messages::execution::GenerateOrderStatusReports;
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     enums::{
@@ -240,6 +241,10 @@ impl BrokerOrder {
             .context("Invalid Alpaca order submission time")
     }
 
+    fn last_update_time(&self) -> anyhow::Result<UnixNanos> {
+        timestamp(self.updated_at.as_deref().unwrap_or(&self.created_at))
+    }
+
     pub(super) fn fill_timestamp(&self) -> anyhow::Result<UnixNanos> {
         timestamp(
             self.filled_at
@@ -276,7 +281,7 @@ impl BrokerOrder {
             }
         };
         let ts_accepted = timestamp(self.submitted_at.as_deref().unwrap_or(&self.created_at))?;
-        let ts_last = timestamp(self.updated_at.as_deref().unwrap_or(&self.created_at))?;
+        let ts_last = self.last_update_time()?;
         let mut report = OrderStatusReport::new(
             account_id,
             instrument,
@@ -525,7 +530,7 @@ pub(super) async fn nested_account_orders(
         after_order_id: None,
         symbols: None,
     };
-    fetch_orders(http, query, |order| !options_only || order.is_combo()).await
+    fetch_orders(http, query, |order| Ok(!options_only || order.is_combo())).await
 }
 
 pub(super) async fn orders(
@@ -534,6 +539,53 @@ pub(super) async fn orders(
     open_only: bool,
     start: Option<UnixNanos>,
     end: Option<UnixNanos>,
+) -> anyhow::Result<Vec<BrokerOrder>> {
+    query_orders(http, instrument, open_only, start, end, |_| Ok(true)).await
+}
+
+pub(super) async fn orders_for_status_reports(
+    http: &AlpacaHttpClient,
+    cmd: &GenerateOrderStatusReports,
+) -> anyhow::Result<Vec<BrokerOrder>> {
+    // Alpaca's after/until bound submission, not the last update. An old GTC
+    // can still be working, or may have just closed inside the requested window.
+    query_orders(
+        http,
+        cmd.instrument_id,
+        cmd.open_only,
+        None,
+        None,
+        |order| {
+            if order.replaced_by.is_some() {
+                return Ok(false);
+            }
+            let Ok(status) = parse_order_status(&order.status) else {
+                // Report conversion validates the status of supported orders.
+                return Ok(true);
+            };
+            if cmd.open_only {
+                return Ok(status.is_open() || status.is_inflight());
+            }
+            if !status.is_closed() || (cmd.start.is_none() && cmd.end.is_none()) {
+                return Ok(true);
+            }
+            let last = order.last_update_time()?;
+            Ok(
+                cmd.start.is_none_or(|start| last >= start)
+                    && cmd.end.is_none_or(|end| last <= end),
+            )
+        },
+    )
+    .await
+}
+
+async fn query_orders(
+    http: &AlpacaHttpClient,
+    instrument: Option<InstrumentId>,
+    open_only: bool,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+    keep: impl Fn(&BrokerOrder) -> anyhow::Result<bool>,
 ) -> anyhow::Result<Vec<BrokerOrder>> {
     let combo = instrument.is_some_and(crate::option_spread::is_spread);
     let option = combo || instrument.is_some_and(|id| is_option_symbol(id.symbol.as_str()));
@@ -557,11 +609,12 @@ pub(super) async fn orders(
             .map(|id| id.symbol.to_string()),
     };
     fetch_orders(http, query, |order| {
-        if combo {
-            order.is_combo()
-        } else {
-            instrument.is_none_or(|id| order.symbol == id.symbol.as_str())
-        }
+        let matches_instrument = match instrument {
+            Some(_) if combo => order.is_combo(),
+            Some(id) => order.symbol == id.symbol.as_str(),
+            None => true,
+        };
+        Ok(matches_instrument && keep(order)?)
     })
     .await
 }
@@ -569,7 +622,7 @@ pub(super) async fn orders(
 async fn fetch_orders(
     http: &AlpacaHttpClient,
     mut query: OrdersQuery<'_>,
-    keep: impl Fn(&BrokerOrder) -> bool,
+    keep: impl Fn(&BrokerOrder) -> anyhow::Result<bool>,
 ) -> anyhow::Result<Vec<BrokerOrder>> {
     let mut result = Vec::new();
     let mut seen = PageTokens::default();
@@ -586,7 +639,7 @@ async fn fetch_orders(
             {
                 return Ok(result);
             }
-            if keep(&order) {
+            if keep(&order)? {
                 result.push(order);
             }
         }

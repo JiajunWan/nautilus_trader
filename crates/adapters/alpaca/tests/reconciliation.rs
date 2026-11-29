@@ -13,26 +13,58 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Verifies the order and fill coverage of Alpaca startup reconciliation.
+//! Verifies order and fill coverage during startup and periodic Alpaca reconciliation.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
+use axum::{Json, Router, extract::Query, routing::get};
 use nautilus_alpaca::{
     common::ALPACA_VENUE, config::AlpacaExecutionClientConfig, execution::AlpacaExecutionClient,
 };
-use nautilus_common::{cache::Cache, clients::ExecutionClient};
+use nautilus_common::{
+    cache::Cache, clients::ExecutionClient, messages::execution::GenerateOrderStatusReports,
+};
+use nautilus_core::UUID4;
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
     enums::{AccountType, AvgPxReconciliation, OmsType, OrderStatus},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, VenueOrderId},
     types::{Price, Quantity},
 };
+use rstest::rstest;
 use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
 };
 use url::Url;
+
+fn execution_client(origin: String) -> AlpacaExecutionClient {
+    let config = AlpacaExecutionClientConfig::builder()
+        .api_key("fixture-key".into())
+        .api_secret("fixture-secret".into())
+        .base_url_http(origin)
+        .build();
+    let core = ExecutionClientCore::new(
+        TraderId::from("TEST-001"),
+        ClientId::from("ALPACA"),
+        *ALPACA_VENUE,
+        OmsType::Netting,
+        AccountId::from("ALPACA-001"),
+        AccountType::Margin,
+        None,
+        Rc::new(RefCell::new(Cache::default())),
+    );
+    AlpacaExecutionClient::new(core, &config).unwrap()
+}
 
 #[tokio::test]
 async fn startup_retains_old_working_orders_and_resolves_fill_only_orders() {
@@ -97,22 +129,7 @@ async fn startup_retains_old_working_orders_and_resolves_fill_only_orders() {
             socket.write_all(response.as_bytes()).await.unwrap();
         }
     });
-    let config = AlpacaExecutionClientConfig::builder()
-        .api_key("fixture-key".into())
-        .api_secret("fixture-secret".into())
-        .base_url_http(origin)
-        .build();
-    let core = ExecutionClientCore::new(
-        TraderId::from("TEST-001"),
-        ClientId::from("ALPACA"),
-        *ALPACA_VENUE,
-        OmsType::Netting,
-        AccountId::from("ALPACA-001"),
-        AccountType::Margin,
-        None,
-        Rc::new(RefCell::new(Cache::default())),
-    );
-    let client = AlpacaExecutionClient::new(core, &config).unwrap();
+    let client = execution_client(origin);
     let mass = client.generate_mass_status(Some(1)).await.unwrap().unwrap();
     assert!(mass.lookback_start().is_some() && mass.reports_complete());
     let orders = mass.order_reports();
@@ -143,4 +160,110 @@ async fn startup_retains_old_working_orders_and_resolves_fill_only_orders() {
         AvgPxReconciliation::OpeningOnly
     );
     fixture.await.unwrap();
+}
+
+#[rstest]
+#[case::working_only(true)]
+#[case::full_history(false)]
+#[tokio::test]
+async fn periodic_checks_keep_working_orders_and_filter_terminals_by_update(
+    #[case] open_only: bool,
+) {
+    const OLD: &str = "2026-11-24T15:00:00Z";
+    const TODAY: &str = "2026-11-27T14:45:00Z";
+    const START: &str = "2026-11-27T16:00:00Z";
+    const END: &str = "2026-11-27T17:00:00Z";
+    let order = |id: &str, tif: &str, status: &str, submitted: &str, updated: &str| {
+        json!({
+            "id": id, "client_order_id": id, "symbol": "SPY", "asset_class": "us_equity",
+            "type": "limit", "side": "buy", "time_in_force": tif, "status": status,
+            "qty": "1", "filled_qty": "0", "limit_price": "600.00",
+            "created_at": submitted, "submitted_at": submitted, "updated_at": updated,
+        })
+    };
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    let route = get(move |Query(query): Query<HashMap<String, String>>| {
+        let counter = Arc::clone(&counter);
+        async move {
+            counter.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(query["status"], if open_only { "open" } else { "all" });
+            assert_eq!(query["symbols"], "SPY");
+            assert!(!query.contains_key("after") && !query.contains_key("until"));
+
+            if !open_only && !query.contains_key("after_order_id") {
+                // One page of unrelated terminal orders. Notional orders have no
+                // base qty and should never be mapped outside the report window.
+                let rows: Vec<_> = (0..500)
+                    .map(|i| {
+                        let mut row = order(&format!("inactive-{i}"), "day", "canceled", OLD, OLD);
+                        row["qty"] = json!(null);
+                        row["notional"] = json!("100");
+                        row
+                    })
+                    .collect();
+                return Json(rows);
+            }
+            if !open_only {
+                assert_eq!(query["after_order_id"], "inactive-499");
+            }
+            let mut rows = vec![
+                order("old-gtc", "gtc", "new", OLD, OLD),
+                order("old-pending", "gtc", "pending_new", OLD, OLD),
+            ];
+            if !open_only {
+                rows.extend([
+                    order("canceled-at-start", "gtc", "canceled", OLD, START),
+                    order("expired-at-end", "gtc", "expired", OLD, END),
+                    order(
+                        "closed-after",
+                        "gtc",
+                        "canceled",
+                        OLD,
+                        "2026-11-27T17:00:01Z",
+                    ),
+                ]);
+            }
+            rows.push(order("long-day", "day", "new", TODAY, TODAY));
+            Json(rows)
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/v2/orders", route))
+            .await
+            .unwrap();
+    });
+
+    let command = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        END.parse().unwrap(),
+        open_only,
+        Some(InstrumentId::from("SPY.ALPACA")),
+        Some(START.parse().unwrap()),
+        Some(END.parse().unwrap()),
+        None,
+        None,
+    );
+    let reports = execution_client(origin)
+        .generate_order_status_reports(&command)
+        .await
+        .unwrap();
+    let actual: Vec<_> = reports
+        .iter()
+        .map(|report| report.venue_order_id.as_str())
+        .collect();
+    let mut expected = vec!["old-gtc", "old-pending"];
+    if !open_only {
+        expected.extend(["canceled-at-start", "expired-at-end"]);
+    }
+    expected.push("long-day");
+    assert_eq!(actual, expected);
+    assert_eq!(
+        requests.load(Ordering::Relaxed),
+        if open_only { 1 } else { 2 }
+    );
+    server.abort();
 }
