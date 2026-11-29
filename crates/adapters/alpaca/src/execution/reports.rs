@@ -489,12 +489,18 @@ fn next_page_id<T>(page: &[T], limit: u16, id: impl FnOnce(&T) -> &str) -> Optio
         .map(|row| id(row).to_owned())
 }
 
-pub(super) async fn open_combo_parents(
+pub(super) async fn nested_account_orders(
     http: &AlpacaHttpClient,
+    open_only: bool,
+    options_only: bool,
 ) -> anyhow::Result<Vec<BrokerOrder>> {
     let query = OrdersQuery {
-        status: "open",
-        asset_class: "us_option",
+        status: if open_only { "open" } else { "all" },
+        asset_class: if options_only {
+            "us_option"
+        } else {
+            "us_equity,us_option"
+        },
         limit: 500,
         direction: "asc",
         nested: Some(true),
@@ -503,7 +509,7 @@ pub(super) async fn open_combo_parents(
         after_order_id: None,
         symbols: None,
     };
-    fetch_orders(http, query, BrokerOrder::is_combo).await
+    fetch_orders(http, query, |order| !options_only || order.is_combo()).await
 }
 
 pub(super) async fn orders(

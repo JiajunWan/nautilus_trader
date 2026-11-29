@@ -108,6 +108,7 @@ enum Outcome {
     MissingDefinition,
     ClosingWithLegClaims,
     ClosingWithoutLegClaims,
+    UnrelatedComboCanceled,
 }
 
 #[rstest]
@@ -118,9 +119,11 @@ enum Outcome {
 #[case::missing_leg_definition(Outcome::MissingDefinition)]
 #[case::closing_with_leg_claims(Outcome::ClosingWithLegClaims)]
 #[case::closing_without_leg_claims(Outcome::ClosingWithoutLegClaims)]
+#[case::unrelated_combo_canceled(Outcome::UnrelatedComboCanceled)]
 #[tokio::test]
 async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
-    let fills = !matches!(outcome, Outcome::Cancel);
+    let unrelated_canceled = matches!(outcome, Outcome::UnrelatedComboCanceled);
+    let fills = !matches!(outcome, Outcome::Cancel | Outcome::UnrelatedComboCanceled);
     let missing_definition = matches!(outcome, Outcome::MissingDefinition);
     let closing = matches!(
         outcome,
@@ -145,6 +148,8 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
     let notify = registered.clone();
     let details_read = Arc::new(AtomicUsize::new(0));
     let detail_count = details_read.clone();
+    let nested_reads = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let snapshot_reads = Arc::clone(&nested_reads);
     let app = Router::new()
         .route(
             "/v2/account",
@@ -178,16 +183,32 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
         .route(
             "/v2/orders",
             get(move |Query(q): Query<HashMap<String, String>>| {
+                let snapshot_reads = Arc::clone(&snapshot_reads);
                 let filled = list_filled.load(Ordering::SeqCst);
                 async move {
                     if filled && q["status"] == "open" {
                         return Json(json!([]));
                     }
                     let mut p = parent(if filled { "filled" } else { "new" }, closing);
-                    if q.get("nested").map(String::as_str) == Some("true") {
-                        assert_eq!(q["status"], "open");
-                    } else {
+                    let nested = q.get("nested").map(String::as_str) == Some("true");
+                    if !nested {
                         p["legs"] = Value::Null;
+                    }
+                    let option_only = q["asset_class"] == "us_option";
+                    if nested {
+                        snapshot_reads[usize::from(option_only)].fetch_add(1, Ordering::SeqCst);
+                    }
+                    if unrelated_canceled && !(nested && option_only) {
+                        let mut other = parent("new", false);
+                        other["id"] = json!("b25f420a-6c67-45f5-8bbe-2235dce5d1da");
+                        other["client_order_id"] = json!("UNRELATED-QQQ");
+                        for leg in other["legs"].as_array_mut().unwrap() {
+                            leg["symbol"] = json!(leg["symbol"].as_str().unwrap().replace("SPY", "QQQ"));
+                        }
+                        if !nested {
+                            other["legs"] = Value::Null;
+                        }
+                        return Json(json!([p, other]));
                     }
                     Json(json!([p]))
                 }
@@ -320,6 +341,9 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
     if matches!(outcome, Outcome::RegistrationFill) {
         assert_eq!(details_read.load(Ordering::SeqCst), 2);
     }
+    // Reuse the account order read and make only one open-combo read after positions.
+    assert_eq!(nested_reads[0].load(Ordering::SeqCst), 1);
+    assert_eq!(nested_reads[1].load(Ordering::SeqCst), 1);
     assert_eq!(posts.load(Ordering::SeqCst), 0);
     assert!(cancels.try_recv().is_err());
     server.abort();

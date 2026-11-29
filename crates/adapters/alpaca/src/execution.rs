@@ -29,7 +29,7 @@ mod reports;
 mod updates;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     future::Future,
     sync::{
@@ -187,6 +187,7 @@ impl AlpacaExecutionClient {
     fn external_combo_report(
         &self,
         order: &BrokerOrder,
+        instrument_filter: Option<InstrumentId>,
         ts_init: UnixNanos,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         let cache = self.core.cache();
@@ -194,7 +195,9 @@ impl AlpacaExecutionClient {
             return Ok(None);
         };
         let client_id = order.client_id()?;
-        if cache.order(&client_id).is_some() {
+        if instrument_filter.is_some_and(|id| id != identity.instrument)
+            || cache.order(&client_id).is_some()
+        {
             return Ok(None);
         }
         ensure!(
@@ -260,12 +263,16 @@ impl AlpacaExecutionClient {
         })
     }
 
-    fn has_spread_claims(&self) -> bool {
+    fn claimed_spread_legs(&self) -> HashSet<String> {
         self.core
             .cache()
             .external_order_claim_instrument_ids(None)
             .into_iter()
-            .any(|id| id.venue == *ALPACA && option_spread::is_spread(id))
+            .filter(|id| id.venue == *ALPACA && option_spread::is_spread(*id))
+            .filter_map(|id| option_spread::legs(id).ok())
+            .flatten()
+            .map(|(id, _)| id.symbol.to_string())
+            .collect()
     }
 
     fn order_state(&self) -> anyhow::Result<MutexGuard<'_, OrderState>> {
@@ -884,7 +891,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         }
         match report {
             Some(report) => Ok(Some(report)),
-            None => self.external_combo_report(&order, now()),
+            None => self.external_combo_report(&order, cmd.instrument_id, now()),
         }
     }
 
@@ -917,7 +924,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         {
             let report = match state.order_report(&order, self.core.account_id, None, now())? {
                 Some(report) => Some(report),
-                None => self.external_combo_report(&order, now())?,
+                None => self.external_combo_report(&order, cmd.instrument_id, now())?,
             };
             if let Some(report) = report
                 && cmd
@@ -980,9 +987,14 @@ impl ExecutionClient for AlpacaExecutionClient {
             .map(DurationNanos::try_from_mins)
             .transpose()?
             .map(|duration| ts_init.saturating_sub(duration));
-        let mut snapshot = reconciliation::snapshot(&self.http, &self.orders, start, true).await?;
-        let (positions, parents) = if self.has_spread_claims() {
-            snapshot.positions_and_open_parents(&self.http).await?
+        let spread_legs = self.claimed_spread_legs();
+        let nested = !spread_legs.is_empty();
+        let mut snapshot =
+            reconciliation::snapshot(&self.http, &self.orders, start, true, nested).await?;
+        let (positions, parents) = if nested {
+            snapshot
+                .positions_and_open_parents(&self.http, &spread_legs)
+                .await?
         } else {
             (reports::positions(&self.http).await?, Vec::new())
         };
@@ -995,7 +1007,7 @@ impl ExecutionClient for AlpacaExecutionClient {
             snapshot.mass_reports(&mut state, account_id, start, ts_init)?
         };
         for parent in &parents {
-            if let Some(report) = self.external_combo_report(parent, ts_init)? {
+            if let Some(report) = self.external_combo_report(parent, None, ts_init)? {
                 orders.push(report);
             }
         }
@@ -1440,7 +1452,7 @@ impl StreamTask {
         let ticket = self.accounts.begin();
         let start = last_seen.saturating_sub(DurationNanos::from_secs(1));
         let (mut snapshot, account) = tokio::try_join!(
-            reconciliation::snapshot(&self.http, &self.state, Some(start), false),
+            reconciliation::snapshot(&self.http, &self.state, Some(start), false, false),
             reports::account_state(&self.http, self.emitter.account_id(), self.account_type),
         )?;
         if !snapshot.complete || !self.is_current(epoch) {

@@ -106,12 +106,23 @@ pub(super) async fn snapshot(
     state: &Mutex<OrderState>,
     start: Option<UnixNanos>,
     include_open: bool,
+    nested: bool,
 ) -> anyhow::Result<Snapshot> {
     let (recent, open, activities) = tokio::try_join!(
-        reports::orders(http, None, false, start, None),
+        async {
+            if nested && start.is_none() {
+                reports::nested_account_orders(http, false, false).await
+            } else {
+                reports::orders(http, None, false, start, None).await
+            }
+        },
         async {
             if include_open && start.is_some() {
-                reports::orders(http, None, true, None, None).await
+                if nested {
+                    reports::nested_account_orders(http, true, false).await
+                } else {
+                    reports::orders(http, None, true, None, None).await
+                }
             } else {
                 Ok(Vec::new())
             }
@@ -119,11 +130,35 @@ pub(super) async fn snapshot(
         reports::fills(http, None, start, None),
     )?;
     // A recent terminal snapshot takes precedence over an older open snapshot
-    let mut orders: BTreeMap<_, _> = open
-        .into_iter()
-        .chain(recent)
-        .map(|order| (order.id.clone(), order))
-        .collect();
+    let mut orders: BTreeMap<_, _> = if nested {
+        let mut orders: BTreeMap<_, _> = open
+            .into_iter()
+            .map(|order| (order.id.clone(), order))
+            .collect();
+        for mut order in recent {
+            // Preserve the nested legs when a recent flat row supersedes the parent status
+            if order.legs.is_none() {
+                order.legs = orders.get_mut(&order.id).and_then(|open| open.legs.take());
+            }
+            orders.insert(order.id.clone(), order);
+        }
+        // Restore the flat view of bracket and OCO children in the ordinary order report
+        let children: Vec<_> = orders
+            .values()
+            .filter(|order| !order.is_combo())
+            .flat_map(|order| order.legs.iter().flatten())
+            .cloned()
+            .collect();
+        for child in children {
+            orders.entry(child.id.clone()).or_insert(child);
+        }
+        orders
+    } else {
+        open.into_iter()
+            .chain(recent)
+            .map(|order| (order.id.clone(), order))
+            .collect()
+    };
     let active: HashSet<_> = {
         let state = lock_state(state)?;
         state
@@ -204,32 +239,40 @@ pub(super) async fn snapshot(
 }
 
 impl Snapshot {
-    /// Bracket the position read with observations of working combo parents. If a
-    /// parent stops working in that interval, read its resulting leg positions again.
+    /// Refresh positions once if a combo touching a claimed leg stops working across the read.
     pub(super) async fn positions_and_open_parents(
         &self,
         http: &AlpacaHttpClient,
+        claimed_legs: &HashSet<String>,
     ) -> anyhow::Result<(Vec<reports::Position>, Vec<BrokerOrder>)> {
+        let affects_claimed_leg = |order: &&BrokerOrder| {
+            order.is_working_combo()
+                && order
+                    .legs
+                    .iter()
+                    .flatten()
+                    .any(|leg| claimed_legs.contains(&leg.symbol))
+        };
         let mut previous: HashSet<_> = self
             .orders
             .values()
-            .filter(|p| p.is_working_combo())
-            .map(|p| p.id.clone())
+            .filter(affects_claimed_leg)
+            .map(|order| order.id.clone())
             .collect();
-        for _ in 0..3 {
+        for _ in 0..2 {
             let positions = reports::positions(http).await?;
-            let parents = reports::open_combo_parents(http).await?;
+            let parents = reports::nested_account_orders(http, true, true).await?;
             let current = parents
                 .iter()
-                .filter(|p| p.is_working_combo())
-                .map(|p| p.id.clone())
+                .filter(affects_claimed_leg)
+                .map(|order| order.id.clone())
                 .collect();
             if previous.is_subset(&current) {
                 return Ok((positions, parents));
             }
             previous = current;
         }
-        anyhow::bail!("Alpaca working combo parents changed during each position snapshot")
+        anyhow::bail!("Alpaca combos touching claimed legs changed during both position snapshots")
     }
 
     pub(super) fn resolve_groups(
@@ -343,6 +386,9 @@ mod tests {
             "id":"parent","client_order_id":"manual","order_class":"mleg","type":"limit",
             "qty":"1","filled_qty":"0","limit_price":"1","status":"new",
             "time_in_force":"day","created_at":"2026-11-18T18:00:00Z",
+            "legs":[{"id":"child","client_order_id":"child","symbol":"SPY261218C00650000",
+                "asset_class":"us_option","side":"buy","status":"new","filled_qty":"0",
+                "type":"limit","time_in_force":"day","created_at":"2026-11-18T18:00:00Z"}]
         }))
         .unwrap();
         let snapshot = Snapshot {
@@ -373,7 +419,10 @@ mod tests {
             .build();
         let server = tokio::spawn(axum::serve(listener, app).into_future());
         let (positions, parents) = snapshot
-            .positions_and_open_parents(&AlpacaHttpClient::for_trading_data(&config).unwrap())
+            .positions_and_open_parents(
+                &AlpacaHttpClient::for_trading_data(&config).unwrap(),
+                &HashSet::from(["SPY261218C00650000".into()]),
+            )
             .await
             .unwrap();
         assert!(parents.is_empty());
@@ -466,7 +515,7 @@ mod tests {
         let state = Mutex::new(state);
         let result = timeout(
             Duration::from_secs(5),
-            snapshot(&http, &state, Some(UnixNanos::default()), false),
+            snapshot(&http, &state, Some(UnixNanos::default()), false, false),
         )
         .await
         .expect("Independent order requests should both reach the fixture")
