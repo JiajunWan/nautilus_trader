@@ -152,6 +152,7 @@ pub(super) async fn account_state(
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(remote = "Self")]
 pub(super) struct BrokerOrder {
     pub id: String,
     pub client_order_id: String,
@@ -164,7 +165,7 @@ pub(super) struct BrokerOrder {
     pub status: String,
     #[serde(default, deserialize_with = "string_or_empty")]
     pub side: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default, deserialize_with = "string_or_empty")]
     pub order_type: String,
     pub time_in_force: String,
     pub qty: Option<Decimal>,
@@ -183,6 +184,21 @@ pub(super) struct BrokerOrder {
     pub replaces: Option<String>,
     pub legs: Option<Vec<Self>>,
     pub advanced_instructions: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for BrokerOrder {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let order = Self::deserialize(deserializer)?;
+
+        // Only the parent specifies an mleg order's execution type,
+        // individual legs carry the mleg class and their own symbol.
+        if order.order_type.is_empty()
+            && (order.order_class.as_deref() != Some("mleg") || order.symbol.is_empty())
+        {
+            return Err(serde::de::Error::missing_field("type"));
+        }
+        Ok(order)
+    }
 }
 
 impl BrokerOrder {

@@ -92,9 +92,21 @@ fn response(id: &str, status: &str, [long, short]: [&str; 2]) -> Value {
             "side": side, "position_intent": intent, "ratio_qty": "1",
             "qty": "1", "filled_qty": if filled { "1" } else { "0" },
             "filled_avg_price": filled.then_some(price), "status": status,
-            "type": "limit", "time_in_force": "day", "created_at": TS, "filled_at": filled.then_some(TS),
+            "time_in_force": "day", "created_at": TS, "filled_at": filled.then_some(TS),
         })
     };
+    let mut legs = if closing {
+        [
+            child(long, "sell", "sell_to_close", "25.30", "A"),
+            child(short, "buy", "buy_to_close", "24.00", "B"),
+        ]
+    } else {
+        [
+            child(long, "buy", "buy_to_open", "24.50", "A"),
+            child(short, "sell", "sell_to_open", "22.70", "B"),
+        ]
+    };
+    legs[1]["type"] = Value::Null;
     json!({
         "id": format!("{id}-PARENT"), "client_order_id": id, "symbol": "", "asset_class": "",
         "order_class": "mleg", "side": "", "qty": "1", "filled_qty": if filled { "1" } else { "0" },
@@ -102,14 +114,40 @@ fn response(id: &str, status: &str, [long, short]: [&str; 2]) -> Value {
         "filled_avg_price": filled.then_some(if closing { "-1.30" } else { "1.80" }),
         "type": "limit", "time_in_force": "day", "status": status, "created_at": TS,
         "filled_at": filled.then_some(TS),
-        "legs": if closing {
-            [child(long, "sell", "sell_to_close", "25.30", "A"),
-             child(short, "buy", "buy_to_close", "24.00", "B")]
-        } else {
-            [child(long, "buy", "buy_to_open", "24.50", "A"),
-             child(short, "sell", "sell_to_open", "22.70", "B")]
-        }
+        "legs": legs
     })
+}
+
+#[rstest]
+#[case::missing(None)]
+#[case::null(Some(Value::Null))]
+fn requires_type_for_parents_and_standalone_orders(#[case] order_type: Option<Value>) {
+    let parent = response("COMBO-OPEN", "new", INDEX_LEGS);
+    let mut standalone = parent["legs"][0].clone();
+    standalone["order_class"] = json!("simple");
+    for mut order in [parent, standalone] {
+        order.as_object_mut().unwrap().remove("type");
+        if let Some(value) = &order_type {
+            order["type"] = value.clone();
+        }
+        let error = serde_json::from_value::<BrokerOrder>(order).unwrap_err();
+        assert!(error.to_string().contains("type"));
+    }
+}
+
+#[rstest]
+fn accepts_an_equity_leg_in_a_broker_mleg_response() {
+    let mut parent = response("COMBO-OPEN", "new", EQUITY_LEGS);
+    let stock = &mut parent["legs"][0];
+    stock["symbol"] = json!("AAPL");
+    stock["asset_class"] = json!("us_equity");
+    stock["qty"] = json!("100");
+    stock["ratio_qty"] = json!("100");
+    let order: BrokerOrder = serde_json::from_value(parent).unwrap();
+    let legs = order.legs.unwrap();
+    assert_eq!(legs.len(), 2);
+    assert_eq!(legs[0].symbol, "AAPL");
+    assert!(!legs[0].supported());
 }
 
 fn spread_claims(ids: &[InstrumentId]) -> Cache {
@@ -307,9 +345,11 @@ async fn rest_fixture(
                 if id != "COMBO-CANCEL" {
                     let fill = response(id, "filled", symbols);
                     ws.send(update(&fill["legs"][0], "fill")).unwrap();
-                    let mut without_legs = fill.clone();
-                    without_legs["legs"] = Value::Null;
-                    ws.send(update(&without_legs, "fill")).unwrap();
+                    if id == "COMBO-CLOSE" {
+                        let mut without_legs = fill.clone();
+                        without_legs["legs"] = Value::Null;
+                        ws.send(update(&without_legs, "fill")).unwrap();
+                    }
                     ws.send(update(&fill, "fill")).unwrap();
                 }
                 expected
@@ -543,6 +583,11 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
                 panic!("Expected combo leg fill");
             };
             assert_eq!(fill.instrument_id, leg_id);
+            let suffix = ["A", "B"][index];
+            assert_eq!(
+                fill.venue_order_id.as_str(),
+                format!("{name}-{suffix}-LEG-1")
+            );
             assert!(fill.client_order_id.as_str().contains("-LEG-"));
             assert_eq!(fill.order_side == side, index == 0);
         }
@@ -550,6 +595,7 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
             panic!("Expected combo parent fill");
         };
         assert_eq!(fill.instrument_id, id);
+        assert_eq!(fill.venue_order_id, venue_id);
         assert_eq!(fill.last_px, Price::from(filled));
         assert_eq!(fill.order_side, side);
         let reports = client
