@@ -44,7 +44,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     common::{connect_websocket, credential::AlpacaCredentials, with_broker_code},
-    market_data::{StockBar, StockQuote, StockTrade},
+    market_data::{StockBar, StockQuote, StockStatus, StockTrade},
     provider::instrument_id,
 };
 
@@ -53,6 +53,7 @@ pub(crate) enum StockChannel {
     Quotes,
     Trades,
     Bars,
+    Statuses,
 }
 
 const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,6 +67,8 @@ pub(crate) struct StockSubscriptions {
     trades: BTreeSet<Symbol>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     bars: BTreeSet<Symbol>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    statuses: BTreeSet<Symbol>,
 }
 
 impl StockSubscriptions {
@@ -79,6 +82,7 @@ impl StockSubscriptions {
             StockChannel::Quotes => &mut self.quotes,
             StockChannel::Trades => &mut self.trades,
             StockChannel::Bars => &mut self.bars,
+            StockChannel::Statuses => &mut self.statuses,
         };
         let mut changed = false;
         for symbol in symbols {
@@ -91,16 +95,35 @@ impl StockSubscriptions {
         changed
     }
 
-    fn sets(&self) -> [&BTreeSet<Symbol>; 3] {
-        [&self.quotes, &self.trades, &self.bars]
+    fn for_feed(&self, feed: &str) -> Self {
+        // Only the primary equity connection subscribes to CTA/UTP status.
+        if matches!(feed, "sip" | "iex") {
+            self.clone()
+        } else {
+            Self {
+                quotes: self.quotes.clone(),
+                trades: self.trades.clone(),
+                bars: self.bars.clone(),
+                ..Self::default()
+            }
+        }
+    }
+
+    fn sets(&self) -> [&BTreeSet<Symbol>; 4] {
+        [&self.quotes, &self.trades, &self.bars, &self.statuses]
     }
 
     pub(crate) fn symbols(&self) -> impl Iterator<Item = &Symbol> {
         self.sets().into_iter().flatten()
     }
 
-    fn sets_mut(&mut self) -> [&mut BTreeSet<Symbol>; 3] {
-        [&mut self.quotes, &mut self.trades, &mut self.bars]
+    fn sets_mut(&mut self) -> [&mut BTreeSet<Symbol>; 4] {
+        [
+            &mut self.quotes,
+            &mut self.trades,
+            &mut self.bars,
+            &mut self.statuses,
+        ]
     }
 
     fn is_empty(&self) -> bool {
@@ -433,7 +456,7 @@ impl StockStream {
         refresh: Arc<Notify>,
     ) -> anyhow::Result<()> {
         let mut state = FeedSubscriptions {
-            desired: subscriptions.borrow_and_update().clone(),
+            desired: subscriptions.borrow_and_update().for_feed(self.feed),
             ..FeedSubscriptions::default()
         };
         let mut synchronize = true;
@@ -455,7 +478,7 @@ impl StockStream {
                     if changed.is_err() {
                         return Ok(());
                     }
-                    state.set_desired(subscriptions.borrow_and_update().clone());
+                    state.set_desired(subscriptions.borrow_and_update().for_feed(self.feed));
                     synchronize = state.pending.is_none();
                 }
                 () = &mut deadline, if state.pending.is_some() => {
@@ -474,7 +497,7 @@ impl StockStream {
                         }
                         self.authenticate(message_epoch).await?;
                         self.authenticated_epoch = message_epoch;
-                        state.reconnect(subscriptions.borrow_and_update().clone());
+                        state.reconnect(subscriptions.borrow_and_update().for_feed(self.feed));
                         refresh.notify_one();
                         synchronize = true;
                     } else if message_epoch == self.authenticated_epoch {
@@ -541,6 +564,7 @@ fn dispatch(
                 "q" => StockChannel::Quotes,
                 "t" => StockChannel::Trades,
                 "b" => StockChannel::Bars,
+                "s" => StockChannel::Statuses,
                 "subscription" => {
                     response = Some(SubscriptionResponse::Confirmed(serde_json::from_str(raw)?));
                     continue;
@@ -566,6 +590,13 @@ fn dispatch(
             StockChannel::Trades => {
                 let (id, trade) = StockTrade::from_stream(raw, known_id)?;
                 Data::Trade(trade.tick(id, ts_init)?)
+            }
+            StockChannel::Statuses => {
+                let (id, row) = StockStatus::from_stream(raw, known_id)?;
+                let Some(status) = row.status(id, ts_init)? else {
+                    continue;
+                };
+                Data::InstrumentStatus(status)
             }
             StockChannel::Bars => {
                 let (id, bar) = StockBar::from_stream(raw, known_id)?;
@@ -625,6 +656,7 @@ pub(crate) fn validate_live_bar(bar_type: BarType) -> anyhow::Result<()> {
 mod tests {
     use futures_util::{SinkExt, StreamExt};
     use nautilus_core::datetime::iso8601_to_unix_nanos;
+    use nautilus_model::enums::MarketStatusAction;
     use rstest::rstest;
     use serde_json::{Value, json};
     use tokio::net::{TcpListener, TcpStream};
@@ -688,6 +720,57 @@ mod tests {
         assert!(error.to_string().contains(reason), "{error:#}");
         assert!(matches!(rx.try_recv(), Ok(DataEvent::Data(Data::Quote(_)))));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case("B", "2", Some(MarketStatusAction::Halt), Some(false))]
+    #[case("A", "3", Some(MarketStatusAction::Trading), Some(true))]
+    #[case("C", "P", Some(MarketStatusAction::Pause), Some(false))]
+    #[case("B", "F", None, None)] // LULD indicator alone does not establish a halt.
+    #[case("A", "7", None, None)] // Imbalance
+    #[case("C", "?", None, None)]
+    fn stock_status_maps_only_trading_transitions(
+        #[case] tape: &str,
+        #[case] code: &str,
+        #[case] action: Option<MarketStatusAction>,
+        #[case] trading: Option<bool>,
+    ) {
+        let status = json!({"T":"s", "S":"SPY", "z":tape, "sc":code, "t":"2026-11-27T16:31:00Z"});
+        let quote: Vec<Value> = serde_json::from_str(MIXED).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        dispatch(
+            &serde_json::to_vec(&json!([status, quote[0]])).unwrap(),
+            &tx.into(),
+        )
+        .unwrap();
+        if let Some(action) = action {
+            let DataEvent::Data(Data::InstrumentStatus(row)) = rx.try_recv().unwrap() else {
+                panic!("Expected SPY status");
+            };
+            assert_eq!(row.instrument_id, instrument_id("SPY").unwrap());
+            assert_eq!(row.action, action);
+            assert_eq!(row.is_trading, trading);
+            assert_eq!(row.is_quoting, None);
+            assert_eq!(row.reason, None);
+            assert_eq!(row.trading_event.unwrap().as_str(), code);
+        }
+        assert!(matches!(rx.try_recv(), Ok(DataEvent::Data(Data::Quote(_)))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case("sip", true)]
+    #[case("iex", true)]
+    #[case("boats", false)]
+    #[case("overnight", false)]
+    fn stock_status_uses_the_primary_feed(#[case] feed: &str, #[case] primary: bool) {
+        let mut subscriptions = StockSubscriptions::default();
+        let symbol = Symbol::from("SPY");
+        subscriptions.change(StockChannel::Statuses, [symbol], true);
+        subscriptions.change(StockChannel::Quotes, [symbol], true);
+        let desired = subscriptions.for_feed(feed);
+        assert_eq!(desired.statuses.contains(&symbol), primary);
+        assert!(desired.quotes.contains(&symbol));
     }
 
     #[rstest]

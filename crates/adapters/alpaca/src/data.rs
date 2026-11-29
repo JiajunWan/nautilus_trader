@@ -38,9 +38,10 @@ use nautilus_common::{
         data::{
             BarsResponse, DataRequestFailed, DataResponse, InstrumentResponse, InstrumentsResponse,
             QuotesResponse, RequestBars, RequestInstrument, RequestInstruments, RequestQuotes,
-            RequestTrades, SubscribeBars, SubscribeInstrument, SubscribeInstruments,
-            SubscribeQuotes, SubscribeTrades, TradesResponse, UnsubscribeBars,
-            UnsubscribeInstrument, UnsubscribeInstruments, UnsubscribeQuotes, UnsubscribeTrades,
+            RequestTrades, SubscribeBars, SubscribeInstrument, SubscribeInstrumentStatus,
+            SubscribeInstruments, SubscribeQuotes, SubscribeTrades, TradesResponse,
+            UnsubscribeBars, UnsubscribeInstrument, UnsubscribeInstrumentStatus,
+            UnsubscribeInstruments, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
@@ -73,7 +74,7 @@ use crate::{
 
 const MAX_HISTORY_REQUESTS: usize = 4;
 
-/// Native Alpaca quotes, trades, bars and instrument definitions.
+/// Native Alpaca quotes, trades, bars, trading status and instrument definitions.
 #[derive(Debug)]
 pub struct AlpacaDataClient {
     client_id: ClientId,
@@ -140,7 +141,7 @@ impl AlpacaDataClient {
             .partition(|symbol| is_option_symbol(symbol.as_str()));
         if !options.is_empty() {
             ensure!(
-                !matches!(channel, StockChannel::Bars),
+                matches!(channel, StockChannel::Quotes | StockChannel::Trades),
                 "Alpaca option streams provide quotes and trades"
             );
             ensure!(
@@ -451,6 +452,13 @@ impl DataClient for AlpacaDataClient {
         Ok(())
     }
 
+    fn subscribe_instrument_status(
+        &mut self,
+        cmd: SubscribeInstrumentStatus,
+    ) -> anyhow::Result<()> {
+        self.change_subscription(StockChannel::Statuses, &cmd.instrument_ids, true)
+    }
+
     fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> anyhow::Result<()> {
         self.change_subscription(StockChannel::Quotes, &cmd.instrument_ids, true)
     }
@@ -466,6 +474,13 @@ impl DataClient for AlpacaDataClient {
             ids.push(bar_type.instrument_id());
         }
         self.change_subscription(StockChannel::Bars, &ids, true)
+    }
+
+    fn unsubscribe_instrument_status(
+        &mut self,
+        cmd: &UnsubscribeInstrumentStatus,
+    ) -> anyhow::Result<()> {
+        self.change_subscription(StockChannel::Statuses, &cmd.instrument_ids, false)
     }
 
     fn unsubscribe_quotes(&mut self, cmd: &UnsubscribeQuotes) -> anyhow::Result<()> {

@@ -1,0 +1,5 @@
+[
+  {"T":"s","S":"AAPL","sc":"H","sm":"Trading Halt","rc":"T12","rm":"Trading Halted; For information requested by NASDAQ","t":"2021-02-22T19:15:00Z","z":"C"},
+  {"T":"s","S":"AAPL","sc":"Q","sm":"Quotation Resumption","rc":"T7","rm":"Quotation-Only Period","t":"2021-02-22T19:20:00.123456789Z","z":"C"},
+  {"T":"s","S":"AAPL","sc":"T","sm":"Trading Resumption","rc":"","rm":"","t":"2021-02-22T19:25:00Z","z":"C"}
+]

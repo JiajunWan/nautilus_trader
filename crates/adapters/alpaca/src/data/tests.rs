@@ -20,18 +20,20 @@ use axum::{
 };
 use futures_util::SinkExt;
 use nautilus_common::live::runner::set_data_event_sender;
+use nautilus_core::datetime::iso8601_to_unix_nanos;
 use nautilus_model::{
     data::Data,
+    enums::MarketStatusAction,
     instruments::{Instrument, InstrumentAny},
 };
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
     time::timeout,
 };
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
 use super::*;
 
@@ -229,6 +231,153 @@ fn equal_timestamps_use_last_row_and_unchanged_reads_advance_version() {
     );
 }
 
+async fn accept_stock_socket(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+    let mut socket = accept_async(listener.accept().await.unwrap().0)
+        .await
+        .unwrap();
+    let auth = socket.next().await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&auth.into_data()).unwrap()["action"],
+        "auth"
+    );
+    socket
+        .send(Message::text(r#"[{"T":"success","msg":"authenticated"}]"#))
+        .await
+        .unwrap();
+    socket
+}
+
+#[tokio::test]
+async fn stock_status_resubscribes_between_quotation_and_trading_resumption() {
+    timeout(Duration::from_secs(15), async {
+        let (mut cfg, mut requests, mut events) = fixture().await;
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.base_url_ws_public = Some(format!("ws://{}", ws.local_addr().unwrap()));
+        cfg.update_instruments_interval_mins = 0;
+        let mut client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+        let http = tokio::spawn(async move {
+            // The existing definition refresh runs once at startup and once at reconnect.
+            for _ in 0..2 {
+                let (uri, reply) = requests.recv().await.unwrap();
+                assert_eq!(uri.path(), "/v2/assets");
+                reply
+                    .send((StatusCode::OK, Json(json!([asset("AAPL", "NASDAQ")]))))
+                    .unwrap();
+            }
+            requests
+        });
+        let (connected, mut socket) = tokio::join!(client.connect(), accept_stock_socket(&ws));
+        connected.unwrap();
+        let id = next_instrument(&mut events).await.id();
+        let subscribe = |ids: Vec<InstrumentId>| {
+            SubscribeInstrumentStatus::new(
+                ids,
+                None,
+                Some(*ALPACA),
+                UUID4::new(),
+                0.into(),
+                None,
+                None,
+            )
+        };
+        let option = InstrumentId::from("SPY270115C00650000.ALPACA");
+        assert!(
+            client
+                .subscribe_instrument_status(subscribe(vec![id, option]))
+                .is_err()
+        );
+        assert!(client.subscriptions.borrow().symbols().next().is_none());
+        assert!(
+            client
+                .option_subscriptions
+                .borrow()
+                .symbols()
+                .next()
+                .is_none()
+        );
+        client
+            .subscribe_instrument_status(subscribe(vec![id]))
+            .unwrap();
+
+        let rows: Vec<Value> =
+            serde_json::from_str(include_str!("../../test_data/stock_status.json")).unwrap();
+        for (i, row) in rows.iter().enumerate() {
+            if i == 2 {
+                drop(socket);
+                socket = accept_stock_socket(&ws).await;
+            }
+            if i != 1 {
+                let msg = socket.next().await.unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&msg.into_data()).unwrap(),
+                    json!({"action":"subscribe","statuses":["AAPL"]})
+                );
+                socket
+                    .send(Message::text(
+                        r#"[{"T":"subscription","statuses":["AAPL"]}]"#,
+                    ))
+                    .await
+                    .unwrap();
+            }
+            socket
+                .send(Message::text(json!([row]).to_string()))
+                .await
+                .unwrap();
+            let Some(DataEvent::Data(Data::InstrumentStatus(status))) = events.recv().await else {
+                panic!("Expected Alpaca status");
+            };
+            assert_eq!(status.instrument_id, id);
+            assert_eq!(
+                status.ts_event,
+                iso8601_to_unix_nanos(row["t"].as_str().unwrap()).unwrap()
+            );
+            assert!(status.ts_init > status.ts_event);
+            let (action, trading, quoting) = [
+                (MarketStatusAction::Halt, false, None),
+                (MarketStatusAction::Quoting, false, Some(true)),
+                (MarketStatusAction::Trading, true, None),
+            ][i];
+            assert_eq!(
+                (status.action, status.is_trading, status.is_quoting),
+                (action, Some(trading), quoting)
+            );
+            if i == 0 {
+                assert_eq!(
+                    status.reason.unwrap().as_str(),
+                    "T12: Trading Halted; For information requested by NASDAQ"
+                );
+                assert_eq!(status.trading_event.unwrap().as_str(), "H: Trading Halt");
+            }
+        }
+
+        client
+            .unsubscribe_instrument_status(&UnsubscribeInstrumentStatus::new(
+                id,
+                None,
+                Some(*ALPACA),
+                UUID4::new(),
+                0.into(),
+                None,
+                None,
+            ))
+            .unwrap();
+        let msg = socket.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&msg.into_data()).unwrap(),
+            json!({"action":"unsubscribe","statuses":["AAPL"]})
+        );
+        socket
+            .send(Message::text(r#"[{"T":"subscription","statuses":[]}]"#))
+            .await
+            .unwrap();
+        let mut requests = http.await.unwrap();
+        client.disconnect().await.unwrap();
+        assert!(requests.try_recv().is_err());
+    })
+    .await
+    .expect("Status subscribe, reconnect or unsubscribe timed out");
+}
+
 #[tokio::test]
 async fn reconnects_share_one_refresh_worker_and_rescan_all_equities() {
     let (mut cfg, mut requests, mut events) = fixture().await;
@@ -236,22 +385,13 @@ async fn reconnects_share_one_refresh_worker_and_rescan_all_equities() {
     cfg.base_url_ws_public = Some(format!("ws://{}", ws.local_addr().unwrap()));
     cfg.update_instruments_interval_mins = 0;
     let mut client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
-    let accept = || async {
-        let mut socket = accept_async(ws.accept().await.unwrap().0).await.unwrap();
-        let _auth = socket.next().await.unwrap().unwrap();
-        socket
-            .send(Message::text(r#"[{"T":"success","msg":"authenticated"}]"#))
-            .await
-            .unwrap();
-        socket
-    };
     let cycle = async {
         let (uri, reply) = requests.recv().await.unwrap();
         assert_eq!(uri.path(), "/v2/assets");
         reply
             .send((StatusCode::OK, Json(json!([asset("SPY", "A")]))))
             .unwrap();
-        accept().await
+        accept_stock_socket(&ws).await
     };
     let (connected, mut socket) = timeout(WAIT, async { tokio::join!(client.connect(), cycle) })
         .await
@@ -260,7 +400,7 @@ async fn reconnects_share_one_refresh_worker_and_rescan_all_equities() {
     assert_eq!(next_instrument(&mut events).await.symbol().as_str(), "SPY");
     for pass in 0..2 {
         drop(socket);
-        socket = timeout(WAIT, accept()).await.unwrap();
+        socket = timeout(WAIT, accept_stock_socket(&ws)).await.unwrap();
         let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
         assert_eq!(uri.path(), "/v2/assets");
         let mut rows = vec![asset("SPY", "B"), asset("NEW", "A")];

@@ -23,14 +23,15 @@ use std::{
 use anyhow::{Context, ensure};
 use nautilus_core::{UnixNanos, datetime::iso8601_to_unix_nanos};
 use nautilus_model::{
-    data::{Bar, BarType, QuoteTick, TradeTick, bar::get_bar_interval_ns},
-    enums::{AggressorSide, BarAggregation, PriceType},
+    data::{Bar, BarType, InstrumentStatus, QuoteTick, TradeTick, bar::get_bar_interval_ns},
+    enums::{AggressorSide, BarAggregation, MarketStatusAction, PriceType},
     identifiers::{InstrumentId, TradeId},
     types::{Price, Quantity},
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::value::RawValue;
+use ustr::Ustr;
 
 use crate::{
     http::{AlpacaHttpClient, PageTokens},
@@ -83,6 +84,61 @@ macro_rules! stock_payload {
             }
         }
     };
+}
+
+stock_payload! {
+    StockStatus {
+        #[serde(rename = "sc")]
+        code: String,
+        #[serde(rename = "sm")]
+        message: Option<String>,
+        #[serde(rename = "rc")]
+        reason_code: Option<String>,
+        #[serde(rename = "rm")]
+        reason_message: Option<String>,
+        #[serde(rename = "t")]
+        time: String,
+    }
+}
+
+impl StockStatus {
+    pub(super) fn status(
+        &self,
+        id: InstrumentId,
+        ts_init: Option<UnixNanos>,
+    ) -> anyhow::Result<Option<InstrumentStatus>> {
+        // CTA (2/3) and UTP (H/P/Q/T) have distinct lifecycle codes.
+        let (action, is_trading, is_quoting) = match self.code.as_str() {
+            "2" | "H" => (MarketStatusAction::Halt, false, None),
+            "P" => (MarketStatusAction::Pause, false, None),
+            "Q" => (MarketStatusAction::Quoting, false, Some(true)),
+            "3" | "T" => (MarketStatusAction::Trading, true, None),
+            _ => return Ok(None),
+        };
+        let ts_event = iso8601_to_unix_nanos(&self.time)?;
+        Ok(Some(InstrumentStatus::new(
+            id,
+            action,
+            ts_event,
+            ts_init.unwrap_or(ts_event),
+            status_label(self.reason_code.as_deref(), self.reason_message.as_deref()),
+            status_label(Some(&self.code), self.message.as_deref()),
+            Some(is_trading),
+            is_quoting,
+            None,
+        )))
+    }
+}
+
+fn status_label(code: Option<&str>, message: Option<&str>) -> Option<Ustr> {
+    match (
+        code.unwrap_or_default().trim(),
+        message.unwrap_or_default().trim(),
+    ) {
+        ("", "") => None,
+        (value, "") | ("", value) => Some(Ustr::from(value)),
+        (code, message) => Some(Ustr::from(&format!("{code}: {message}"))),
+    }
 }
 
 stock_payload! {

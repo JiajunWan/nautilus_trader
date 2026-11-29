@@ -35,6 +35,21 @@ Set `market_data_api_key` and `market_data_api_secret` together when the
 data entitlement is held by a different Alpaca account. This leaves order
 routing and instrument discovery in the configured trading environment.
 
+### Equity trading status
+
+Call `subscribe_instrument_status` for a stock or ETF to receive standard
+`InstrumentStatus` events from the configured SIP or IEX WebSocket. The adapter
+restores confirmed subscriptions after reconnect. Events describe transitions as
+they arrive. A subscription acknowledgement supplies no initial state and does
+not replay transitions missed while disconnected.
+
+CTA codes `2` and `3` mean halted and resumed. UTP `H` and `P` mean halted and
+paused. UTP `Q` enables quoting while trading remains halted, and `T` resumes
+trading. Other status codes, such as imbalance notices, do not publish a
+halt or resumption. The event carries the feed timestamp, the status code and
+message in `trading_event`, and the reason code and message in `reason` when
+available. [Alpaca Trading Status](https://docs.alpaca.markets/us/docs/real-time-stock-pricing-data#trading-status)
+
 ### Instrument definition refresh
 
 The data client reads definitions from the Trading API at startup, after a
