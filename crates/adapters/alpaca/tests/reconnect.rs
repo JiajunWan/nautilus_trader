@@ -662,3 +662,6 @@ mod startup;
 
 #[path = "reconnect/accounts.rs"]
 mod accounts;
+
+#[path = "reconnect/equity_status.rs"]
+mod equity_status;
