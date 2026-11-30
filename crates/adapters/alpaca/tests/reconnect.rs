@@ -26,7 +26,12 @@ use std::{
     time::Duration,
 };
 
-use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
+use axum::{
+    Json, Router,
+    extract::{Path, Query},
+    http::StatusCode,
+    routing::get,
+};
 use futures_util::{SinkExt, StreamExt};
 use nautilus_alpaca::{
     common::ALPACA_VENUE, config::AlpacaExecutionClientConfig, execution::AlpacaExecutionClient,
@@ -42,7 +47,7 @@ use nautilus_common::{
         },
     },
 };
-use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
+use nautilus_core::{DurationNanos, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
     data::Data,
@@ -577,7 +582,7 @@ async fn stream_update(ws: &mut WebSocketStream<TcpStream>, id: &str, filled: bo
 fn broker_api(
     submitted: mpsc::UnboundedSender<String>,
     queries: mpsc::UnboundedSender<String>,
-    attempts: mpsc::UnboundedSender<oneshot::Sender<StatusCode>>,
+    attempts: mpsc::UnboundedSender<(String, oneshot::Sender<StatusCode>)>,
     account_changed: Arc<AtomicBool>,
 ) -> Router {
     let filled_at = Arc::new(OnceLock::new());
@@ -617,20 +622,28 @@ fn broker_api(
                 queries.send(query["after"].clone()).unwrap();
                 let ts = filled_at
                     .get_or_init(|| get_atomic_clock_realtime().get_time_ns().to_rfc3339());
-                Json(
-                    json!([{"id":"trade","order_id":"GAP","symbol":"SPY","side":"buy",
-                 "qty":"1","cum_qty":"1","price":"650.00","transaction_time":ts}]),
-                )
+                let fill = |id, venue, time: &str| json!({
+                    "id": id, "order_id": venue, "symbol": "SPY", "side": "buy",
+                    "qty": "1", "cum_qty": "1", "price": "650.00", "transaction_time": time,
+                });
+
+                // This fill is inside the REST query's margin but before the recovery window
+                let after: UnixNanos = query["after"].parse().unwrap();
+                let older = (after + DurationNanos::from_micros(500)).to_rfc3339();
+                Json(json!([
+                    fill("older-trade", "OLDER", &older),
+                    fill("trade", "GAP", ts),
+                ]))
             }),
         )
         .route(
-            "/v2/orders/GAP",
-            get(async move || {
+            "/v2/orders/{venue_id}",
+            get(async move |Path(venue_id): Path<String>| {
                 let (tx, rx) = oneshot::channel();
-                attempts.send(tx).unwrap();
+                attempts.send((venue_id.clone(), tx)).unwrap();
                 let status: StatusCode = rx.await.unwrap();
                 if status.is_success() {
-                    Ok(Json(order("GAP", true)))
+                    Ok(Json(order(&venue_id, true)))
                 } else {
                     Err(status)
                 }
@@ -675,20 +688,24 @@ fn assert_account(
 }
 
 #[rstest]
-#[case::missing_order(StatusCode::NOT_FOUND, false)]
-#[case::temporary_rest_failure(StatusCode::SERVICE_UNAVAILABLE, false)]
-#[case::superseded_rest_snapshot(StatusCode::NOT_FOUND, true)]
+#[case::missing_order(&[StatusCode::NOT_FOUND], false)]
+#[case::repeated_missing_order(&[StatusCode::NOT_FOUND; 3], false)]
+#[case::temporary_rest_failure(&[StatusCode::SERVICE_UNAVAILABLE], false)]
+#[case::superseded_rest_snapshot(&[StatusCode::NOT_FOUND], true)]
 #[tokio::test]
-async fn recovers_fill_after_rest_fault(#[case] fault: StatusCode, #[case] reconnect_again: bool) {
+async fn recovers_fill_after_rest_fault(
+    #[case] faults: &[StatusCode],
+    #[case] reconnect_again: bool,
+) {
     tokio::time::timeout(
         Duration::from_secs(20),
-        exercise_recovery(fault, reconnect_again),
+        exercise_recovery(faults, reconnect_again),
     )
     .await
     .expect("Private stream did not recover");
 }
 
-async fn exercise_recovery(fault: StatusCode, reconnect_again: bool) {
+async fn exercise_recovery(faults: &[StatusCode], reconnect_again: bool) {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = AlpacaExecutionClientConfig::builder()
@@ -762,12 +779,21 @@ async fn exercise_recovery(fault: StatusCode, reconnect_again: bool) {
     drop(original);
 
     let mut replacement = accept_private(&ws).await;
-    let first = lookups.recv().await.unwrap();
+    let mut next_lookup = async || {
+        let (venue_id, reply) = lookups.recv().await.unwrap();
+        assert_eq!(
+            venue_id, "GAP",
+            "Only the in-window fill needs order details"
+        );
+        reply
+    };
+    let first = next_lookup().await;
     assert!(!client.is_connected());
     submit(&client, "BLOCKED");
     // A newer live event during backoff must not move the REST retry window past the missing fill
     stream_update(&mut replacement, "DURING", false).await;
-    first.send(fault).unwrap();
+    let (first_fault, remaining_faults) = faults.split_first().unwrap();
+    first.send(*first_fault).unwrap();
     let mut denied = false;
     loop {
         match events.recv().await.unwrap() {
@@ -784,19 +810,26 @@ async fn exercise_recovery(fault: StatusCode, reconnect_again: bool) {
         }
     }
     assert!(denied);
-    let retry = lookups.recv().await.unwrap();
-    assert_eq!(windows.recv().await.unwrap(), windows.recv().await.unwrap());
-    assert!(!client.is_connected());
-    assert!(posts.try_recv().is_err());
+    let window = windows.recv().await.unwrap();
+    let mut next_retry = async || {
+        let reply = next_lookup().await;
+        assert_eq!(windows.recv().await.unwrap(), window);
+        assert!(!client.is_connected());
+        assert!(events.try_recv().is_err());
+        assert!(posts.try_recv().is_err());
+        reply
+    };
+    for fault in remaining_faults {
+        next_retry().await.send(*fault).unwrap();
+    }
+    let retry = next_retry().await;
     if reconnect_again {
         // Supersede the socket while the previous epoch's successful REST response is in flight
         drop(replacement);
         replacement = accept_async(ws.accept().await.unwrap().0).await.unwrap();
         retry.send(StatusCode::OK).unwrap();
         acknowledge_private(&mut replacement).await;
-        let next = lookups.recv().await.unwrap();
-        assert!(!client.is_connected());
-        assert!(events.try_recv().is_err());
+        let next = next_retry().await;
         next.send(StatusCode::OK).unwrap();
     } else {
         retry.send(StatusCode::OK).unwrap();
@@ -810,6 +843,8 @@ async fn exercise_recovery(fault: StatusCode, reconnect_again: bool) {
     assert_eq!(report.order_status, OrderStatus::Filled);
     assert_eq!(report.venue_order_id.as_str(), "GAP");
     assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].venue_order_id, report.venue_order_id);
+    assert_eq!(fills[0].client_order_id, Some(ClientOrderId::from("GAP")));
     assert_eq!(fills[0].last_qty, Quantity::from(1));
     assert_eq!(fills[0].last_px, Price::from("650.00"));
     expect_account(&mut events, "0 USD", "0").await;
@@ -825,6 +860,7 @@ async fn exercise_recovery(fault: StatusCode, reconnect_again: bool) {
     assert!(client.is_connected());
     submit(&client, "AFTER");
     assert_eq!(posts.recv().await.unwrap(), "AFTER");
+    assert!(lookups.try_recv().is_err());
     client.disconnect().await.unwrap();
     server.abort();
 }
