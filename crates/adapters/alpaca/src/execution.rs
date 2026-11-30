@@ -82,6 +82,7 @@ use tokio::{
     sync::{mpsc, watch},
     time::{Instant, sleep_until},
 };
+use tokio_util::sync::CancellationToken;
 
 use self::{
     account_refresh::AccountSnapshots,
@@ -295,8 +296,14 @@ impl AlpacaExecutionClient {
         command: &'static str,
         task: impl Future<Output = anyhow::Result<()>> + Send + 'static,
     ) -> anyhow::Result<()> {
+        let shutdown = self.tasks.cancellation_token();
         self.tasks.spawn_named(command, async move {
-            if let Err(error) = task.await {
+            let result = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                result = task => result,
+            };
+            if let Err(error) = result {
                 log::error!("Alpaca {command} failed: {error:#}");
             }
         })?;
@@ -481,15 +488,18 @@ impl AlpacaExecutionClient {
         .await
     }
 
-    async fn close(&mut self) -> anyhow::Result<()> {
+    fn begin_shutdown(&mut self) -> anyhow::Result<()> {
         self.core.set_disconnected();
-        self.tasks.begin_shutdown();
-        self.order_state()?.stop_waiting_cancels(&self.emitter);
-        self.tasks.abort();
-        self.accounts.invalidate();
-        if let Some(session) = self.session.take() {
-            session.socket.disconnect().await;
+        self.session = None;
+        if self.tasks.is_open() {
+            self.tasks.begin_shutdown();
+            self.accounts.invalidate();
+            self.order_state()?.stop_waiting_cancels(&self.emitter);
         }
+        Ok(())
+    }
+
+    async fn drain_tasks(&self) -> anyhow::Result<()> {
         self.tasks
             .finish_shutdown(SHUTDOWN_TIMEOUT, SHUTDOWN_TIMEOUT)
             .await?;
@@ -553,27 +563,28 @@ impl ExecutionClient for AlpacaExecutionClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         self.core.set_stopped();
-        self.core.set_disconnected();
-        self.tasks.begin_shutdown();
-        self.order_state()?.stop_waiting_cancels(&self.emitter);
-        self.tasks.abort();
-        self.accounts.invalidate();
-        Ok(())
+        self.begin_shutdown()
+    }
+
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.stop()
+    }
+
+    fn dispose(&mut self) -> anyhow::Result<()> {
+        self.stop()
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
         if let Some(session) = &self.session {
-            if self.tasks.is_open() && session.is_open() {
+            if session.is_open() {
                 self.wait_connected(session).await?;
                 self.core.set_connected();
                 return Ok(());
             }
-            self.close().await?;
+            self.begin_shutdown()?;
         }
         if !self.tasks.is_open() {
-            self.tasks
-                .finish_shutdown(SHUTDOWN_TIMEOUT, SHUTDOWN_TIMEOUT)
-                .await?;
+            self.drain_tasks().await?;
             self.tasks.start_generation()?;
         }
 
@@ -638,12 +649,17 @@ impl ExecutionClient for AlpacaExecutionClient {
             accounts: Arc::clone(&self.accounts),
         });
         let (settlement_tx, settlement_rx) = watch::channel(epoch);
-        if let Err(error) = self.spawn(
+        if let Err(error) = self.tasks.spawn_named(
             "trade_updates",
-            Arc::clone(&task).run(rx, last_seen, settlement_tx),
+            Arc::clone(&task).run(
+                rx,
+                last_seen,
+                settlement_tx,
+                self.tasks.cancellation_token(),
+            ),
         ) {
             session.socket.disconnect().await;
-            return Err(error);
+            return Err(error.into());
         }
         let sender = get_exec_event_sender();
         let worker =
@@ -657,7 +673,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         }
         self.session = Some(session.clone());
         if let Err(error) = self.wait_connected(&session).await {
-            self.close().await?;
+            self.disconnect().await?;
             return Err(error);
         }
         log::info!("Connected Alpaca execution client {}", self.core.client_id);
@@ -683,7 +699,8 @@ impl ExecutionClient for AlpacaExecutionClient {
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
-        self.close().await
+        self.begin_shutdown()?;
+        self.drain_tasks().await
     }
 
     fn generate_account_state(
@@ -1338,14 +1355,19 @@ impl StreamTask {
         mut rx: StreamReceiver,
         last_seen: UnixNanos,
         settlement: watch::Sender<u64>,
-    ) -> anyhow::Result<()> {
+        shutdown: CancellationToken,
+    ) {
         let (dirty_tx, dirty_rx) = mpsc::channel(1);
         let result = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => Ok(()),
             result = self.run_session(&mut rx, last_seen, &dirty_tx, &settlement) => result,
             result = self.refresh_on_orders(dirty_rx) => result,
         };
         self.session.finish(&result).await;
-        result
+        if let Err(error) = result {
+            log::error!("Alpaca trade_updates failed: {error:#}");
+        }
     }
 
     async fn run_session(

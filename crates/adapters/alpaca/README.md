@@ -415,6 +415,12 @@ and modifications once reconciliation completes on the current connection.
 WebSocket and REST fills share a trade
 identifier derived from the broker order ID and cumulative filled quantity.
 
+Calling `stop()`, `reset()`, or `dispose()` on a connected execution client
+closes its private stream and stops its account, fee, and settlement tasks.
+A subsequent `connect()` waits for those tasks to exit before opening a new
+session. The same client retains order identities and previously seen trade IDs
+across a stop or reset, so replayed fills are counted once.
+
 After a restart, the adapter uses the cached Bracket, OTO, or OCO order list to
 identify active children that still lack a broker order ID. It requests the
 parent once per group with `nested=true` and binds its legs to the original

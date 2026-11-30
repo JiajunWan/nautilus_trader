@@ -71,6 +71,7 @@ struct Broker {
     client: AlpacaExecutionClient,
     socket: WebSocketStream<TcpStream>,
     ws_listener: TcpListener,
+    cache: Rc<RefCell<Cache>>,
     requests: mpsc::UnboundedReceiver<AccountReply>,
     events: mpsc::UnboundedReceiver<ExecutionEvent>,
     server: JoinHandle<()>,
@@ -139,6 +140,7 @@ impl Broker {
             client,
             socket,
             ws_listener,
+            cache,
             requests,
             events,
             server,
@@ -147,18 +149,16 @@ impl Broker {
         broker
     }
 
-    fn query(&self) {
-        self.client
-            .query_account(QueryAccount::new(
-                TraderId::from("TEST-001"),
-                Some(self.client.client_id()),
-                self.client.account_id(),
-                UUID4::new(),
-                0.into(),
-                None,
-                None,
-            ))
-            .unwrap();
+    fn query(&self) -> anyhow::Result<()> {
+        self.client.query_account(QueryAccount::new(
+            TraderId::from("TEST-001"),
+            Some(self.client.client_id()),
+            self.client.account_id(),
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        ))
     }
 
     async fn request(&mut self) -> AccountReply {
@@ -229,9 +229,9 @@ impl Broker {
 #[tokio::test]
 async fn delayed_query_cannot_overwrite_a_newer_account_snapshot() {
     let mut broker = Broker::connect(Router::new()).await;
-    broker.query();
+    broker.query().unwrap();
     let older = broker.request().await;
-    broker.query();
+    broker.query().unwrap();
     broker.request().await.send(Ok(snapshot("300"))).unwrap();
     broker.expect_snapshot("300").await;
 
@@ -247,9 +247,9 @@ async fn delayed_query_cannot_overwrite_a_newer_account_snapshot() {
 #[tokio::test]
 async fn a_failed_newer_query_does_not_discard_an_earlier_success() {
     let mut broker = Broker::connect(Router::new()).await;
-    broker.query();
+    broker.query().unwrap();
     let older = broker.request().await;
-    broker.query();
+    broker.query().unwrap();
     broker
         .request()
         .await
@@ -270,7 +270,7 @@ async fn coalesces_order_events_while_allowing_an_immediate_query() {
     broker.send_update("A", true).await;
     broker.send_update("B", false).await;
 
-    broker.query();
+    broker.query().unwrap();
     let explicit = timeout(Duration::from_secs(3), broker.request())
         .await
         .unwrap();
@@ -364,7 +364,7 @@ async fn reconnect_finishes_without_republishing_an_older_account_snapshot() {
     let finish_reconciliation = timeout(DEADLINE, fills.recv()).await.unwrap().unwrap();
     recovery.send(Ok(snapshot("200"))).unwrap();
     assert!(!broker.client.is_connected());
-    broker.query();
+    broker.query().unwrap();
     broker.request().await.send(Ok(snapshot("300"))).unwrap();
     broker.expect_snapshot("300").await;
     finish_reconciliation.send(()).unwrap();
@@ -591,4 +591,127 @@ async fn replays_option_settlement_on_startup_and_reconnect_without_bookkeeping_
     assert_eq!(replay.outcomes, recovered.outcomes);
     assert_eq!(replay.cash_by_currency, recovered.cash_by_currency);
     restarted.disconnect().await;
+}
+
+#[rstest::rstest]
+#[case::stop(AlpacaExecutionClient::stop, true)]
+#[case::reset(AlpacaExecutionClient::reset, true)]
+#[case::dispose(AlpacaExecutionClient::dispose, false)]
+#[tokio::test]
+async fn synchronous_shutdown_releases_the_session(
+    #[case] shutdown: fn(&mut AlpacaExecutionClient) -> anyhow::Result<()>,
+    #[case] restart: bool,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use nautilus_model::{
+        enums::{OrderSide, OrderType},
+        events::OrderEventAny,
+        identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
+        orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
+        types::Quantity,
+    };
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut broker = Broker::connect(Router::new()).await;
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    let id = ClientOrderId::from("LOCAL");
+    let venue = VenueOrderId::from("BROKER");
+    let account = broker.client.account_id();
+    let mut order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument)
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(2))
+        .build();
+    order
+        .apply(TestOrderEventStubs::submitted(&order, account))
+        .unwrap();
+    order
+        .apply(TestOrderEventStubs::accepted(&order, account, venue))
+        .unwrap();
+    let strategy = order.strategy_id();
+    broker
+        .cache
+        .borrow_mut()
+        .add_order(order, None, Some(broker.client.client_id()), false)
+        .unwrap();
+    broker
+        .client
+        .register_external_order(id, venue, instrument, strategy, 0.into());
+
+    let fill = |complete| {
+        let mut row = super::order(venue.as_str(), complete);
+        row["client_order_id"] = json!(id);
+        row["qty"] = json!("2");
+        row["filled_qty"] = json!(if complete { "2" } else { "1" });
+        row["status"] = json!(if complete {
+            "filled"
+        } else {
+            "partially_filled"
+        });
+        Message::text(
+            json!({"stream":"trade_updates","data":{
+                "event":if complete { "fill" } else { "partial_fill" }, "order":row,
+                "timestamp":super::TS, "qty":"1", "price":"500"
+            }})
+            .to_string(),
+        )
+    };
+    broker.socket.send(fill(false)).await.unwrap();
+    let ExecutionEvent::Order(OrderEventAny::Filled(first)) = broker.next_event().await else {
+        panic!("expected the first partial fill");
+    };
+
+    broker.query().unwrap();
+    let stale_account = broker.request().await;
+    shutdown(&mut broker.client).unwrap();
+    shutdown(&mut broker.client).unwrap();
+    assert!(!broker.client.is_connected());
+    assert!(broker.query().is_err());
+    let _ = stale_account.send(Ok(snapshot("999")));
+    let close = timeout(DEADLINE, broker.socket.next())
+        .await
+        .expect("old socket stayed open");
+    assert!(matches!(close, Some(Ok(Message::Close(_)))));
+    if restart {
+        broker.client.start().unwrap();
+        let (connected, socket, ()) = timeout(DEADLINE, async {
+            tokio::join!(
+                broker.client.connect(),
+                accept_private(&broker.ws_listener),
+                async {
+                    broker
+                        .requests
+                        .recv()
+                        .await
+                        .unwrap()
+                        .send(Ok(snapshot("200")))
+                        .unwrap();
+                }
+            )
+        })
+        .await
+        .unwrap();
+        connected.unwrap();
+        broker.socket = socket;
+        broker.expect_snapshot("200").await;
+        // Sending a new fill after the replay puts a deterministic barrier on the stream.
+        broker.socket.send(fill(false)).await.unwrap();
+        broker.socket.send(fill(true)).await.unwrap();
+        let ExecutionEvent::Order(OrderEventAny::Filled(second)) = broker.next_event().await else {
+            panic!("expected the remaining fill on the new session");
+        };
+        assert_ne!(first.trade_id, second.trade_id);
+        assert_eq!(
+            (
+                second.client_order_id,
+                second.venue_order_id,
+                second.strategy_id
+            ),
+            (id, venue, strategy)
+        );
+        broker.send_update("BARRIER", false).await;
+    }
+    assert!(broker.events.try_recv().is_err());
+    broker.disconnect().await;
 }
