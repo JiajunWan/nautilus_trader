@@ -404,6 +404,11 @@ continue, even when orders share a submission timestamp. Alpaca accepts time bou
 on the first request. On subsequent pages the adapter stops at the original
 exclusive end time.
 
+Fill reports include executions at both endpoints of the requested time window.
+For each supplied bound, the adapter extends the Alpaca `FILL` activity query
+outward by one millisecond and filters the returned executions by their
+original `transaction_time`. This also applies to queries scoped by broker order ID.
+
 Periodic open-order checks page through the current working orders without a
 submission-time cutoff. When you explicitly request full order reports, Alpaca
 only indexes submission time. The adapter pages through the requested scope

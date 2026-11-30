@@ -1014,9 +1014,7 @@ impl ExecutionClient for AlpacaExecutionClient {
                 && let Some(order) = self.order_state()?.combo_order(&snapshot)?
             {
                 let fill = combos::parent_fill(&snapshot, order, self.core.account_id, now())?;
-                if cmd.start.is_none_or(|start| fill.ts_event >= start)
-                    && cmd.end.is_none_or(|end| fill.ts_event <= end)
-                {
+                if reports::fill_in_window(fill.ts_event, cmd.start, cmd.end) {
                     result.push(fill);
                 }
             }

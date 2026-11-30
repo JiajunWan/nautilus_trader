@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use anyhow::{Context, ensure};
 use jiff::Timestamp;
 use nautilus_common::messages::execution::GenerateOrderStatusReports;
-use nautilus_core::{Params, UUID4, UnixNanos};
+use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos};
 use nautilus_model::{
     enums::{
         AccountType, AvgPxReconciliation, LiquiditySide, OrderSide, PositionSide,
@@ -435,7 +435,7 @@ pub(super) struct FillActivity {
     qty: Decimal,
     pub(super) cum_qty: Decimal,
     price: Decimal,
-    transaction_time: String,
+    transaction_time: UnixNanos,
 }
 
 impl FillActivity {
@@ -458,7 +458,7 @@ impl FillActivity {
             LiquiditySide::NoLiquiditySide,
             client_order_id,
             None,
-            timestamp(&self.transaction_time)?,
+            self.transaction_time,
             ts_init,
             None,
         ))
@@ -758,24 +758,42 @@ pub(super) async fn fills(
     start: Option<UnixNanos>,
     end: Option<UnixNanos>,
 ) -> anyhow::Result<Vec<FillActivity>> {
-    let query = ActivitiesQuery::new(start, end, order_id.map(|id| id.to_string()));
-    activities(http, "FILL", query, |fill: &FillActivity| &fill.id).await
+    // Paper activity bounds can omit fills at the exact execution timestamp.
+    const MARGIN: DurationNanos = DurationNanos::from_millis(1);
+    let query = ActivitiesQuery::new(
+        start.map(|ts| ts.saturating_sub(MARGIN)),
+        end.map(|ts| ts.saturating_add(MARGIN)),
+        order_id.map(|id| id.to_string()),
+    );
+    let mut fills = fill_activities(http, query).await?;
+    if start.is_some() || end.is_some() {
+        fills.retain(|fill| fill_in_window(fill.transaction_time, start, end));
+    }
+    Ok(fills)
 }
 
-pub(super) async fn activities<T: DeserializeOwned>(
+pub(super) async fn fill_activities(
     http: &AlpacaHttpClient,
-    activity_type: &str,
     mut query: ActivitiesQuery,
-    id: impl Fn(&T) -> &str,
-) -> anyhow::Result<Vec<T>> {
+) -> anyhow::Result<Vec<FillActivity>> {
     let mut result = Vec::new();
     loop {
-        let (page, more) = query.next_page(http, activity_type, &id).await?;
+        let (page, more) = query
+            .next_page(http, "FILL", |fill: &FillActivity| &fill.id)
+            .await?;
         result.extend(page);
         if !more {
             return Ok(result);
         }
     }
+}
+
+pub(super) fn fill_in_window(
+    ts: UnixNanos,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+) -> bool {
+    start.is_none_or(|start| ts >= start) && end.is_none_or(|end| ts <= end)
 }
 
 pub(super) async fn exact_order(

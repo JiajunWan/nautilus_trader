@@ -144,7 +144,8 @@ async fn fetch_fee_report(
     let wanted = requested_executions(&rows);
     if !wanted.is_empty() {
         let mut evidence = FillEvidence::default();
-        let fills = reports::fills(http, None, Some(fill_start), Some(end)).await?;
+        let query = reports::ActivitiesQuery::new(Some(fill_start), Some(end), None);
+        let fills = reports::fill_activities(http, query).await?;
         evidence.observe(
             unique_activities(fills, |fill| &fill.id, "fill")?.into_values(),
             &wanted,

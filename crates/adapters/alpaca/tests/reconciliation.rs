@@ -89,6 +89,7 @@ fn execution_client(origin: String) -> (AlpacaExecutionClient, Rc<RefCell<Cache>
 
 #[tokio::test]
 async fn startup_retains_old_working_orders_and_resolves_fill_only_orders() {
+    let fill_time = jiff::Timestamp::now().to_string();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let fixture_origin = origin.clone();
@@ -133,7 +134,7 @@ async fn startup_retains_old_working_orders_and_resolves_fill_only_orders() {
                     json!([{
                         "id": "actual-fill", "order_id": "old-filled", "symbol": "QQQ",
                         "side": "buy", "qty": "1", "cum_qty": "1", "price": "650.00",
-                        "transaction_time": "2026-11-18T17:30:00Z",
+                        "transaction_time": fill_time,
                     }])
                 }
                 "/v2/positions" => json!([{

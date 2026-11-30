@@ -288,6 +288,62 @@ async fn orders_follow_the_last_raw_id_across_equal_timestamps(
 }
 
 #[rstest]
+#[case::point(true, true, 100..102)]
+#[case::from(true, false, 100..103)]
+#[case::through(false, true, 0..102)]
+#[case::unbounded(false, false, 0..103)]
+#[tokio::test]
+async fn fills_keep_inclusive_transaction_times_across_pages(
+    #[case] from: bool,
+    #[case] through: bool,
+    #[case] expected: std::ops::Range<usize>,
+) {
+    let handler = move |Query(query): Query<HashMap<String, String>>| async move {
+        assert_eq!(query["order_id"], "fixture");
+        assert_eq!(
+            query.get("after").map(String::as_str),
+            from.then_some("2026-11-20T14:30:00.122456789Z")
+        );
+        assert_eq!(
+            query.get("until").map(String::as_str),
+            through.then_some("2026-11-20T14:30:00.124456789Z")
+        );
+        let ids = match query.get("page_token").map(String::as_str) {
+            None => 0..100,
+            Some("99") => 100..103,
+            token => panic!("Unexpected fill cursor {token:?}"),
+        };
+        let rows = ids.map(|id| {
+            let time = match id {
+                0..100 => EARLY,
+                100 => TAIL,
+                101 => SAME_TAIL,
+                _ => "2026-11-20T14:30:00.123456790Z",
+            };
+            json!({
+                "id": id.to_string(), "order_id": "fixture", "symbol": "SPY", "side": "buy",
+                "qty": "1", "cum_qty": (id + 1).to_string(), "price": "600", "transaction_time": time,
+            })
+        });
+        Json(rows.collect::<Vec<_>>())
+    };
+    let http = client(Router::new().route("/v2/account/activities/FILL", get(handler))).await;
+    let t = timestamp(TAIL).unwrap();
+    let rows = fills(
+        &http,
+        Some(VenueOrderId::from("fixture")),
+        from.then_some(t),
+        through.then_some(t),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+        expected.map(|id| id.to_string()).collect::<Vec<_>>()
+    );
+}
+
+#[rstest]
 #[case::account(None)]
 #[case::order(Some(VenueOrderId::from("fixture")))]
 #[tokio::test]
