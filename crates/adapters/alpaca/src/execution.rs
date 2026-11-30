@@ -236,22 +236,29 @@ impl AlpacaExecutionClient {
     ) -> anyhow::Result<()> {
         let mut state = self.order_state()?;
         state.bind_venue_id(venue_order_id, client_order_id);
-        if !option_spread::is_spread(instrument_id) || strategy_id.is_external() {
-            return Ok(());
-        }
-        let order = self.core.get_order(&client_order_id)?;
-        ensure!(
-            order.instrument_id() == instrument_id && order.strategy_id() == strategy_id,
-            "Alpaca external parent identity mismatch"
-        );
-        if order.is_closed()
+        let spread = option_spread::is_spread(instrument_id);
+        let cache = self.core.cache();
+        let order = cache.try_order_ref(&client_order_id)?;
+        let track = if spread {
+            !strategy_id.is_external() && !order.is_closed()
+        } else {
+            order.is_open() && order.venue_order_id() == Some(venue_order_id)
+        };
+        if !track
             || state
                 .working_order(client_order_id, venue_order_id)
                 .is_some()
         {
             return Ok(());
         }
+        ensure!(
+            order.instrument_id() == instrument_id && order.strategy_id() == strategy_id,
+            "Alpaca recovered order identity mismatch for {client_order_id}"
+        );
         state.register(&order);
+        if !spread {
+            return Ok(());
+        }
         drop(state);
         // An update can arrive after the startup snapshot but before the engine calls us.
         let http = self.http.clone();

@@ -15,7 +15,16 @@
 
 //! Tests recovery of cached orders and positions through native Alpaca connections.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -41,11 +50,12 @@ use nautilus_common::{
     messages::{ExecutionEvent, ExecutionReport},
     msgbus::{self, ShareableMessageHandler},
 };
-use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{DurationNanos, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::{
     ExecutionClientCore, builder::LiveNodeBuilder, config::LiveNodeConfig, node::LiveNodeHandle,
 };
 use nautilus_model::{
+    accounts::Account,
     data::{CustomData, Data, QuoteTick},
     enums::{
         AccountType, ContingencyType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce,
@@ -1171,4 +1181,155 @@ async fn configured_fee_sync_publishes_upserts_and_empty_polls_on_the_node_bus()
             .windows(2)
             .all(|pair| pair[0].through < pair[1].through)
     );
+}
+
+#[rstest]
+#[case::external_stock("AAPL", "us_equity", StrategyId::external(), OrderStatus::Canceled)]
+#[case::claimed_option(
+    "SPY261218C00650000",
+    "us_option",
+    StrategyId::from("CLAIM-001"),
+    OrderStatus::Expired
+)]
+#[tokio::test]
+async fn reconnect_recovers_imported_working_order(
+    #[case] symbol: &'static str,
+    #[case] asset_class: &'static str,
+    #[case] owner: StrategyId,
+    #[case] terminal: OrderStatus,
+) {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = AlpacaExecutionClientConfig::builder()
+        .api_key("fixture".into())
+        .api_secret("fixture".into())
+        .base_url_http(format!("http://{}", http.local_addr().unwrap()))
+        .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
+        .build();
+    let account = config.account_id;
+    let generation = Arc::new(AtomicUsize::new(0));
+    let account_generation = Arc::clone(&generation);
+    let list_generation = Arc::clone(&generation);
+    let (probes, mut probed) = mpsc::unbounded_channel();
+    let id = ClientOrderId::from("MANUAL-GTC");
+    let uuid = VenueOrderId::from("97bde636-20a8-4384-9946-b81f6410947e");
+    let submitted = get_atomic_clock_realtime()
+        .get_time_ns()
+        .saturating_sub(DurationNanos::from_secs(600));
+    let row = json!({
+        "id":uuid.as_str(), "client_order_id":id.as_str(), "symbol":symbol,
+        "asset_class":asset_class, "type":"limit",
+        "side":"buy", "time_in_force":"gtc", "qty":"1", "limit_price":"1.00",
+        "status":"new", "filled_qty":"0", "created_at":submitted.to_rfc3339()
+    });
+    let working = row.clone();
+    let app = Router::new()
+        .route("/v2/account", get(move || {
+            let cash = 10_000 + account_generation.load(Ordering::SeqCst);
+            async move { Json(json!({"account_number":"001","currency":"USD","cash":cash.to_string()})) }
+        }))
+        .route("/v2/positions", get(|| async { Json(json!([])) }))
+        .route("/v2/account/activities", get(|| async { Json(json!([])) }))
+        .route("/v2/account/activities/FILL", get(|Query(q): Query<HashMap<String, String>>| async move {
+            assert!(q.contains_key("after"));
+            Json(json!([]))
+        }))
+        .route("/v2/assets/AAPL", get(|| async { Json(json!({
+            "symbol":"AAPL","class":"us_equity","exchange":"NASDAQ","status":"active","tradable":true,"fractionable":true
+        })) }))
+        .route("/v2/options/contracts/{symbol}", get(move || async move { Json(json!({
+            "symbol":symbol, "root_symbol":"SPY", "underlying_symbol":"SPY",
+            "expiration_date":"2026-12-18", "type":"call", "style":"american", "strike_price":"650",
+            "size":"100","multiplier":"100","status":"active","tradable":true,
+            "deliverables":[{"type":"equity","symbol":"SPY","amount":"100","allocation_percentage":"100","settlement_method":"DTC","delayed_settlement":false}]
+        })) }))
+        .route("/v2/orders", get(move |Query(q): Query<HashMap<String, String>>| {
+            let rows = match q["status"].as_str() {
+                "open" if list_generation.load(Ordering::SeqCst) == 0 => json!([working]),
+                "open" => json!([]),
+                "all" if q.contains_key("after") => json!([]),
+                _ => panic!("Unexpected unbounded order history query: {q:?}"),
+            };
+            async move { Json(rows) }
+        }))
+        .route("/v2/orders/{uuid}", get(move |axum::extract::Path(target): axum::extract::Path<String>| {
+            probes.send(target).unwrap();
+            let mut row = row.clone();
+            row["status"] = json!(terminal.to_string().to_lowercase());
+            row["updated_at"] = json!(get_atomic_clock_realtime().get_time_ns().to_rfc3339());
+            async move { Json(row) }
+        }));
+    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let mut node = LiveNodeBuilder::from_config(LiveNodeConfig {
+        delay_post_stop: Duration::ZERO,
+        ..Default::default()
+    })
+    .unwrap()
+    .with_reconciliation_lookback_mins(5)
+    .add_exec_client(
+        Some("ALPACA".into()),
+        Box::new(AlpacaExecutionClientFactory),
+        Box::new(config),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let instrument = InstrumentId::from(format!("{symbol}.ALPACA").as_str());
+    if !owner.is_external() {
+        node.register_external_order_claims(owner, &[instrument])
+            .unwrap();
+    }
+    let handle = node.handle();
+    let cache = node.kernel().cache();
+    assert!(cache.borrow().order(&id).is_none());
+    let broker = async {
+        let mut socket = accept_private(&ws).await;
+        while !handle.is_running() {
+            tokio::task::yield_now().await;
+        }
+        {
+            let cache = cache.borrow();
+            let order = cache.order(&id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Accepted);
+            assert_eq!(order.strategy_id(), owner);
+            assert_eq!(order.venue_order_id(), Some(uuid));
+        }
+        assert!(probed.try_recv().is_err());
+        for round in 1..=2 {
+            generation.store(round, Ordering::SeqCst);
+            drop(socket);
+            socket = accept_private(&ws).await;
+            // The reconnect publishes this account balance after applying its order reports.
+            let cash = Money::from_decimal(Decimal::from(10_000 + round), Currency::USD()).unwrap();
+            while cache
+                .borrow()
+                .account(&account)
+                .and_then(|a| a.balance_total(Some(Currency::USD())))
+                != Some(cash)
+            {
+                tokio::task::yield_now().await;
+            }
+            let cache = cache.borrow();
+            let order = cache.order(&id).unwrap();
+            assert_eq!(order.status(), terminal);
+            assert_eq!(order.venue_order_id(), Some(uuid));
+            assert_eq!(order.strategy_id(), owner);
+            assert!(order.trade_ids().is_empty());
+            assert!(order.filled_qty().is_zero());
+            if round == 1 {
+                assert_eq!(probed.try_recv().unwrap(), uuid.as_str());
+            }
+            assert!(probed.try_recv().is_err());
+        }
+        handle.stop();
+        socket
+    };
+    let (result, _socket) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(node.run(), broker)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    node.dispose();
+    server.abort();
 }

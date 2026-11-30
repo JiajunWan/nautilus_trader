@@ -421,6 +421,11 @@ external order. To claim external orders at startup, configure
 `StrategyConfig.external_order_instrument_ids`. Native Rust strategies return
 the list from the `Strategy::external_order_instrument_ids` hook. Set
 `filter_unclaimed_external_orders` to omit orders without a strategy claim.
+After import, a working equity or single-leg option order is tracked under its
+assigned owner and current broker UUID. On private-stream reconnect, the adapter
+queries that UUID when the recent order list misses it. This recovers zero-fill
+cancellations and expiries of orders submitted before the reconnect window.
+A confirmed terminal order drops out of subsequent probes.
 Ownership of previously cached Nautilus orders is preserved.
 
 With an empty cache, claim the complete spread ID (for example,
