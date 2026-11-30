@@ -32,10 +32,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     future::Future,
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -74,7 +71,7 @@ use nautilus_model::{
     types::{AccountBalance, Currency, MarginBalance},
 };
 use nautilus_network::{
-    Message, RECONNECTED,
+    RECONNECTED,
     backoff::ExponentialBackoff,
     http::HttpClientError,
     websocket::{WebSocketClient, WebSocketConfig},
@@ -83,7 +80,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     sync::{mpsc, watch},
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep_until},
 };
 
 use self::{
@@ -98,16 +95,21 @@ use self::{
     updates::{CancelRoute, OrderState, TradeUpdate},
 };
 use crate::{
-    common::{ALPACA, connect_websocket, credential::AlpacaCredentials, enums::AlpacaEnvironment},
+    common::{
+        ALPACA,
+        credential::AlpacaCredentials,
+        enums::AlpacaEnvironment,
+        session::{
+            Handshake, RetryHandshake, Session, StreamReceiver, handshake_frame, wait_ready,
+        },
+    },
     config::AlpacaExecutionClientConfig,
     http::{AlpacaApiError, AlpacaHttpClient},
     option_provider::is_option_symbol,
     option_spread,
 };
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-type StreamReceiver = mpsc::UnboundedReceiver<(u64, Message)>;
 
 /// Native Alpaca execution client.
 pub struct AlpacaExecutionClient {
@@ -118,8 +120,7 @@ pub struct AlpacaExecutionClient {
     proxy_url: Option<SecretString>,
     http: AlpacaHttpClient,
     emitter: ExecutionEventEmitter,
-    socket: Option<Arc<WebSocketClient>>,
-    ready_epoch: Arc<AtomicU64>,
+    session: Option<Arc<Session>>,
     orders: Arc<Mutex<OrderState>>,
     cancel_wait: Duration,
     accounts: Arc<AccountSnapshots>,
@@ -176,8 +177,7 @@ impl AlpacaExecutionClient {
             proxy_url: config.proxy_url.clone(),
             http,
             emitter,
-            socket: None,
-            ready_epoch: Arc::new(AtomicU64::new(u64::MAX)),
+            session: None,
             orders: Arc::new(Mutex::new(OrderState::default())),
             cancel_wait: Duration::from_secs(config.http_timeout_secs),
             accounts: Arc::new(AccountSnapshots::default()),
@@ -471,14 +471,24 @@ impl AlpacaExecutionClient {
         Ok((venue_id, payload))
     }
 
+    async fn wait_connected(&self, session: &Session) -> anyhow::Result<()> {
+        wait_ready(|| {
+            Ok(
+                session.check_ready()?
+                    && self.core.cache().account(&self.core.account_id).is_some(),
+            )
+        })
+        .await
+    }
+
     async fn close(&mut self) -> anyhow::Result<()> {
         self.core.set_disconnected();
         self.tasks.begin_shutdown();
         self.order_state()?.stop_waiting_cancels(&self.emitter);
         self.tasks.abort();
         self.accounts.invalidate();
-        if let Some(socket) = self.socket.take() {
-            socket.disconnect().await;
+        if let Some(session) = self.session.take() {
+            session.socket.disconnect().await;
         }
         self.tasks
             .finish_shutdown(SHUTDOWN_TIMEOUT, SHUTDOWN_TIMEOUT)
@@ -490,11 +500,7 @@ impl AlpacaExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for AlpacaExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
-            && self.socket.as_ref().is_some_and(|socket| {
-                socket.is_active()
-                    && socket.connection_epoch() == self.ready_epoch.load(Ordering::Acquire)
-            })
+        self.core.is_connected() && self.session.as_ref().is_some_and(|s| s.is_ready())
     }
 
     fn client_id(&self) -> ClientId {
@@ -556,10 +562,12 @@ impl ExecutionClient for AlpacaExecutionClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.is_connected() {
-            return Ok(());
-        }
-        if self.socket.is_some() {
+        if let Some(session) = &self.session {
+            if self.tasks.is_open() && session.is_open() {
+                self.wait_connected(session).await?;
+                self.core.set_connected();
+                return Ok(());
+            }
             self.close().await?;
         }
         if !self.tasks.is_open() {
@@ -582,7 +590,6 @@ impl ExecutionClient for AlpacaExecutionClient {
             state.restore(orders.iter().map(|order| order.as_ref()));
         }
 
-        let (tx, mut rx) = mpsc::unbounded_channel();
         let config = WebSocketConfig::builder()
             .url(self.ws_url.clone())
             .maybe_proxy_url(
@@ -592,22 +599,12 @@ impl ExecutionClient for AlpacaExecutionClient {
             )
             .heartbeat_interval_secs(30)
             .build()?;
-        let socket = Arc::new(
-            connect_websocket(
-                config,
-                Arc::new(move |epoch, frame| {
-                    let _ = tx.send((epoch, frame));
-                }),
-            )
+        let (session, mut rx) = Session::connect(config)
             .await
-            .context("Connecting Alpaca private stream")?,
-        );
-        let epoch = socket.connection_epoch();
-        if let Err(error) = authenticate(&socket, &mut rx, &self.credentials, epoch).await {
-            socket.disconnect().await;
-            return Err(error);
-        }
-
+            .context("Connecting Alpaca private stream")?;
+        let epoch = session
+            .initial_handshake(&mut rx, &self.credentials)
+            .await?;
         let last_seen = now();
         // Subscribe first so account-changing orders during the initial REST read are buffered.
         let ticket = self.accounts.begin();
@@ -617,34 +614,35 @@ impl ExecutionClient for AlpacaExecutionClient {
             {
                 Ok(state) => state,
                 Err(e) => {
-                    socket.disconnect().await;
+                    session.socket.disconnect().await;
                     return Err(e);
                 }
             };
         self.publish_account_instruments().await;
 
-        if let Err(error) = self.accounts.publish(ticket, account, &self.emitter) {
-            socket.disconnect().await;
-            return Err(error);
+        if session.is_current(epoch) {
+            if let Err(error) = self.accounts.publish(ticket, account, &self.emitter) {
+                session.socket.disconnect().await;
+                return Err(error);
+            }
+            session.mark_ready(epoch);
         }
 
         let task = Arc::new(StreamTask {
-            socket: Arc::clone(&socket),
+            session: Arc::clone(&session),
             credentials: self.credentials.clone(),
             http: self.http.clone(),
             emitter: self.emitter.clone(),
             account_type: self.core.account_type,
             state: Arc::clone(&self.orders),
             accounts: Arc::clone(&self.accounts),
-            ready_epoch: Arc::clone(&self.ready_epoch),
         });
         let (settlement_tx, settlement_rx) = watch::channel(epoch);
-        self.ready_epoch.store(epoch, Ordering::Release);
         if let Err(error) = self.spawn(
             "trade_updates",
             Arc::clone(&task).run(rx, last_seen, settlement_tx),
         ) {
-            socket.disconnect().await;
+            session.socket.disconnect().await;
             return Err(error);
         }
         let sender = get_exec_event_sender();
@@ -657,8 +655,12 @@ impl ExecutionClient for AlpacaExecutionClient {
         if let Err(error) = self.spawn("option_settlement", worker) {
             log::warn!("Could not start Alpaca option settlement synchronization: {error}");
         }
+        self.session = Some(session.clone());
+        if let Err(error) = self.wait_connected(&session).await {
+            self.close().await?;
+            return Err(error);
+        }
         log::info!("Connected Alpaca execution client {}", self.core.client_id);
-        self.socket = Some(socket);
         self.core.set_connected();
         if let Some(settings) = self.fee_sync.clone() {
             let sender = get_exec_event_sender();
@@ -1241,18 +1243,18 @@ enum PrivateMessage {
     TradeUpdates(Box<TradeUpdate>),
 }
 
-async fn authenticate(
-    socket: &WebSocketClient,
-    rx: &mut StreamReceiver,
-    credentials: &AlpacaCredentials,
-    epoch: u64,
-) -> anyhow::Result<()> {
-    timeout(HANDSHAKE_TIMEOUT, async {
-        let auth = json!({"action":"auth","key":credentials.key(),"secret":credentials.secret()});
+impl Handshake for AlpacaCredentials {
+    async fn exchange(
+        &self,
+        socket: &WebSocketClient,
+        rx: &mut StreamReceiver,
+        epoch: u64,
+    ) -> anyhow::Result<()> {
+        let auth = json!({"action":"auth","key":self.key(),"secret":self.secret()});
         socket
             .send_text_on_connection(auth.to_string(), None, epoch)
             .await
-            .map_err(|_| anyhow::anyhow!("Sending Alpaca private authentication failed"))?;
+            .map_err(|_| RetryHandshake::Interrupted)?;
         match receive_handshake(rx, epoch).await? {
             PrivateMessage::Authorization { status } if status == "authorized" => {}
             _ => anyhow::bail!("Alpaca private WebSocket rejected authentication"),
@@ -1262,7 +1264,7 @@ async fn authenticate(
         socket
             .send_text_on_connection(listen.to_string(), None, epoch)
             .await
-            .map_err(|_| anyhow::anyhow!("Sending Alpaca private listen request failed"))?;
+            .map_err(|_| RetryHandshake::Interrupted)?;
         match receive_handshake(rx, epoch).await? {
             PrivateMessage::Listening { streams }
                 if streams.iter().any(|stream| stream == "trade_updates") =>
@@ -1271,27 +1273,12 @@ async fn authenticate(
             }
             _ => anyhow::bail!("Alpaca private WebSocket did not confirm trade_updates"),
         }
-    })
-    .await
-    .context("Alpaca private WebSocket handshake timed out")?
+    }
 }
 
 async fn receive_handshake(rx: &mut StreamReceiver, epoch: u64) -> anyhow::Result<PrivateMessage> {
-    while let Some((frame_epoch, frame)) = rx.recv().await {
-        if frame_epoch < epoch
-            || frame.is_control()
-            || (frame_epoch == epoch && frame.as_text() == Some(RECONNECTED))
-        {
-            continue;
-        }
-        ensure!(
-            frame_epoch == epoch,
-            "Alpaca private WebSocket changed during handshake"
-        );
-        return serde_json::from_slice(frame.as_bytes())
-            .map_err(|_| anyhow::anyhow!("Invalid Alpaca private handshake response"));
-    }
-    anyhow::bail!("Alpaca private WebSocket closed during handshake")
+    serde_json::from_slice(handshake_frame(rx, epoch).await?.as_bytes())
+        .map_err(|_| anyhow::anyhow!("Invalid Alpaca private handshake response"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1336,14 +1323,13 @@ impl RecoveryAttempt {
 
 #[derive(Debug)]
 struct StreamTask {
-    socket: Arc<WebSocketClient>,
+    session: Arc<Session>,
     credentials: AlpacaCredentials,
     http: AlpacaHttpClient,
     emitter: ExecutionEventEmitter,
     account_type: AccountType,
     state: Arc<Mutex<OrderState>>,
     accounts: Arc<AccountSnapshots>,
-    ready_epoch: Arc<AtomicU64>,
 }
 
 impl StreamTask {
@@ -1358,8 +1344,7 @@ impl StreamTask {
             result = self.run_session(&mut rx, last_seen, &dirty_tx, &settlement) => result,
             result = self.refresh_on_orders(dirty_rx) => result,
         };
-        self.ready_epoch.store(u64::MAX, Ordering::Release);
-        self.socket.disconnect().await;
+        self.session.finish(&result).await;
         result
     }
 
@@ -1378,7 +1363,7 @@ impl StreamTask {
                     biased;
                     () = sleep_until(attempt.deadline) => {
                         retry = self.recover(attempt, &mut backoff, last_seen).await?;
-                        if self.ready_epoch.load(Ordering::Acquire) == attempt.epoch {
+                        if self.session.is_ready_for(attempt.epoch) {
                             settlement.send_replace(attempt.epoch);
                         }
                         continue;
@@ -1391,21 +1376,19 @@ impl StreamTask {
             let Some((epoch, frame)) = frame else {
                 anyhow::bail!("Alpaca private WebSocket message stream closed");
             };
-            if epoch != self.socket.connection_epoch() || frame.is_control() {
+            if epoch != self.session.socket.connection_epoch() || frame.is_control() {
                 continue;
             }
             if frame.as_text() == Some(RECONNECTED) {
-                self.ready_epoch.store(u64::MAX, Ordering::Release);
-                retry = self
-                    .authenticate_current(rx, epoch)
-                    .await?
-                    .map(RecoveryAttempt::new);
+                if !self.session.is_ready_for(epoch) {
+                    let authenticated = self.session.authenticate(rx, &self.credentials).await?;
+                    retry = Some(RecoveryAttempt::new(authenticated));
+                }
                 continue;
             }
             match serde_json::from_slice::<PrivateMessage>(frame.as_bytes()) {
                 Ok(PrivateMessage::TradeUpdates(update)) => {
-                    if self.ready_epoch.load(Ordering::Acquire) == epoch && update.affects_account()
-                    {
+                    if self.session.is_ready_for(epoch) && update.affects_account() {
                         // Full means the pending account read already covers this notification.
                         let _ = dirty.try_send(());
                     }
@@ -1420,9 +1403,7 @@ impl StreamTask {
                         }
                         // Keep the original lookback until the gap is closed, even if newer
                         // WebSocket updates arrive during backoff or the socket reconnects again
-                        if self.is_current(epoch)
-                            && self.ready_epoch.load(Ordering::Acquire) == epoch
-                        {
+                        if self.session.is_ready_for(epoch) {
                             last_seen = last_seen.max(timestamp);
                         }
                         Ok::<(), anyhow::Error>(())
@@ -1443,30 +1424,6 @@ impl StreamTask {
         }
     }
 
-    fn is_current(&self, epoch: u64) -> bool {
-        self.socket.is_active() && self.socket.connection_epoch() == epoch
-    }
-
-    async fn authenticate_current(
-        &self,
-        rx: &mut StreamReceiver,
-        mut epoch: u64,
-    ) -> anyhow::Result<Option<u64>> {
-        loop {
-            let result = authenticate(&self.socket, rx, &self.credentials, epoch).await;
-            if !self.socket.is_active() {
-                return Ok(None);
-            }
-            let current = self.socket.connection_epoch();
-            if current == epoch {
-                result?;
-                return Ok(Some(epoch));
-            }
-            // The handshake may have consumed the replacement connection's notification
-            epoch = current;
-        }
-    }
-
     async fn recover(
         &self,
         mut attempt: RecoveryAttempt,
@@ -1474,16 +1431,16 @@ impl StreamTask {
         last_seen: UnixNanos,
     ) -> anyhow::Result<Option<RecoveryAttempt>> {
         let epoch = attempt.epoch;
-        if !self.is_current(epoch) {
+        if !self.session.is_current(epoch) {
             return Ok(None);
         }
         let result = Box::pin(self.reconcile(epoch, last_seen)).await;
-        if !self.is_current(epoch) {
+        if !self.session.is_current(epoch) {
             return Ok(None);
         }
         let error = match result {
             Ok(true) => {
-                self.ready_epoch.store(epoch, Ordering::Release);
+                self.session.mark_ready(epoch);
                 backoff.reset();
                 return Ok(None);
             }
@@ -1508,7 +1465,7 @@ impl StreamTask {
             &self.emitter,
             snapshot,
             ts_event,
-            || self.is_current(epoch),
+            || self.session.is_current(epoch),
         )
         .await
     }
@@ -1520,7 +1477,7 @@ impl StreamTask {
             reconciliation::snapshot(&self.http, &self.state, Some(start), false, false),
             reports::account_state(&self.http, self.emitter.account_id(), self.account_type),
         )?;
-        if !snapshot.complete || !self.is_current(epoch) {
+        if !snapshot.complete || !self.session.is_current(epoch) {
             return Ok(false);
         }
         for order in snapshot.orders.values().filter(|order| order.is_combo()) {
@@ -1537,7 +1494,7 @@ impl StreamTask {
         }
 
         let mut state = lock_state(&self.state)?;
-        if !self.is_current(epoch) {
+        if !self.session.is_current(epoch) {
             return Ok(false);
         }
         snapshot.resolve_groups(&mut state, &self.emitter)?;
@@ -1787,7 +1744,7 @@ mod tests {
 
     #[rstest]
     fn accepts_paper_binary_json_authorization() {
-        let frame = Message::binary(
+        let frame = nautilus_network::Message::binary(
             br#"{"stream":"authorization","data":{"status":"authorized","action":"authenticate"}}"#
                 .as_slice(),
         );

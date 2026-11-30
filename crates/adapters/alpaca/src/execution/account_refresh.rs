@@ -75,10 +75,10 @@ impl StreamTask {
     ) -> anyhow::Result<()> {
         while dirty.recv().await.is_some() {
             sleep(ACCOUNT_REFRESH_DELAY).await;
-            let epoch = self.socket.connection_epoch();
+            let epoch = self.session.socket.connection_epoch();
             let mut attempt = RecoveryAttempt::new(epoch);
             let mut backoff = recovery_backoff()?;
-            while self.is_current(epoch) && self.ready_epoch.load(Ordering::Acquire) == epoch {
+            while self.session.is_ready_for(epoch) {
                 // The channel has capacity one. Events received during this GET remain queued.
                 let _ = dirty.try_recv();
                 let ticket = self.accounts.begin();
@@ -88,7 +88,7 @@ impl StreamTask {
                     self.account_type,
                 )
                 .await;
-                if !self.is_current(epoch) || self.ready_epoch.load(Ordering::Acquire) != epoch {
+                if !self.session.is_ready_for(epoch) {
                     break; // Reconciliation reads the account on the next connection.
                 }
                 match result {

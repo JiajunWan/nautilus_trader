@@ -15,6 +15,8 @@
 
 //! Exercises diagnostics and strategy-facing rejections on the native execution client.
 
+mod common;
+
 use std::{cell::RefCell, rc::Rc, sync::Mutex, time::Duration};
 
 use axum::{Json, Router, http::StatusCode, routing::get};
@@ -180,7 +182,11 @@ async fn exercise_private_client() {
         }
         socket
     };
-    let (connected, mut socket) = tokio::join!(client.connect(), handshake);
+    let (connected, mut socket, _) = tokio::join!(
+        client.connect(),
+        handshake,
+        common::register_account(&cache, &mut events)
+    );
     connected.unwrap();
     for frame in [
         json!({"stream":"authorization","data":{"status":"canary-echo"}}),

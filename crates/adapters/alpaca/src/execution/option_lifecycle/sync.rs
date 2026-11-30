@@ -142,7 +142,7 @@ impl SettlementSync {
         };
         let activities = reader.activities(Some(after), through).await?;
         ensure!(
-            stream.is_current(epoch),
+            stream.session.is_current(epoch),
             "Alpaca settlement stream epoch changed"
         );
         if activities.is_empty() {
@@ -187,7 +187,7 @@ impl SettlementSync {
                 || last.broker_cash != account.cash
         });
         ensure!(
-            stream.is_current(epoch),
+            stream.session.is_current(epoch),
             "Alpaca settlement stream epoch changed"
         );
         if changed {
@@ -224,7 +224,7 @@ impl SettlementSync {
             let next_epoch = tokio::select! {
                 biased;
                 changed = epochs.changed() => changed,
-                result = read, if stream.is_current(epoch) => {
+                result = read, if stream.session.is_current(epoch) => {
                     if let Err(error) = result {
                         log::warn!("Alpaca option settlement read failed: {error:#}");
                     }

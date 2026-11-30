@@ -61,6 +61,9 @@ use tokio::{
 };
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
+mod common;
+use common::register_account;
+
 const TS: &str = "2026-11-18T16:00:00Z";
 
 #[rstest]
@@ -113,7 +116,7 @@ async fn refreshes_account_instruments_during_connect(#[case] orders_available: 
     let server = tokio::spawn(axum::serve(http, app).into_future());
     let (data_tx, mut data) = mpsc::unbounded_channel();
     set_data_event_sender(data_tx);
-    let (exec_tx, _exec) = mpsc::unbounded_channel();
+    let (exec_tx, mut exec) = mpsc::unbounded_channel();
     set_exec_event_sender(exec_tx);
     let cache = Rc::new(RefCell::new(Cache::default()));
     let core = ExecutionClientCore::new(
@@ -127,8 +130,12 @@ async fn refreshes_account_instruments_during_connect(#[case] orders_available: 
         cache.clone(),
     );
     let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
-    let (connected, _socket) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(client.connect(), accept_private(&ws))
+    let (connected, _socket, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            client.connect(),
+            accept_private(&ws),
+            register_account(&cache, &mut exec)
+        )
     })
     .await
     .unwrap();
@@ -171,6 +178,122 @@ async fn refreshes_account_instruments_during_connect(#[case] orders_available: 
     assert_eq!(updated.id(), InstrumentId::from("SPY.ALPACA"));
     assert_eq!(updated.info().unwrap().get_str("exchange"), Some("ARCA"));
     assert!(data.try_recv().is_err());
+    client.disconnect().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn startup_follows_the_current_private_session_and_waits_for_account_registration() {
+    tokio::time::timeout(Duration::from_secs(25), exercise_private_startup())
+        .await
+        .unwrap();
+}
+
+async fn exercise_private_startup() {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = AlpacaExecutionClientConfig::builder()
+        .api_key("fixture-key".into())
+        .api_secret("fixture-secret".into())
+        .base_url_http(format!("http://{}", http.local_addr().unwrap()))
+        .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
+        .build();
+    let (reads, mut accounts) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v2/account",
+            get(async move || {
+                let (tx, rx) = oneshot::channel::<u32>();
+                reads.send(tx).unwrap();
+                let cash = rx.await.unwrap().to_string();
+                Json(json!({"currency":"USD","cash":cash}))
+            }),
+        )
+        .fallback(get(|| async { Json(json!([])) }));
+    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let core = ExecutionClientCore::new(
+        TraderId::from("TEST-001"),
+        ClientId::from("ALPACA"),
+        *ALPACA_VENUE,
+        OmsType::Netting,
+        config.account_id,
+        config.account_type,
+        None,
+        cache.clone(),
+    );
+    let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
+    let broker = async {
+        let first = accept_private(&ws).await;
+        let stale = accounts.recv().await.unwrap();
+        drop(first);
+        let mut stalled = accept_async(ws.accept().await.unwrap().0).await.unwrap();
+        stale.send(100).unwrap();
+        let auth = stalled.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&auth.into_data()).unwrap()["action"],
+            "auth"
+        );
+        // Hold the second socket open without an auth ACK. The adapter must replace it.
+        let third = accept_private(&ws).await;
+        accounts.recv().await.unwrap().send(300).unwrap();
+        third
+    };
+    let mut current = {
+        let startup = client.connect();
+        tokio::pin!(startup);
+        let third = tokio::select! {
+            result = &mut startup => panic!("premature startup: {result:?}"),
+            third = broker => third,
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut startup)
+                .await
+                .is_err()
+        );
+        let state = register_account(&cache, &mut events).await;
+        assert_eq!(state.balances[0].total, Money::from("300 USD"));
+        startup.await.unwrap();
+        third
+    };
+    assert!(client.is_connected());
+    client.connect().await.unwrap();
+    stream_update(&mut current, "AFTER-RECONNECT", false).await;
+    assert!(
+        matches!(events.recv().await, Some(ExecutionEvent::Report(ExecutionReport::Order(r))) if r.venue_order_id.as_str() == "AFTER-RECONNECT")
+    );
+    drop(current);
+    let mut denied = accept_async(ws.accept().await.unwrap().0).await.unwrap();
+    let auth = denied.next().await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&auth.into_data()).unwrap()["action"],
+        "auth"
+    );
+    {
+        let reconnect = client.connect();
+        tokio::pin!(reconnect);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut reconnect)
+                .await
+                .is_err()
+        );
+        denied
+            .send(Message::text(
+                r#"{"stream":"authorization","data":{"status":"unauthorized"}}"#,
+            ))
+            .await
+            .unwrap();
+        assert!(
+            reconnect
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("rejected authentication")
+        );
+    }
+    assert!(!client.is_connected());
     client.disconnect().await.unwrap();
     server.abort();
 }
@@ -298,12 +421,12 @@ async fn exercise_group_recovery() {
         cache.clone(),
     );
     let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
-    let (connected, mut socket) = tokio::join!(client.connect(), accept_private(&ws));
+    let (connected, mut socket, _) = tokio::join!(
+        client.connect(),
+        accept_private(&ws),
+        register_account(&cache, &mut events)
+    );
     connected.unwrap();
-    assert!(matches!(
-        events.recv().await,
-        Some(ExecutionEvent::Account(_))
-    ));
 
     let orders = bracket_orders(trader, instrument);
     let [root_id, profit_id, stop_id] = orders.each_ref().map(|order| order.client_order_id());
@@ -483,6 +606,14 @@ async fn expect_account(
     let Some(ExecutionEvent::Account(state)) = events.recv().await else {
         panic!("Expected a fresh Alpaca account snapshot");
     };
+    assert_account(state, initial, reported_initial);
+}
+
+fn assert_account(
+    state: nautilus_model::events::AccountState,
+    initial: &str,
+    reported_initial: &str,
+) {
     assert!(state.is_reported);
     assert_eq!(state.account_type, AccountType::Margin);
     assert_eq!(state.balances.len(), 1);
@@ -565,10 +696,14 @@ async fn exercise_recovery(fault: StatusCode, reconnect_again: bool) {
             .unwrap();
         client.submit_order(cmd).unwrap();
     };
-    let (connected, original) = tokio::join!(client.connect(), accept_private(&ws));
+    let (connected, original, initial) = tokio::join!(
+        client.connect(),
+        accept_private(&ws),
+        register_account(&cache, &mut events)
+    );
     connected.unwrap();
     assert!(client.is_connected());
-    expect_account(&mut events, "125.24 USD", "125.239").await;
+    assert_account(initial, "125.24 USD", "125.239");
     client
         .query_account(QueryAccount::new(
             trader,

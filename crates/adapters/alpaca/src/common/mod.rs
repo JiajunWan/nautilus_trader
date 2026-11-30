@@ -15,6 +15,7 @@
 
 pub(crate) mod credential;
 pub mod enums;
+pub(crate) mod session;
 pub(crate) mod urls;
 
 use std::{fmt::Display, sync::LazyLock};

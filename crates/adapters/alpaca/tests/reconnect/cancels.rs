@@ -84,15 +84,15 @@ async fn connect(
         AccountId::from("ALPACA-001"),
         AccountType::Margin,
         None,
-        cache,
+        cache.clone(),
     );
     let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
-    let (connected, socket) = tokio::join!(client.connect(), accept_private(&ws));
+    let (connected, socket, _) = tokio::join!(
+        client.connect(),
+        accept_private(&ws),
+        super::register_account(&cache, &mut events)
+    );
     connected.unwrap();
-    assert!(matches!(
-        events.recv().await,
-        Some(ExecutionEvent::Account(_))
-    ));
 
     (client, socket, events, server)
 }

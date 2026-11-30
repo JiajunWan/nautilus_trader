@@ -230,7 +230,7 @@ impl SettlementReader<'_> {
         let mut backoff = recovery_backoff()?;
         loop {
             ensure!(
-                stream.is_current(epoch),
+                stream.session.is_current(epoch),
                 "Alpaca settlement stream epoch changed"
             );
             match request().await {

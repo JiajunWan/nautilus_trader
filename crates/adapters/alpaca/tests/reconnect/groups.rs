@@ -167,7 +167,7 @@ async fn restores_submitted_exits_of_a_filled_bracket(
         .build();
     let (tx, calls) = mpsc::channel();
     let server = tokio::spawn(axum::serve(http, bracket_api(parent, tx)).into_future());
-    let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     set_exec_event_sender(tx);
     let trader = TraderId::from("TEST-001");
     let client_id = ClientId::from("ALPACA");
@@ -212,6 +212,7 @@ async fn restores_submitted_exits_of_a_filled_bracket(
             .unwrap();
     }
     cache.add_instrument(instrument).unwrap();
+    let cache = Rc::new(RefCell::new(cache));
     let core = ExecutionClientCore::new(
         trader,
         client_id,
@@ -220,10 +221,14 @@ async fn restores_submitted_exits_of_a_filled_bracket(
         account,
         AccountType::Margin,
         None,
-        Rc::new(RefCell::new(cache)),
+        cache.clone(),
     );
     let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
-    let (connected, _socket) = tokio::join!(client.connect(), accept_private(&ws));
+    let (connected, _socket, _) = tokio::join!(
+        client.connect(),
+        accept_private(&ws),
+        super::register_account(&cache, &mut events)
+    );
     connected.unwrap();
 
     let complete_legs = parent == NestedParent::Complete;

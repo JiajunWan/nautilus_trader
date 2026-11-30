@@ -15,6 +15,9 @@
 
 use std::{cell::RefCell, rc::Rc};
 
+#[path = "../../tests/common/mod.rs"]
+mod common;
+
 use axum::{Json, Router, routing::get};
 use futures_util::{SinkExt, StreamExt};
 use nautilus_common::{
@@ -29,6 +32,7 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 use rstest::rstest;
+use tokio::time::timeout;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -482,7 +486,11 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
         Rc::clone(&cache),
     );
     let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
-    client.connect().await.unwrap();
+    let (result, _) = tokio::join!(
+        client.connect(),
+        common::register_account(&cache, &mut events)
+    );
+    result.unwrap();
 
     for (name, side, price, reduce_only, filled) in [
         ("COMBO-OPEN", OrderSide::Buy, "1.95", false, "1.80"),
@@ -700,20 +708,13 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
         );
     let rest_task = tokio::spawn(axum::serve(http, server).into_future());
 
-    let (new_epoch, mut epochs) = mpsc::unbounded_channel();
-    let (socket, original) = tokio::join!(
-        WebSocketClient::epoch_builder()
-            .config(WebSocketConfig::builder().url(ws_url).build().unwrap())
-            .epoch_handler(Arc::new(move |epoch, frame| {
-                if frame.as_text() == Some(RECONNECTED) {
-                    new_epoch.send(epoch).unwrap();
-                }
-            }))
-            .connect(),
+    let (session, original) = tokio::join!(
+        Session::connect(WebSocketConfig::builder().url(ws_url).build().unwrap()),
         async { accept_async(ws.accept().await.unwrap().0).await.unwrap() },
     );
-    let socket = Arc::new(socket.unwrap());
-    let epoch = socket.connection_epoch();
+    let (session, mut epochs) = session.unwrap();
+    let epoch = session.socket.connection_epoch();
+    session.mark_ready(epoch);
 
     let config = AlpacaExecutionClientConfig::builder()
         .api_key("fixture-key".into())
@@ -755,14 +756,13 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
     ));
 
     let task = Arc::new(StreamTask {
-        socket,
+        session,
         credentials,
         http,
         emitter,
         account_type: AccountType::Margin,
         state: Arc::new(Mutex::new(state)),
         accounts: Arc::new(AccountSnapshots::default()),
-        ready_epoch: Arc::new(AtomicU64::new(epoch)),
     });
     let old = Arc::clone(&task);
     let old_lookup = tokio::spawn(async move {
@@ -775,7 +775,8 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
     let release = pending.recv().await.unwrap();
     drop(original);
     let _replacement = accept_async(ws.accept().await.unwrap().0).await.unwrap();
-    let current = epochs.recv().await.unwrap();
+    let (current, marker) = epochs.recv().await.unwrap();
+    assert_eq!(marker.as_text(), Some(RECONNECTED));
     assert_ne!(epoch, current);
     release.send(()).unwrap();
     assert!(!old_lookup.await.unwrap().unwrap());
@@ -798,6 +799,6 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
     ));
     assert!(events.try_recv().is_err());
     assert!(lock_state(&task.state).unwrap().active_orders().is_empty());
-    task.socket.disconnect().await;
+    task.session.socket.disconnect().await;
     rest_task.abort();
 }

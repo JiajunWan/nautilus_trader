@@ -30,20 +30,24 @@ use nautilus_model::{
 };
 use nautilus_network::{
     RECONNECTED,
-    websocket::{WebSocketClient, WebSocketConfig, channel_epoch_message_handler},
+    websocket::{WebSocketClient, WebSocketConfig},
 };
 use option_wire::OptionMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::{
-    sync::{Notify, mpsc, watch},
+    sync::{Notify, watch},
     time::{Instant, sleep},
 };
-use tokio_tungstenite::tungstenite::Message;
+
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    common::{connect_websocket, credential::AlpacaCredentials, with_broker_code},
+    common::{
+        credential::AlpacaCredentials,
+        session::{Handshake, RetryHandshake, Session, StreamReceiver, handshake_frame},
+        with_broker_code,
+    },
     market_data::{StockBar, StockQuote, StockStatus, StockTrade, quote_has_two_sides},
     provider::instrument_id,
 };
@@ -315,8 +319,8 @@ impl WireFormat {
 
 #[derive(Debug)]
 pub(crate) struct StockStream {
-    socket: Arc<WebSocketClient>,
-    input: mpsc::UnboundedReceiver<(u64, Message)>,
+    pub(crate) session: Arc<Session>,
+    input: StreamReceiver,
     credential: AlpacaCredentials,
     feed: &'static str,
     format: WireFormat,
@@ -349,7 +353,6 @@ impl StockStream {
         proxy_url: Option<&str>,
         format: WireFormat,
     ) -> anyhow::Result<Self> {
-        let (handler, input) = channel_epoch_message_handler();
         let headers = match format {
             WireFormat::Json => Vec::new(),
             WireFormat::MsgPack => {
@@ -361,75 +364,28 @@ impl StockStream {
             .headers(headers)
             .maybe_proxy_url(proxy_url.map(str::to_owned))
             .build()?;
-        let socket = connect_websocket(config, handler)
+        let (session, mut input) = Session::connect(config)
             .await
             .with_context(|| format!("Connecting Alpaca {feed} stream"))?;
-        let epoch = socket.connection_epoch();
-        let mut stream = Self {
-            socket: Arc::new(socket),
+        let epoch = session
+            .initial_handshake(
+                &mut input,
+                &MarketHandshake {
+                    credential: &credential,
+                    feed,
+                    format,
+                },
+            )
+            .await?;
+        session.mark_ready(epoch);
+        Ok(Self {
+            session,
             input,
             credential,
             feed,
             format,
             authenticated_epoch: epoch,
-        };
-        if let Err(error) = stream.authenticate(epoch).await {
-            stream.socket.disconnect().await;
-            return Err(error);
-        }
-        Ok(stream)
-    }
-
-    pub(crate) fn socket(&self) -> Arc<WebSocketClient> {
-        self.socket.clone()
-    }
-
-    async fn authenticate(&mut self, epoch: u64) -> anyhow::Result<()> {
-        self.format
-            .send(
-                &self.socket,
-                epoch,
-                &Authentication {
-                    action: "auth",
-                    key: self.credential.key(),
-                    secret: self.credential.secret(),
-                },
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("Sending Alpaca {} authentication failed", self.feed))?;
-
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while let Some((message_epoch, frame)) = self.input.recv().await {
-                if message_epoch != epoch {
-                    continue;
-                }
-                let Some(payload) = payload(&frame) else {
-                    continue;
-                };
-                if payload == RECONNECTED.as_bytes() {
-                    continue;
-                }
-                let headers: Vec<Header<'_>> = match self.format {
-                    WireFormat::Json => serde_json::from_slice(payload).ok(),
-                    WireFormat::MsgPack => rmp_serde::from_slice(payload).ok(),
-                }
-                .with_context(|| format!("Invalid Alpaca {} authentication response", self.feed))?;
-                for header in headers {
-                    match (header.kind, header.msg) {
-                        ("success", Some("authenticated")) => return Ok(()),
-                        ("error", _) => anyhow::bail!(
-                            "Alpaca {} stream {}",
-                            self.feed,
-                            with_broker_code("authentication rejected", header.code)
-                        ),
-                        _ => {}
-                    }
-                }
-            }
-            anyhow::bail!("Alpaca {} stream closed during authentication", self.feed)
         })
-        .await
-        .with_context(|| format!("Alpaca {} stream authentication timed out", self.feed))?
     }
 
     pub(crate) async fn run(
@@ -442,10 +398,10 @@ impl StockStream {
         let result = self
             .run_session(&mut subscriptions, &sender, cancel, refresh)
             .await;
-        if let Err(error) = result {
+        if let Err(ref error) = result {
             log::error!("Alpaca {} stream stopped: {error:#}", self.feed);
         }
-        self.socket.disconnect().await;
+        self.session.finish(&result).await;
     }
 
     async fn run_session(
@@ -484,19 +440,24 @@ impl StockStream {
                 () = &mut deadline, if state.pending.is_some() => {
                     let pending = state.pending.take();
                     log::warn!("Alpaca {} subscription acknowledgement timed out for {pending:?}", self.feed);
-                    if self.authenticated_epoch == self.socket.connection_epoch() {
-                        let _ = self.socket.request_reconnect();
+                    if self.authenticated_epoch == self.session.socket.connection_epoch() {
+                        let _ = self.session.socket.request_reconnect();
                     }
                 }
                 received = self.input.recv() => {
                     let Some((message_epoch, frame)) = received else { return Ok(()) };
-                    let Some(payload) = payload(&frame) else { continue };
+                    if frame.is_control() { continue; }
+                    let payload = frame.as_bytes();
                     if payload == RECONNECTED.as_bytes() {
-                        if message_epoch != self.socket.connection_epoch() {
+                        if message_epoch == self.authenticated_epoch || !self.session.is_current(message_epoch) {
                             continue;
                         }
-                        self.authenticate(message_epoch).await?;
-                        self.authenticated_epoch = message_epoch;
+                        let protocol = MarketHandshake { credential: &self.credential, feed: self.feed, format: self.format };
+                        self.authenticated_epoch = tokio::select! {
+                            () = cancel.cancelled() => return Ok(()),
+                            result = self.session.authenticate(&mut self.input, &protocol) => result?,
+                        };
+                        self.session.mark_ready(self.authenticated_epoch);
                         state.reconnect(subscriptions.borrow_and_update().for_feed(self.feed));
                         refresh.notify_one();
                         synchronize = true;
@@ -506,7 +467,7 @@ impl StockStream {
                             WireFormat::MsgPack => dispatch_options(payload, sender)?,
                         };
                         if let Some(response) = response
-                            && message_epoch == self.socket.connection_epoch()
+                            && message_epoch == self.session.socket.connection_epoch()
                         {
                             state.handle_response(self.feed, response);
                             synchronize = true;
@@ -519,13 +480,17 @@ impl StockStream {
 
     async fn synchronize(&self, state: &mut FeedSubscriptions) -> anyhow::Result<()> {
         let epoch = self.authenticated_epoch;
-        if epoch != self.socket.connection_epoch() || !self.socket.is_active() {
+        if !self.session.is_current(epoch) {
             return Ok(());
         }
         if let Some(request) = state.next_request() {
-            match self.format.send(&self.socket, epoch, &request).await {
+            match self
+                .format
+                .send(&self.session.socket, epoch, &request)
+                .await
+            {
                 Ok(()) => state.pending = Some(request),
-                Err(e) if epoch != self.socket.connection_epoch() || !self.socket.is_active() => {
+                Err(e) if !self.session.is_current(epoch) => {
                     log::debug!("Alpaca {} subscription interrupted: {e}", self.feed);
                 }
                 Err(e) => return Err(e),
@@ -535,11 +500,57 @@ impl StockStream {
     }
 }
 
-fn payload(message: &Message) -> Option<&[u8]> {
-    match message {
-        Message::Text(text) => Some(text.as_bytes()),
-        Message::Binary(bytes) => Some(bytes),
-        _ => None,
+struct MarketHandshake<'a> {
+    credential: &'a AlpacaCredentials,
+    feed: &'static str,
+    format: WireFormat,
+}
+
+impl Handshake for MarketHandshake<'_> {
+    async fn exchange(
+        &self,
+        socket: &WebSocketClient,
+        rx: &mut StreamReceiver,
+        epoch: u64,
+    ) -> anyhow::Result<()> {
+        let Self {
+            credential,
+            feed,
+            format,
+        } = self;
+        format
+            .send(
+                socket,
+                epoch,
+                &Authentication {
+                    action: "auth",
+                    key: credential.key(),
+                    secret: credential.secret(),
+                },
+            )
+            .await
+            .map_err(|_| RetryHandshake::Interrupted)?;
+        loop {
+            let frame = handshake_frame(rx, epoch).await?;
+            let headers: Vec<Header<'_>> = match format {
+                WireFormat::Json => serde_json::from_slice(frame.as_bytes()).ok(),
+                WireFormat::MsgPack => rmp_serde::from_slice(frame.as_bytes()).ok(),
+            }
+            .with_context(|| format!("Invalid Alpaca {feed} authentication response"))?;
+            for header in headers {
+                match (header.kind, header.msg) {
+                    ("success", Some("authenticated")) => return Ok(()),
+                    ("error", _) if header.code == Some(404) => {
+                        return Err(RetryHandshake::Timeout.into());
+                    }
+                    ("error", _) => anyhow::bail!(
+                        "Alpaca {feed} stream {}",
+                        with_broker_code("authentication rejected", header.code)
+                    ),
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -668,6 +679,8 @@ mod tests {
     use rstest::rstest;
     use serde_json::{Value, json};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::{WebSocketStream, accept_async};
 
     use super::*;
@@ -1004,7 +1017,7 @@ mod tests {
 
     async fn receive_market(socket: &mut WebSocketStream<TcpStream>, format: WireFormat) -> Value {
         let message = socket.next().await.unwrap().unwrap();
-        let bytes = payload(&message).expect("Expected a market control request");
+        let bytes = &message.into_data();
         match format {
             WireFormat::Json => serde_json::from_slice(bytes).unwrap(),
             WireFormat::MsgPack => rmp_serde::from_slice(bytes).unwrap(),

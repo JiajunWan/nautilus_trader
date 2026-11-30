@@ -231,7 +231,7 @@ fn equal_timestamps_use_last_row_and_unchanged_reads_advance_version() {
     );
 }
 
-async fn accept_stock_socket(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+async fn pending_stock_auth(listener: &TcpListener) -> WebSocketStream<TcpStream> {
     let mut socket = accept_async(listener.accept().await.unwrap().0)
         .await
         .unwrap();
@@ -240,6 +240,11 @@ async fn accept_stock_socket(listener: &TcpListener) -> WebSocketStream<TcpStrea
         serde_json::from_slice::<Value>(&auth.into_data()).unwrap()["action"],
         "auth"
     );
+    socket
+}
+
+async fn accept_stock_socket(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+    let mut socket = pending_stock_auth(listener).await;
     socket
         .send(Message::text(r#"[{"T":"success","msg":"authenticated"}]"#))
         .await
@@ -304,7 +309,24 @@ async fn stock_status_resubscribes_between_quotation_and_trading_resumption() {
         for (i, row) in rows.iter().enumerate() {
             if i == 2 {
                 drop(socket);
-                socket = accept_stock_socket(&ws).await;
+                let mut interrupted = pending_stock_auth(&ws).await;
+                assert!(!client.is_connected());
+                let reconnect = client.connect();
+                tokio::pin!(reconnect);
+                assert!(
+                    timeout(Duration::from_millis(50), &mut reconnect)
+                        .await
+                        .is_err()
+                );
+                interrupted
+                    .send(Message::text(
+                        r#"[{"T":"error","code":404,"msg":"auth timeout"}]"#,
+                    ))
+                    .await
+                    .unwrap();
+                let (result, replacement) = tokio::join!(&mut reconnect, accept_stock_socket(&ws));
+                result.unwrap();
+                socket = replacement;
             }
             if i != 1 {
                 let msg = socket.next().await.unwrap().unwrap();

@@ -19,6 +19,14 @@ Connection and authentication errors report the failing operation and the availa
 status or broker code. Order rejections retain the broker's business reason, including
 invalid prices, insufficient quantity and buying power.
 
+A successful `connect()` means every configured market feed has authenticated its
+current WebSocket connection. The execution client also waits for the broker to
+confirm `trade_updates` and for the initial account to appear in the engine cache.
+If the private connection changes during startup, it reconciles the gap before
+reporting ready. Calling `connect()` during recovery waits for the existing session.
+A handshake timeout triggers authentication on a fresh connection. An explicit
+authentication rejection is reported to the caller waiting for readiness.
+
 ## Market data
 
 Choose `AlpacaStockFeed::Sip` (default) or `Iex`. SIP covers pre-market,

@@ -103,8 +103,9 @@ impl Broker {
             .route("/v2/orders", get(|| async { Json(json!([])) }))
             .route("/v2/positions", get(async move || Json(positions.clone())));
         let server = tokio::spawn(async move { axum::serve(http, app).await.unwrap() });
-        let (tx, events) = mpsc::unbounded_channel();
+        let (tx, mut events) = mpsc::unbounded_channel();
         replace_exec_event_sender(tx);
+        let cache = Rc::new(RefCell::new(Cache::default()));
         let core = ExecutionClientCore::new(
             TraderId::from("TEST-001"),
             ClientId::from("ALPACA"),
@@ -113,23 +114,28 @@ impl Broker {
             AccountId::from("ALPACA-001"),
             AccountType::Margin,
             None,
-            Rc::new(RefCell::new(Cache::default())),
+            cache.clone(),
         );
         let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
-        let (connected, socket, ()) = timeout(DEADLINE, async {
-            tokio::join!(client.connect(), accept_private(&ws_listener), async {
-                requests
-                    .recv()
-                    .await
-                    .unwrap()
-                    .send(Ok(snapshot("100")))
-                    .unwrap();
-            })
+        let (connected, socket, initial, ()) = timeout(DEADLINE, async {
+            tokio::join!(
+                client.connect(),
+                accept_private(&ws_listener),
+                super::register_account(&cache, &mut events),
+                async {
+                    requests
+                        .recv()
+                        .await
+                        .unwrap()
+                        .send(Ok(snapshot("100")))
+                        .unwrap();
+                }
+            )
         })
         .await
         .unwrap();
         connected.unwrap();
-        let mut broker = Self {
+        let broker = Self {
             client,
             socket,
             ws_listener,
@@ -137,7 +143,7 @@ impl Broker {
             events,
             server,
         };
-        broker.expect_snapshot("100").await;
+        Self::assert_snapshot(initial, "100");
         broker
     }
 
@@ -185,6 +191,10 @@ impl Broker {
         let ExecutionEvent::Account(state) = self.next_event().await else {
             panic!("expected account state")
         };
+        Self::assert_snapshot(state, amount);
+    }
+
+    fn assert_snapshot(state: nautilus_model::events::AccountState, amount: &str) {
         assert!(state.is_reported);
         assert_eq!(
             state.balances[0].total,

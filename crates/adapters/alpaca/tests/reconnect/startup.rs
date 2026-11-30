@@ -882,16 +882,16 @@ async fn cached_terminal_fill_is_deduplicated_on_a_fresh_connection() {
         account_id,
         AccountType::Margin,
         None,
-        cache,
+        cache.clone(),
     );
     let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        let (connected, mut socket) = tokio::join!(client.connect(), accept_private(&ws));
+        let (connected, mut socket, _) = tokio::join!(
+            client.connect(),
+            accept_private(&ws),
+            super::register_account(&cache, &mut events)
+        );
         connected.unwrap();
-        assert!(matches!(
-            events.recv().await,
-            Some(ExecutionEvent::Account(_))
-        ));
         stream_update(&mut socket, "RESTORED-VENUE", true).await;
         stream_update(&mut socket, "BARRIER", false).await;
         assert!(matches!(

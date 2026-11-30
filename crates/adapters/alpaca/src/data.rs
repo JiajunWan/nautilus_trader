@@ -54,12 +54,15 @@ use nautilus_model::{
     data::TradeTick,
     identifiers::{ClientId, InstrumentId, Venue},
 };
-use nautilus_network::websocket::WebSocketClient;
+
 use serde::de::DeserializeOwned;
 use tokio::sync::{Notify, watch};
 
 use crate::{
-    common::ALPACA,
+    common::{
+        ALPACA,
+        session::{Session, wait_ready},
+    },
     config::AlpacaDataClientConfig,
     http::AlpacaHttpClient,
     market_data::{
@@ -85,7 +88,7 @@ pub struct AlpacaDataClient {
     tasks: TaskGroup,
     definitions: Arc<Mutex<DefinitionStore>>,
     configured: RefreshScope,
-    sockets: Vec<Arc<WebSocketClient>>,
+    sessions: Vec<Arc<Session>>,
     subscriptions: watch::Sender<StockSubscriptions>,
     option_subscriptions: watch::Sender<StockSubscriptions>,
 }
@@ -108,7 +111,7 @@ impl AlpacaDataClient {
             tasks: TaskGroup::new(),
             definitions: Arc::default(),
             configured: RefreshScope::configured(config)?,
-            sockets: Vec::new(),
+            sessions: Vec::new(),
             subscriptions: watch::channel(StockSubscriptions::default()).0,
             option_subscriptions: watch::channel(StockSubscriptions::default()).0,
         })
@@ -126,7 +129,7 @@ impl AlpacaDataClient {
             "Alpaca spread quotes must be constructed from the leg quotes",
         );
         ensure!(
-            !subscribe || (self.tasks.is_open() && !self.sockets.is_empty()),
+            !subscribe || (self.tasks.is_open() && !self.sessions.is_empty()),
             "Alpaca market data client has not connected",
         );
         let (options, stocks): (Vec<_>, Vec<_>) = ids
@@ -151,6 +154,15 @@ impl AlpacaDataClient {
                 .send_if_modified(|subscriptions| subscriptions.change(channel, stocks, subscribe));
         }
         Ok(())
+    }
+
+    async fn wait_connected(&self) -> anyhow::Result<()> {
+        wait_ready(|| {
+            self.sessions
+                .iter()
+                .try_fold(true, |ready, s| Ok(s.check_ready()? && ready))
+        })
+        .await
     }
 
     fn refresh(&self) -> DefinitionRefresh {
@@ -283,8 +295,8 @@ impl DataClient for AlpacaDataClient {
 
     fn is_connected(&self) -> bool {
         self.tasks.is_open()
-            && !self.sockets.is_empty()
-            && self.sockets.iter().all(|socket| socket.is_active())
+            && !self.sessions.is_empty()
+            && self.sessions.iter().all(|session| session.is_ready())
     }
 
     fn is_disconnected(&self) -> bool {
@@ -292,10 +304,13 @@ impl DataClient for AlpacaDataClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.is_connected() {
-            return Ok(());
+        if self.tasks.is_open()
+            && !self.sessions.is_empty()
+            && self.sessions.iter().all(|s| s.is_open())
+        {
+            return self.wait_connected().await;
         }
-        if !self.sockets.is_empty() || !self.tasks.is_open() {
+        if !self.sessions.is_empty() || !self.tasks.is_open() {
             self.disconnect().await?;
             self.tasks.start_generation()?;
         }
@@ -337,7 +352,7 @@ impl DataClient for AlpacaDataClient {
                 Ok(stream) => Some(stream),
                 Err(error) => {
                     log::error!("Connecting Alpaca overnight data: {error:#}");
-                    main.socket().disconnect().await;
+                    main.session.socket.disconnect().await;
                     return Err(error);
                 }
             }
@@ -356,9 +371,9 @@ impl DataClient for AlpacaDataClient {
             {
                 Ok(stream) => Some(stream),
                 Err(error) => {
-                    main.socket().disconnect().await;
+                    main.session.socket.disconnect().await;
                     if let Some(overnight) = &overnight {
-                        overnight.socket().disconnect().await;
+                        overnight.session.socket.disconnect().await;
                     }
                     return Err(error.context("Connecting Alpaca option data"));
                 }
@@ -374,7 +389,7 @@ impl DataClient for AlpacaDataClient {
             (options, &self.option_subscriptions),
         ] {
             let Some(stream) = stream else { continue };
-            self.sockets.push(stream.socket());
+            self.sessions.push(stream.session.clone());
             self.tasks.spawn(stream.run(
                 subscriptions.subscribe(),
                 self.sender.clone(),
@@ -389,13 +404,17 @@ impl DataClient for AlpacaDataClient {
         );
         self.tasks
             .spawn(refresh.run(self.configured.clone(), market, reconnect, period))?;
+        if let Err(error) = self.wait_connected().await {
+            self.disconnect().await?;
+            return Err(error);
+        }
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.stop()?;
-        for socket in self.sockets.drain(..) {
-            socket.disconnect().await;
+        for session in self.sessions.drain(..) {
+            session.socket.disconnect().await;
         }
         self.tasks
             .finish_shutdown(Duration::from_secs(2), Duration::from_secs(2))
