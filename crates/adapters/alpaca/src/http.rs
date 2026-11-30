@@ -13,14 +13,15 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{collections::HashSet, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
 
 use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::string::secret::SecretString;
-use nautilus_network::http::{
-    HttpClient, HttpRedirectPolicy, HttpResponse, Method, create_standard_nautilus_headers,
-};
+use nautilus_network::http::{HttpClient, HttpRedirectPolicy, HttpResponse, Method};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -133,9 +134,7 @@ impl AlpacaHttpClient {
         timeout_secs: u64,
         proxy_url: Option<&str>,
     ) -> anyhow::Result<Self> {
-        let mut headers: std::collections::HashMap<_, _> =
-            create_standard_nautilus_headers().into_iter().collect();
-        headers.extend([
+        let headers = HashMap::from([
             ("APCA-API-KEY-ID".to_string(), credentials.key().to_owned()),
             (
                 "APCA-API-SECRET-KEY".to_string(),

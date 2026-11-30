@@ -61,7 +61,13 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
 };
-use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
+use tokio_tungstenite::{
+    WebSocketStream, accept_async, accept_hdr_async,
+    tungstenite::{
+        Message,
+        handshake::server::{Request, Response},
+    },
+};
 
 mod common;
 use common::register_account;
@@ -522,10 +528,20 @@ async fn exercise_group_recovery() {
     server.abort();
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "tungstenite fixes the handshake callback error type"
+)]
 async fn accept_private(listener: &TcpListener) -> WebSocketStream<TcpStream> {
-    let mut ws = accept_async(listener.accept().await.unwrap().0)
-        .await
-        .unwrap();
+    let mut ws = accept_hdr_async(
+        listener.accept().await.unwrap().0,
+        |req: &Request, resp: Response| {
+            assert!(!req.headers().contains_key("user-agent"));
+            Ok(resp)
+        },
+    )
+    .await
+    .unwrap();
     acknowledge_private(&mut ws).await;
     ws
 }

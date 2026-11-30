@@ -51,7 +51,10 @@ async fn reply(
     Query(params): Query<Params>,
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
+    assert!(!headers.contains_key("user-agent"));
     assert_eq!(headers["apca-api-key-id"], "market-test-key");
+    assert_eq!(headers["apca-api-secret-key"], "market-test-secret");
+    assert_eq!(headers["content-type"], "application/json");
     mock.requests
         .lock()
         .unwrap()

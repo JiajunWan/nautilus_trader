@@ -19,7 +19,11 @@ mod common;
 
 use std::{cell::RefCell, rc::Rc, sync::Mutex, time::Duration};
 
-use axum::{Json, Router, http::StatusCode, routing::get};
+use axum::{
+    Json, Router,
+    http::{HeaderMap, StatusCode},
+    routing::get,
+};
 use futures_util::{SinkExt, StreamExt};
 use nautilus_alpaca::{
     common::ALPACA_VENUE, config::AlpacaExecutionClientConfig, execution::AlpacaExecutionClient,
@@ -87,7 +91,10 @@ async fn exercise_private_client() {
     let app = Router::new()
         .route(
             "/canary-http/v2/account",
-            get(|| async {
+            get(|headers: HeaderMap| async move {
+                assert!(!headers.contains_key("user-agent"));
+                assert_eq!(headers["apca-api-key-id"], "canary-key");
+                assert_eq!(headers["apca-api-secret-key"], "canary-secret");
                 Json(json!({"account_number":"canary-account","currency":"USD","cash":"10000"}))
             }),
         )

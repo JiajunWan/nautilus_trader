@@ -21,9 +21,7 @@ use jiff::{
     civil::{Date, Time},
 };
 use nautilus_core::string::secret::SecretString;
-use nautilus_network::http::{
-    HttpClient, HttpRedirectPolicy, Method, create_standard_nautilus_headers,
-};
+use nautilus_network::http::{HttpClient, HttpRedirectPolicy, Method};
 use serde::Deserialize;
 
 use super::NEW_YORK;
@@ -31,7 +29,7 @@ use super::NEW_YORK;
 pub(super) const PAPER_API_URL: &str = "https://paper-api.alpaca.markets";
 
 pub(super) fn paper_client(proxy_url: Option<&SecretString>) -> Result<HttpClient> {
-    let mut headers: HashMap<_, _> = create_standard_nautilus_headers().into_iter().collect();
+    let mut headers = HashMap::new();
     headers.insert(
         "APCA-API-KEY-ID".into(),
         std::env::var("ALPACA_PAPER_API_KEY").context("ALPACA_PAPER_API_KEY is required")?,

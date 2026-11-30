@@ -39,7 +39,6 @@ use tokio::{
     sync::{Notify, watch},
     time::{Instant, sleep},
 };
-
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -678,10 +677,17 @@ mod tests {
     use nautilus_model::enums::MarketStatusAction;
     use rstest::rstest;
     use serde_json::{Value, json};
-    use tokio::net::{TcpListener, TcpStream};
-    use tokio::sync::mpsc;
-    use tokio_tungstenite::tungstenite::Message;
-    use tokio_tungstenite::{WebSocketStream, accept_async};
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
+    };
+    use tokio_tungstenite::{
+        WebSocketStream, accept_async, accept_hdr_async,
+        tungstenite::{
+            Message,
+            handshake::server::{Request, Response},
+        },
+    };
 
     use super::*;
     use crate::common::enums::AlpacaEnvironment;
@@ -997,13 +1003,26 @@ mod tests {
         task.await.unwrap();
     }
 
+    #[expect(
+        clippy::result_large_err,
+        reason = "tungstenite fixes the handshake callback error type"
+    )]
     async fn accept_market(
         listener: &TcpListener,
         format: WireFormat,
     ) -> WebSocketStream<TcpStream> {
-        let mut socket = accept_async(listener.accept().await.unwrap().0)
-            .await
-            .unwrap();
+        let mut socket = accept_hdr_async(
+            listener.accept().await.unwrap().0,
+            |req: &Request, resp: Response| {
+                assert!(!req.headers().contains_key("user-agent"));
+                if matches!(format, WireFormat::MsgPack) {
+                    assert_eq!(req.headers()["content-type"], "application/msgpack");
+                }
+                Ok(resp)
+            },
+        )
+        .await
+        .unwrap();
         let auth = receive_market(&mut socket, format).await;
         assert_eq!(auth["action"], "auth");
         send_market(
