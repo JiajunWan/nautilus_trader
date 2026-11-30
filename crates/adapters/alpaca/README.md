@@ -268,6 +268,21 @@ standard Nautilus modification command.
 
 See [Alpaca's replace endpoint](https://docs.alpaca.markets/us/reference/patchorderbyorderid-1).
 
+### Cancel during submission or replacement
+
+Use the strategy's original client order ID. Alpaca sends one DELETE for a
+confirmed working order. A cancel submitted during a local order submission
+or replacement waits for the current broker UUID within the configured HTTP
+timeout. On confirmed replacement it targets the successor. After a definite
+replace rejection it can use the still-working predecessor. A terminal order
+ends the wait, and a partial fill leaves any remaining quantity eligible
+for cancellation. Only one replacement can be unresolved for a given order.
+
+If the wait ends without a safe target, the strategy receives
+`OrderCancelDenied` for the unsent command. An ambiguous result after sending
+the DELETE is resolved by order updates or reconciliation. An HTTP 204
+acknowledges the request. The broker's order status confirms cancellation.
+
 ### Single-leg options
 
 Submit a single Market, Limit, StopMarket, or StopLimit order with DAY or GTC

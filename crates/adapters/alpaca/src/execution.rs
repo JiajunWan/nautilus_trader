@@ -95,7 +95,7 @@ use self::{
         replacement_request,
     },
     reports::{BrokerOrder, FillActivity},
-    updates::{OrderState, TradeUpdate},
+    updates::{CancelRoute, OrderState, TradeUpdate},
 };
 use crate::{
     common::{ALPACA, connect_websocket, credential::AlpacaCredentials, enums::AlpacaEnvironment},
@@ -121,6 +121,7 @@ pub struct AlpacaExecutionClient {
     socket: Option<Arc<WebSocketClient>>,
     ready_epoch: Arc<AtomicU64>,
     orders: Arc<Mutex<OrderState>>,
+    cancel_wait: Duration,
     accounts: Arc<AccountSnapshots>,
     tasks: TaskGroup,
     fee_sync: Option<AlpacaFeeSyncSettings>,
@@ -178,6 +179,7 @@ impl AlpacaExecutionClient {
             socket: None,
             ready_epoch: Arc::new(AtomicU64::new(u64::MAX)),
             orders: Arc::new(Mutex::new(OrderState::default())),
+            cancel_wait: Duration::from_secs(config.http_timeout_secs),
             accounts: Arc::new(AccountSnapshots::default()),
             tasks: TaskGroup::new(),
             fee_sync: config.fee_sync.clone(),
@@ -316,6 +318,7 @@ impl AlpacaExecutionClient {
             for order in orders {
                 self.emitter.try_emit_order_submitted(order)?;
                 state.register(order);
+                state.begin_submit(order.client_order_id());
             }
             if let Some(group) = group {
                 state.begin_group(group.list, group.root.client_order_id(), group.class);
@@ -330,41 +333,53 @@ impl AlpacaExecutionClient {
 
         let client_ids: Vec<_> = orders.iter().map(Order::client_order_id).collect();
         let result = self.spawn("submit_order", async move {
-            let response = http.post::<BrokerOrder, _>("/v2/orders", &body).await;
-            let result = {
-                let mut state = lock_state(&state)?;
-                match response {
-                    Ok(order) => {
-                        if let Some(root) = group_root {
-                            state.bind_group(root, &order)
-                        } else if combo {
-                            state.handle_combo(&order, &emitter, now())
-                        } else {
-                            state.remember_advanced_instructions(&order)
+            let result = async {
+                let response = http.post::<BrokerOrder, _>("/v2/orders", &body).await;
+                let result = {
+                    let mut state = lock_state(&state)?;
+                    match response {
+                        Ok(order) => {
+                            if let Some(root) = group_root {
+                                state.bind_group(root, &order).map(|()| {
+                                    state.replay_group_updates(&emitter);
+                                })
+                            } else if combo {
+                                state.handle_combo(&order, &emitter, now())?;
+                                state.observe_cancel(&order)
+                            } else {
+                                state.remember_advanced_instructions(&order)?;
+                                state.observe_submit_response(&order)
+                            }
+                        }
+                        Err(e) => {
+                            let failure = classify(&e);
+                            if matches!(failure, CommandFailure::VenueRejected(_))
+                                && let Some(root) = group_root
+                            {
+                                state.forget_group(root);
+                            }
+                            state.submit_failed(client_ids.iter().copied(), failure, &emitter);
+                            Err(e)
                         }
                     }
-                    Err(e) => {
-                        let failure = classify(&e);
-                        if matches!(failure, CommandFailure::VenueRejected(_))
-                            && let Some(root) = group_root
-                        {
-                            state.forget_group(root);
+                };
+                if let Some(root) = group_root {
+                    let pending = lock_state(&state)?.pending_group_root(root).is_some();
+                    if pending {
+                        match lookup_order(&http, &state, &emitter, Some(root), None).await {
+                            Ok(Some(_)) => return Ok(()),
+                            Ok(None) => {}
+                            Err(e) => log::warn!("Alpaca group {root} remains unresolved: {e:#}"),
                         }
-                        state.submit_failed(client_ids, failure, &emitter);
-                        Err(e)
                     }
+                    lock_state(&state)?.replay_group_updates(&emitter);
                 }
-            };
-            if let Some(root) = group_root {
-                let pending = lock_state(&state)?.pending_group_root(root).is_some();
-                if pending {
-                    match lookup_order(&http, &state, &emitter, Some(root), None).await {
-                        Ok(Some(_)) => return Ok(()),
-                        Ok(None) => {}
-                        Err(e) => log::warn!("Alpaca group {root} remains unresolved: {e:#}"),
-                    }
-                }
-                lock_state(&state)?.replay_group_updates(&emitter);
+                result
+            }
+            .await;
+            let mut state = lock_state(&state)?;
+            for id in client_ids {
+                state.finish_submit(id);
             }
             result
         });
@@ -439,6 +454,7 @@ impl AlpacaExecutionClient {
         let instructions = payload.get("advanced_instructions").or(existing).cloned();
         payload["client_order_id"] = json!(replacement_client_id);
         state.register(order);
+        state.begin_replacement(order.client_order_id(), venue_id, replacement_client_id)?;
         state.register_alias(replacement_client_id.to_owned(), order.client_order_id());
         if let Some(instructions) = instructions {
             state.stage_advanced_instructions(replacement_client_id.to_owned(), instructions);
@@ -448,6 +464,8 @@ impl AlpacaExecutionClient {
 
     async fn close(&mut self) -> anyhow::Result<()> {
         self.core.set_disconnected();
+        self.tasks.begin_shutdown();
+        self.order_state()?.stop_waiting_cancels(&self.emitter);
         self.tasks.abort();
         self.accounts.invalidate();
         if let Some(socket) = self.socket.take() {
@@ -521,6 +539,8 @@ impl ExecutionClient for AlpacaExecutionClient {
     fn stop(&mut self) -> anyhow::Result<()> {
         self.core.set_stopped();
         self.core.set_disconnected();
+        self.tasks.begin_shutdown();
+        self.order_state()?.stop_waiting_cancels(&self.emitter);
         self.tasks.abort();
         self.accounts.invalidate();
         Ok(())
@@ -702,6 +722,7 @@ impl ExecutionClient for AlpacaExecutionClient {
                 )? {
                     state.remember_advanced_instructions(&order)?;
                     state.confirm_replacement(&order, &emitter, report.ts_last)?;
+                    state.observe_cancel(&order)?;
                     emitter.send_order_status_report(report);
                 }
             }
@@ -747,7 +768,7 @@ impl ExecutionClient for AlpacaExecutionClient {
                         &order,
                         &error.to_string(),
                         now(),
-                        cmd.causation_id,
+                        Some(cmd.command_id),
                     );
                     return Ok(());
                 }
@@ -765,7 +786,8 @@ impl ExecutionClient for AlpacaExecutionClient {
                 Ok(replacement) => {
                     let mut state = lock_state(&state)?;
                     state.remember_advanced_instructions(&replacement)?;
-                    state.confirm_replacement(&replacement, &emitter, now())
+                    state.confirm_replacement(&replacement, &emitter, now())?;
+                    state.observe_cancel(&replacement)
                 }
                 Err(error) => {
                     if let CommandFailure::VenueRejected(reason) = classify(&error) {
@@ -777,56 +799,92 @@ impl ExecutionClient for AlpacaExecutionClient {
                                 Some(venue_id),
                                 &reason,
                                 now(),
-                                cmd.causation_id,
+                                Some(cmd.command_id),
                             );
                         }
+                        state.replacement_refused(cmd.client_order_id, &staged_id);
                     }
                     Err(error)
                 }
             }
         });
         if result.is_err() {
-            self.order_state()?
-                .forget_replacement_request(&replacement_client_id);
+            let mut state = self.order_state()?;
+            state.forget_replacement_request(&replacement_client_id);
+            state.replacement_refused(cmd.client_order_id, &replacement_client_id);
         }
         result
     }
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
         let order = self.core.get_order(&cmd.client_order_id)?;
-        let venue_id = match self
-            .order_state()?
-            .active_order_id(&order, cmd.venue_order_id)
-        {
-            Ok(venue_id) => venue_id,
+        let route = self.order_state()?.plan_cancel(&order, &cmd);
+        let route = match route {
+            Ok(CancelRoute::Done) => return Ok(()),
+            Ok(route) => route,
             Err(error) => {
-                self.emitter.emit_order_cancel_denied(
-                    &order,
-                    &error.to_string(),
-                    now(),
-                    cmd.causation_id,
-                );
+                deny_cancel(&self.emitter, &order, cmd.command_id, &error.to_string());
                 return Ok(());
             }
         };
-        self.order_state()?.register(&order);
         let emitter = self.emitter.clone();
         let http = self.http.clone();
-        self.spawn("cancel_order", async move {
-            if let Err(error) = http.delete(&format!("/v2/orders/{venue_id}")).await {
+        let state = Arc::clone(&self.orders);
+        let deadline = Instant::now() + self.cancel_wait;
+        let client_id = cmd.client_order_id;
+        let command_id = cmd.command_id;
+        let target_order = order.clone();
+        let result = self.spawn("cancel_order", async move {
+            let venue = match route {
+                CancelRoute::Send(venue) => venue,
+                CancelRoute::Wait(target) => {
+                    let target = tokio::time::timeout_at(deadline, target)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or(Err(
+                            "Alpaca cancel timed out waiting for a confirmed order ID",
+                        ));
+                    let result = {
+                        let mut state = lock_state(&state)?;
+                        if !state.take_cancel(client_id, command_id) {
+                            return Ok(());
+                        }
+                        match target {
+                            Ok(Some(venue)) => state.validate_cancel_target(client_id, venue),
+                            other => other,
+                        }
+                    };
+                    match result {
+                        Ok(Some(venue)) => venue,
+                        Ok(None) => return Ok(()),
+                        Err(reason) => {
+                            deny_cancel(&emitter, &target_order, command_id, reason);
+                            return Ok(());
+                        }
+                    }
+                }
+                CancelRoute::Done => return Ok(()),
+            };
+            if let Err(error) = http.delete(&format!("/v2/orders/{venue}")).await {
                 if let CommandFailure::VenueRejected(reason) = classify(&error) {
                     emitter.emit_order_cancel_rejected(
-                        &order,
-                        Some(venue_id),
+                        &target_order,
+                        Some(venue),
                         &reason,
                         now(),
-                        cmd.causation_id,
+                        Some(command_id),
                     );
                 }
                 return Err(error);
             }
             Ok(())
-        })
+        });
+        if let Err(error) = result {
+            self.order_state()?.take_cancel(client_id, command_id);
+            deny_cancel(&self.emitter, &order, command_id, &error.to_string());
+        }
+        Ok(())
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
@@ -851,7 +909,7 @@ impl ExecutionClient for AlpacaExecutionClient {
                 cmd.instrument_id,
                 client_id,
                 venue_id,
-                cmd.command_id,
+                cmd.causation_id.unwrap_or(cmd.command_id),
                 cmd.ts_init,
                 cmd.params.clone(),
                 cmd.correlation_id,
@@ -888,6 +946,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         if let Some(report) = &report {
             state.remember_advanced_instructions(&order)?;
             state.confirm_replacement(&order, &self.emitter, report.ts_last)?;
+            state.observe_cancel(&order)?;
         }
         match report {
             Some(report) => Ok(Some(report)),
@@ -1102,6 +1161,7 @@ async fn apply_combo(
             return Ok(false);
         }
         state.handle_combo(parent, emitter, ts_event)?;
+        state.observe_cancel(parent)?;
         anyhow::Ok(true)
     };
     let result = apply(snapshot);
@@ -1140,6 +1200,10 @@ fn lock_state(state: &Mutex<OrderState>) -> anyhow::Result<MutexGuard<'_, OrderS
 
 fn now() -> UnixNanos {
     get_atomic_clock_realtime().get_time_ns()
+}
+
+fn deny_cancel(emitter: &ExecutionEventEmitter, order: &OrderAny, command_id: UUID4, reason: &str) {
+    emitter.emit_order_cancel_denied(order, reason, now(), Some(command_id));
 }
 
 fn classify(error: &anyhow::Error) -> CommandFailure {
@@ -1341,7 +1405,7 @@ impl StreamTask {
                                 return Ok(());
                             }
                         } else {
-                            lock_state(&self.state)?.handle(*update, &self.emitter)?;
+                            lock_state(&self.state)?.handle(&update, &self.emitter)?;
                         }
                         // Keep the original lookback until the gap is closed, even if newer
                         // WebSocket updates arrive during backoff or the socket reconnects again

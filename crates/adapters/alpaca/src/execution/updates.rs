@@ -13,6 +13,10 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+mod cancels;
+
+pub(super) use cancels::CancelRoute;
+
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use ahash::AHashMap;
@@ -40,7 +44,7 @@ use crate::{option_spread, provider::instrument_id};
 
 const MAX_DEFERRED_GROUP_UPDATES: usize = 256;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(super) struct TradeUpdate {
     event: String,
     pub order: BrokerOrder,
@@ -161,6 +165,7 @@ pub(super) struct OrderState {
     advanced_instructions: HashMap<VenueOrderId, Value>,
     pending_advanced_instructions: HashMap<String, Value>,
     pending_groups: HashMap<OrderListId, (ClientOrderId, &'static str)>,
+    cancels: cancels::CancelState,
     deferred_group_updates: Vec<TradeUpdate>,
 }
 
@@ -316,6 +321,7 @@ impl OrderState {
             tracked.set_status(OrderStatus::Rejected, &mut self.active);
             emitter.emit_order_rejected(&tracked.order, reason, ts_event, false);
             self.compact_terminal(client_id);
+            self.resolve_terminal_cancel(client_id);
         }
     }
 
@@ -652,7 +658,7 @@ impl OrderState {
                 }
             }
         }
-        Ok(())
+        self.observe_cancel(order)
     }
 
     pub(super) fn remember_fill(&mut self, fill: &FillReport) {
@@ -721,7 +727,7 @@ impl OrderState {
 
     pub(super) fn replay_group_updates(&mut self, emitter: &ExecutionEventEmitter) {
         for update in std::mem::take(&mut self.deferred_group_updates) {
-            if let Err(e) = self.handle(update, emitter) {
+            if let Err(e) = self.handle(&update, emitter) {
                 log::warn!("Invalid deferred Alpaca update: {e:#}");
             }
         }
@@ -807,6 +813,7 @@ impl OrderState {
             if let Some(tracked) = self.tracked.get_mut(&id) {
                 tracked.set_venue_id(venue, &mut self.active);
             }
+            self.observe_order_cancel(id, broker)?;
         }
         self.pending_groups.remove(&list);
         Ok(())
@@ -814,7 +821,16 @@ impl OrderState {
 
     pub(super) fn handle(
         &mut self,
-        update: TradeUpdate,
+        update: &TradeUpdate,
+        emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<()> {
+        self.handle_update(update, emitter)?;
+        self.observe_cancel(&update.order)
+    }
+
+    fn handle_update(
+        &mut self,
+        update: &TradeUpdate,
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
         let replace_rejected = update.event == "order_replace_rejected";
@@ -836,6 +852,7 @@ impl OrderState {
                         update.ts_event()?,
                         None,
                     );
+                    self.replacement_rejected_on_stream(id, venue, &update.order);
                     return Ok(());
                 }
             }
@@ -868,7 +885,7 @@ impl OrderState {
         if client_id.is_none() && self.possible_group_child(&update.order) {
             // An exact nested lookup is required before attributing a broker-generated ID
             if self.deferred_group_updates.len() < MAX_DEFERRED_GROUP_UPDATES {
-                self.deferred_group_updates.push(update);
+                self.deferred_group_updates.push(update.clone());
             } else {
                 log::warn!("Alpaca unresolved order group update buffer is full");
             }
@@ -1145,9 +1162,9 @@ mod tests {
             state.active_orders(),
             vec![(ClientOrderId::from("client-id"), None)]
         );
-        state.handle(update("fill", "filled"), &emitter).unwrap();
-        state.handle(update("new", "new"), &emitter).unwrap();
-        state.handle(update("fill", "filled"), &emitter).unwrap();
+        state.handle(&update("fill", "filled"), &emitter).unwrap();
+        state.handle(&update("new", "new"), &emitter).unwrap();
+        state.handle(&update("fill", "filled"), &emitter).unwrap();
         assert!(state.active_orders().is_empty());
         assert!(state.tracked.is_empty());
 
@@ -1234,7 +1251,7 @@ mod tests {
 
         let mut fill = update("fill", "filled", "root-uuid", root.as_str());
         fill.order.order_class = Some("oto".into());
-        state.handle(fill, &emitter).unwrap();
+        state.handle(&fill, &emitter).unwrap();
         assert_eq!(state.tracked[&root].status, OrderStatus::Filled);
         assert!(!state.terminal.contains_key(&root));
     }
@@ -1328,7 +1345,7 @@ mod tests {
             fill.order.order_class = Some("oco".into());
             fill.order.order_type = "stop".into();
             fill.order.side = "sell".into();
-            state.handle(fill, &emitter).unwrap();
+            state.handle(&fill, &emitter).unwrap();
         }
         assert!(
             matches!(events.try_recv().unwrap(), ExecutionEvent::Report(ExecutionReport::Fill(fill))
@@ -1356,7 +1373,7 @@ mod tests {
         }
         state
             .handle(
-                update("rejected", "rejected", "venue-a", "client-id"),
+                &update("rejected", "rejected", "venue-a", "client-id"),
                 &emitter,
             )
             .unwrap();
@@ -1380,7 +1397,7 @@ mod tests {
         for _ in 0..2 {
             state
                 .handle(
-                    update("fill", "filled", "venue-a", "broker-alias"),
+                    &update("fill", "filled", "venue-a", "broker-alias"),
                     &emitter,
                 )
                 .unwrap();
@@ -1405,7 +1422,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         state
-            .handle(update("new", "new", "venue-a", "client-id"), &emitter)
+            .handle(&update("new", "new", "venue-a", "client-id"), &emitter)
             .unwrap();
         assert_eq!(
             state.advanced_instructions("venue-a".into()),
@@ -1484,7 +1501,7 @@ mod tests {
         assert!(state.tracked.is_empty());
         let fill = update.fill(&emitter, Some(id), ts).unwrap();
         state.remember_fill(&fill);
-        state.handle(update, &emitter).unwrap();
+        state.handle(&update, &emitter).unwrap();
         assert_eq!(state.terminal[&id].fills, HashSet::from([fill.trade_id]));
         assert!(rx.try_recv().is_err());
     }
@@ -1503,17 +1520,17 @@ mod tests {
         };
 
         state
-            .handle(update("new", "new", "venue-a", id.as_str()), &emitter)
+            .handle(&update("new", "new", "venue-a", id.as_str()), &emitter)
             .unwrap();
         apply_event();
         state.register_alias("replace-alias".into(), id);
         let mut replacement = update("new", "new", "venue-b", "replace-alias");
         replacement.order.replaces = Some("venue-a".into());
-        state.handle(replacement, &emitter).unwrap();
+        state.handle(&replacement, &emitter).unwrap();
         apply_event();
         state
             .handle(
-                update("fill", "filled", "venue-b", "replace-alias"),
+                &update("fill", "filled", "venue-b", "replace-alias"),
                 &emitter,
             )
             .unwrap();
@@ -1531,13 +1548,13 @@ mod tests {
 
         restored
             .handle(
-                update("fill", "filled", "venue-b", "replace-alias"),
+                &update("fill", "filled", "venue-b", "replace-alias"),
                 &emitter,
             )
             .unwrap();
         restored
             .handle(
-                update("canceled", "canceled", "venue-a", "obsolete-alias"),
+                &update("canceled", "canceled", "venue-a", "obsolete-alias"),
                 &emitter,
             )
             .unwrap();
@@ -1546,7 +1563,7 @@ mod tests {
         for _ in 0..2 {
             restored
                 .handle(
-                    update("fill", "filled", "venue-a", "obsolete-alias"),
+                    &update("fill", "filled", "venue-a", "obsolete-alias"),
                     &emitter,
                 )
                 .unwrap();
@@ -1568,18 +1585,18 @@ mod tests {
         let changed = serde_json::json!({"algorithm": "VWAP", "max_percentage": "0.2"});
         state.stage_advanced_instructions(client_id.to_string(), initial.clone());
         state
-            .handle(update("new", "new", "venue-a", "client-id"), &emitter)
+            .handle(&update("new", "new", "venue-a", "client-id"), &emitter)
             .unwrap();
 
         state.register_alias("replace-alias".to_string(), client_id);
         state.stage_advanced_instructions("replace-alias".to_string(), changed.clone());
         let mut replacement = update("new", "new", "venue-b", "replace-alias");
         replacement.order.replaces = Some("venue-a".to_string());
-        state.handle(replacement, &emitter).unwrap();
+        state.handle(&replacement, &emitter).unwrap();
 
         let mut stale = update("new", "new", "venue-a", "client-id");
         stale.order.advanced_instructions = Some(initial.clone());
-        state.handle(stale, &emitter).unwrap();
+        state.handle(&stale, &emitter).unwrap();
         assert_eq!(
             state.advanced_instructions("venue-a".into()),
             Some(&initial)
@@ -1591,7 +1608,7 @@ mod tests {
 
         let mut ordinary_replace = update("new", "new", "venue-c", "other-alias");
         ordinary_replace.order.replaces = Some("venue-b".to_string());
-        state.handle(ordinary_replace, &emitter).unwrap();
+        state.handle(&ordinary_replace, &emitter).unwrap();
         assert_eq!(
             state.advanced_instructions("venue-c".into()),
             Some(&changed)
@@ -1634,7 +1651,7 @@ mod tests {
             item
         };
         state
-            .handle(row("new", "new", "old", "client-id"), &emitter)
+            .handle(&row("new", "new", "old", "client-id"), &emitter)
             .unwrap();
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -1651,16 +1668,16 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        state.handle(successor, &emitter).unwrap();
+        state.handle(&successor, &emitter).unwrap();
         state
-            .handle(row("fill", "filled", "old", "client-id"), &emitter)
+            .handle(&row("fill", "filled", "old", "client-id"), &emitter)
             .unwrap();
         state
-            .handle(row("fill", "filled", "old", "client-id"), &emitter)
+            .handle(&row("fill", "filled", "old", "client-id"), &emitter)
             .unwrap();
         let mut rejected = row("order_replace_rejected", "rejected", "next", "alias");
         rejected.order.replaces = Some("old".into());
-        state.handle(rejected, &emitter).unwrap();
+        state.handle(&rejected, &emitter).unwrap();
         assert!(
             matches!(rx.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Filled(fill))
             if fill.client_order_id == client_id && fill.venue_order_id.as_str() == "old")
@@ -1676,7 +1693,7 @@ mod tests {
         let (mut state, emitter, mut rx) = execution_rig();
         let client_id = ClientOrderId::from("client-id");
         state
-            .handle(update("new", "new", "venue-a", "client-id"), &emitter)
+            .handle(&update("new", "new", "venue-a", "client-id"), &emitter)
             .unwrap();
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -1706,7 +1723,7 @@ mod tests {
             ExecutionEvent::Order(OrderEventAny::Updated(event))
             if event.venue_order_id == Some("venue-b".into()) && event.quantity == Quantity::from(2)
         ));
-        state.handle(quantity, &emitter).unwrap();
+        state.handle(&quantity, &emitter).unwrap();
 
         let mut price = update("new", "new", "venue-c", "price-id");
         price.order.replaces = Some("venue-b".to_owned());
@@ -1727,7 +1744,7 @@ mod tests {
                 && event.quantity == Quantity::from(2)
                 && event.price == Some(Price::from("495"))
         ));
-        state.handle(price, &emitter).unwrap();
+        state.handle(&price, &emitter).unwrap();
         assert!(rx.try_recv().is_err());
     }
 
@@ -1736,22 +1753,22 @@ mod tests {
         let (mut state, emitter, mut rx) = execution_rig();
         let client_id = ClientOrderId::from("client-id");
         state
-            .handle(update("new", "new", "venue-a", "client-id"), &emitter)
+            .handle(&update("new", "new", "venue-a", "client-id"), &emitter)
             .unwrap();
         state.register_alias("replace-alias".to_string(), client_id);
 
         let mut replacement = update("new", "new", "venue-b", "replace-alias");
         replacement.order.replaces = Some("venue-a".to_string());
-        state.handle(replacement, &emitter).unwrap();
+        state.handle(&replacement, &emitter).unwrap();
         state
             .handle(
-                update("canceled", "canceled", "venue-a", "client-id"),
+                &update("canceled", "canceled", "venue-a", "client-id"),
                 &emitter,
             )
             .unwrap();
         state
             .handle(
-                update("canceled", "canceled", "venue-b", "replace-alias"),
+                &update("canceled", "canceled", "venue-b", "replace-alias"),
                 &emitter,
             )
             .unwrap();
