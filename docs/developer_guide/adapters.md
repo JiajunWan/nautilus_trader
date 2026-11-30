@@ -72,6 +72,7 @@ that proves conformance.
 | [Tracked and external execution updates](#tracked-and-external-execution-updates)             | Execution clients |
 | [Event ordering and deduplication](#event-ordering-and-deduplication)                         | Execution clients |
 | [Order command outcome policy](#order-command-outcome-policy)                                 | Execution clients |
+| [Submission recovery policy](#submission-recovery-policy)                                     | Execution clients |
 | [Naming the evidence classes](#naming-the-evidence-classes)                                   | Execution clients |
 | [Diagnostics and strategy-facing reasons](#separate-diagnostics-from-strategy-facing-reasons) | Execution clients |
 
@@ -804,6 +805,14 @@ is observable. Reconciliation and strategy startup treat **connected as a readin
 - When transport connection completes before the socket becomes active, use a bounded
   `wait_until_active` step before subscribing or reporting readiness.
 
+If a background task clears a readiness flag when it stops, order startup so a later write cannot
+restore that flag for a stopped session. A startup acknowledgment describes the session at the time
+it was sent. Before returning success, check that the same session still owns live resources and
+that its transport and required bootstrap state are ready.
+
+Apply the same readiness checks to repeated `connect()` calls. If the current session is recovering,
+wait for it within the connection deadline or return an error.
+
 If connection fails after some resources start, clean up those resources. Leave the state consistent for retry
 or disposal.
 
@@ -921,10 +930,11 @@ accepted definitions on the message bus. Use `get_instruments_pattern(venue)` fo
 Multi-venue clients filter updates using their configured routes. Capture the adapter caches or
 stream state in the handler so delivery can proceed while the client is busy. Subscribe before data
 bootstrap or seed local state from the shared cache when subscribing later. Keep the
-`InstrumentSubscription` guard on the adapter and drop it on teardown. Apply updates to private-stream,
-order-handling, and report-parsing lookups independently of strategy subscriptions. When recovery
-waits for registration, let a newer accepted definition satisfy the wait if it provides the
-required metadata.
+`InstrumentSubscription` guard on the adapter and drop it on teardown. If an execution client retains
+instrument definitions after dropping its update subscription, refresh or reconcile those definitions
+before reporting ready on restart. Apply updates to private-stream, order-handling, and report-parsing
+lookups independently of strategy subscriptions. When recovery waits for registration, let a newer
+accepted definition satisfy the wait if it provides the required metadata.
 
 **Reply to requests.** Apply a definition fetched for live use only if it passes the freshness
 checks above. Apply any accepted change before sending the correlated response. When the request
@@ -1675,6 +1685,18 @@ They can describe a race with a fill or cancellation, rather than an unambiguous
 
 Keep this policy independent of the HTTP or WebSocket path used to send a command.
 
+### Submission recovery policy
+
+Keep venue-specific recovery in the adapter. **Require `RetainUnresolved`** when supporting
+`ResolveLocally` safely for a venue would add complexity to shared execution logic.
+
+Return `true` from `ExecutionClientFactory::requires_order_retention_on_command_timeout` to declare the
+requirement. If any configured execution client requires retention, `LiveNode` rejects a node
+configured with `ResolveLocally` before creating clients.
+
+In the integration guide, explain why local closure is unsafe and how later venue evidence can resolve
+the order. See [Lighter outcome recovery](../integrations/lighter.md#outcome-recovery).
+
 ### Naming the evidence classes
 
 Use consistent names so command failure classifications can be compared across adapters and the
@@ -2405,6 +2427,10 @@ when no test code is shared.
 
 Drive public client methods through mock HTTP or WebSocket servers. Assert emitted events,
 requests, connection state, subscription state, retry count, and shutdown behavior.
+
+For clients with background sessions, test that startup rolls back if the session stops before
+`connect()` returns. Test repeated `connect()` while the session is recovering and verify that
+a later retry can become ready.
 
 Prefer a notification owned by the test or mock when the operation exposes one. Subscribe before
 reading authoritative state, then recheck it after every notification so a transition between the

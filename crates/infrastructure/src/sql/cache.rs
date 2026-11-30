@@ -158,6 +158,74 @@ mod tests {
         assert_eq!(config.database, Some("nautilus".to_string()));
     }
 
+    #[tokio::test]
+    async fn test_flush_queues_behind_pending_write_and_waits_for_result() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let handle = tokio::spawn(async {});
+        let trader_id = TraderId::from("TRADER-001");
+        let writer_pool = pool.clone();
+
+        let mut database = PostgresCacheDatabase {
+            pool,
+            trader_id,
+            tx: DatabaseWriter(tx),
+            handle,
+        };
+
+        database
+            .add("flush-order".to_string(), Bytes::from_static(b"pending"))
+            .unwrap();
+
+        let flush = tokio::task::spawn_blocking(move || database.flush());
+        let deadline = Duration::from_secs(5);
+
+        let (write, command) = tokio::time::timeout(deadline, async {
+            // Leave the write unprocessed until the flush command arrives
+            (rx.recv().await, rx.recv().await)
+        })
+        .await
+        .unwrap();
+
+        let Some(WriteCommand::Query(DatabaseQuery::Add(key, value))) = write else {
+            panic!("Expected the pending write before the flush command");
+        };
+
+        assert!(
+            matches!(command.as_ref(), Some(WriteCommand::Flush(_))),
+            "Expected a flush command on the writer queue"
+        );
+
+        let mut buffer = WriteBuffer::default();
+        let flow = handle_query(
+            command,
+            &mut buffer,
+            Duration::ZERO,
+            &writer_pool,
+            &trader_id,
+        )
+        .await;
+        let error = tokio::time::timeout(deadline, flush)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+
+        assert_eq!(
+            key,
+            "cache-database:trader:10:TRADER-001:general:flush-order"
+        );
+        assert_eq!(value, b"pending");
+        assert_eq!(flow, ControlFlow::Continue(()));
+        assert_eq!(
+            error.to_string(),
+            "Failed to flush Postgres cache for TRADER-001: attempted to acquire a connection on a closed pool"
+        );
+    }
+
     #[cfg(feature = "defi")]
     #[tokio::test]
     async fn test_defi_write_closed_channel_preserves_transport_error() {
@@ -628,7 +696,29 @@ async fn check_schema_migrated(pool: &PgPool) -> Result<(), sqlx::Error> {
     }
 
     check_trader_keys(pool).await?;
-    check_required_columns(pool).await
+    check_required_columns(pool).await?;
+
+    let has_betting_cleanup: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM pg_trigger
+            WHERE tgrelid = 'instrument'::regclass
+              AND tgname = 'instrument_delete_betting_metadata'
+              AND tgenabled IN ('O', 'A')
+        )",
+    )
+    .fetch_one(pool)
+    .await?;
+
+    if has_betting_cleanup {
+        return Ok(());
+    }
+
+    Err(sqlx::Error::Configuration(
+        format!(
+            "Postgres schema is out of date, missing or disabled instrument_delete_betting_metadata trigger: {SCHEMA_MIGRATION_COMMAND}"
+        )
+        .into(),
+    ))
 }
 
 async fn check_required_columns(pool: &PgPool) -> Result<(), sqlx::Error> {
@@ -646,6 +736,23 @@ async fn check_required_columns(pool: &PgPool) -> Result<(), sqlx::Error> {
             ('instrument', 'premium_style'),
             ('instrument', 'exercise_style'),
             ('instrument', 'settlement_type'),
+            ('betting_instrument', 'instrument_id'),
+            ('betting_instrument', 'event_type_id'),
+            ('betting_instrument', 'event_type_name'),
+            ('betting_instrument', 'competition_id'),
+            ('betting_instrument', 'competition_name'),
+            ('betting_instrument', 'event_id'),
+            ('betting_instrument', 'event_name'),
+            ('betting_instrument', 'event_country_code'),
+            ('betting_instrument', 'event_open_date'),
+            ('betting_instrument', 'betting_type'),
+            ('betting_instrument', 'market_id'),
+            ('betting_instrument', 'market_name'),
+            ('betting_instrument', 'market_type'),
+            ('betting_instrument', 'market_start_time'),
+            ('betting_instrument', 'selection_id'),
+            ('betting_instrument', 'selection_name'),
+            ('betting_instrument', 'selection_handicap'),
             ('account_event', 'info'),
             ('account_event', 'trader_id'),
             ('order_position_index', 'trader_id'),

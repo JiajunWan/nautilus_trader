@@ -34,8 +34,10 @@ jobs:
 
       - name: Install ripgrep
         run: |
-          sudo apt-get update -o Acquire::Retries=5
-          sudo apt-get install -y ripgrep -o Acquire::Retries=5
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update -o Acquire::Retries=5
+            sudo apt-get install -y ripgrep -o Acquire::Retries=5
+          fi
 
       - name: Check GitHub Action pins
         env:
@@ -180,6 +182,7 @@ jobs:
       - name: Build wheel
         working-directory: python
         run: |
+          bash ../scripts/package-version.sh --check > /dev/null
           MATURIN_VERSION="$(bash ../scripts/maturin-version.bash)"
           uv run --no-project --no-build --with "maturin==${MATURIN_VERSION}" -- \
             maturin build --locked --profile "$MATURIN_PROFILE" --out ../dist

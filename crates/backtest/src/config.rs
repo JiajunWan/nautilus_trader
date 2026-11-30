@@ -110,9 +110,6 @@ pub struct BacktestEngineConfig {
     /// The delay after stopping the node to await residual events before final shutdown.
     #[builder(default = Duration::from_secs(10))]
     pub delay_post_stop: Duration,
-    /// The timeout to await pending tasks cancellation during shutdown.
-    #[builder(default = Duration::from_secs(5))]
-    pub timeout_shutdown: Duration,
     /// The cache configuration.
     ///
     /// [`crate::engine::BacktestEngine`] always overrides
@@ -168,7 +165,9 @@ impl NautilusKernelConfig for BacktestEngineConfig {
     }
 
     fn logging(&self) -> LoggerConfig {
-        self.logging.clone()
+        let mut logging = self.logging.clone();
+        logging.bypass_logging |= self.bypass_logging;
+        logging
     }
 
     fn instance_id(&self) -> Option<UUID4> {
@@ -193,10 +192,6 @@ impl NautilusKernelConfig for BacktestEngineConfig {
 
     fn delay_post_stop(&self) -> Duration {
         self.delay_post_stop
-    }
-
-    fn timeout_shutdown(&self) -> Duration {
-        self.timeout_shutdown
     }
 
     fn cache(&self) -> Option<CacheConfig> {
@@ -1348,6 +1343,29 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case(false, false, false)]
+    #[case(false, true, true)]
+    #[case(true, false, true)]
+    #[case(true, true, true)]
+    fn test_engine_logging_bypass(
+        #[case] engine_bypass: bool,
+        #[case] logger_bypass: bool,
+        #[case] expected_bypass: bool,
+    ) {
+        let logging = LoggerConfig {
+            bypass_logging: logger_bypass,
+            ..Default::default()
+        };
+
+        let config = BacktestEngineConfig::builder()
+            .bypass_logging(engine_bypass)
+            .logging(logging)
+            .build();
+
+        assert_eq!(config.logging().bypass_logging, expected_bypass);
+    }
 
     macro_rules! minimal_builder {
         () => {

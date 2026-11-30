@@ -33,7 +33,7 @@ use std::{
 
 use ahash::{AHashMap, AHashSet, RandomState};
 use anyhow::Context;
-use dashmap::{DashMap, DashSet, mapref::entry::Entry};
+use dashmap::{DashMap, DashSet, mapref::entry::Entry, try_result::TryResult};
 use nautilus_common::messages::execution::ModifyOrder;
 use nautilus_core::{AtomicTime, UUID4, UnixNanos, string::secret::SecretString};
 use nautilus_execution::reconciliation::inferred_reconciliation_trade_ids;
@@ -241,6 +241,10 @@ impl OrderIdentity {
         self.binding.lock().reduced_qty
     }
 
+    pub(crate) fn trigger_price(&self) -> Option<Price> {
+        self.binding.lock().trigger_price
+    }
+
     pub(crate) fn record_reduction(&self, quantity: Decimal) {
         let mut binding = self.binding.lock();
 
@@ -294,11 +298,18 @@ impl OrderIdentity {
         )
     }
 
-    pub(crate) fn publish_update(&self, event_id: UUID4) {
+    fn publish_update(&self, event_id: UUID4) {
         self.binding.lock().publication = Some(OrderPublication::Update(event_id));
     }
 
-    pub(crate) fn publish_child(&self, report: &OrderStatusReport, trade_ids: Vec<TradeId>) {
+    fn preserve_closing_fill_publication(&self, trade_id: TradeId) {
+        let mut binding = self.binding.lock();
+        if !matches!(binding.publication, Some(OrderPublication::Fills(_))) {
+            binding.publication = Some(OrderPublication::Fills(vec![trade_id]));
+        }
+    }
+
+    fn publish_child(&self, report: &OrderStatusReport, trade_ids: Vec<TradeId>) {
         let mut binding = self.binding.lock();
         binding.filled_qty = binding.filled_qty.max(report.filled_qty.as_decimal());
         binding.fill_ids.extend(trade_ids.iter().copied());
@@ -314,7 +325,7 @@ impl OrderIdentity {
         });
     }
 
-    pub(crate) fn publish_fill(&self, fill: &OrderFilled) -> bool {
+    fn publish_fill(&self, fill: &OrderFilled) -> bool {
         let mut binding = self.binding.lock();
         if binding.fills_inferred || !binding.fill_ids.insert(fill.trade_id) {
             return false;
@@ -393,6 +404,18 @@ impl OrderIdentity {
 
     pub(crate) fn has_inferred_fills(&self) -> bool {
         self.binding.lock().fills_inferred
+    }
+
+    pub(crate) fn filled_qty_with_deferred(&self, fills: &[OrderFilled]) -> Option<Decimal> {
+        let binding = self.binding.lock();
+        (!binding.fills_inferred).then(|| {
+            binding.filled_qty
+                + fills
+                    .iter()
+                    .filter(|fill| !binding.fill_ids.contains(&fill.trade_id))
+                    .map(|fill| fill.last_qty.as_decimal())
+                    .sum::<Decimal>()
+        })
     }
 
     pub(crate) fn report_fills_covered(
@@ -644,6 +667,7 @@ pub(crate) struct RetiredOrderCache {
 struct RetiredOrderCacheInner {
     by_index: AHashMap<i64, AHashMap<Option<VenueOrderId>, (RetiredOrderIdentity, u64)>>,
     by_cloid: AHashMap<ClientOrderId, (i64, Option<VenueOrderId>)>,
+    publications: AHashSet<ClientOrderId>,
     queue: VecDeque<(i64, Option<VenueOrderId>, u64)>,
     next_seq: u64,
 }
@@ -654,6 +678,7 @@ impl RetiredOrderCache {
             inner: Mutex::new(RetiredOrderCacheInner {
                 by_index: AHashMap::with_capacity(capacity),
                 by_cloid: AHashMap::with_capacity(capacity),
+                publications: AHashSet::new(),
                 queue: VecDeque::with_capacity(capacity),
                 next_seq: 0,
             }),
@@ -666,6 +691,12 @@ impl RetiredOrderCache {
         let venue_order_id = identity.venue_order_id();
         let binding = (index, venue_order_id);
         let mut inner = self.inner.lock();
+        if identity.has_publication() {
+            inner.publications.insert(cloid);
+        } else {
+            inner.publications.remove(&cloid);
+        }
+
         let seq = inner.next_seq;
         inner.next_seq = inner.next_seq.wrapping_add(1);
 
@@ -691,6 +722,7 @@ impl RetiredOrderCache {
             && old.cloid != cloid
         {
             inner.by_cloid.remove(&old.cloid);
+            inner.publications.remove(&old.cloid);
         }
         inner.by_cloid.insert(cloid, binding);
         inner.queue.push_back((index, venue_order_id, seq));
@@ -708,6 +740,7 @@ impl RetiredOrderCache {
 
             if let Some((old_cloid, remove_index)) = removed {
                 inner.by_cloid.remove(&old_cloid);
+                inner.publications.remove(&old_cloid);
                 if remove_index {
                     inner.by_index.remove(&old_index);
                 }
@@ -717,15 +750,6 @@ impl RetiredOrderCache {
                 );
             }
         }
-    }
-
-    fn cloid_for_index(&self, index: i64) -> Option<ClientOrderId> {
-        let inner = self.inner.lock();
-        let bindings = inner.by_index.get(&index)?;
-        if bindings.len() != 1 {
-            return None;
-        }
-        bindings.values().next().map(|(retired, _)| retired.cloid)
     }
 
     fn cloid_for_venue(&self, index: i64, venue_order_id: VenueOrderId) -> Option<ClientOrderId> {
@@ -745,6 +769,44 @@ impl RetiredOrderCache {
             .get(index)
             .and_then(|bindings| bindings.get(venue_order_id))
             .map(|(retired, _)| retired.identity.clone())
+    }
+
+    fn track_publication(&self, cloid: ClientOrderId, identity: &OrderIdentity) {
+        let mut inner = self.inner.lock();
+        if let Some((index, venue)) = inner.by_cloid.get(&cloid)
+            && inner.by_index[index]
+                .get(venue)
+                .is_some_and(|(retired, _)| {
+                    Arc::ptr_eq(&retired.identity.binding, &identity.binding)
+                })
+        {
+            inner.publications.insert(cloid);
+        }
+    }
+
+    fn any_publication(
+        &self,
+        mut predicate: impl FnMut(&ClientOrderId, &OrderIdentity) -> bool,
+    ) -> bool {
+        let mut inner = self.inner.lock();
+        let RetiredOrderCacheInner {
+            by_index,
+            by_cloid,
+            publications,
+            ..
+        } = &mut *inner;
+        let mut found = false;
+        publications.retain(|cloid| {
+            let (index, venue) = by_cloid[cloid];
+            let identity = &by_index[&index][&venue].0.identity;
+            if !found {
+                found = predicate(cloid, identity);
+            }
+
+            identity.has_publication()
+        });
+
+        found
     }
 
     fn contains_index(&self, index: i64) -> bool {
@@ -816,6 +878,8 @@ struct PendingModify {
     submission: Option<(u64, i64)>,
     transaction: Option<PendingSendTx>,
     executed: bool,
+    probe_exhausted: bool,
+    terminal_recovery_requested: bool,
 }
 
 #[derive(Debug, Default)]
@@ -837,9 +901,15 @@ pub(crate) enum ObservedChildFill {
 #[derive(Debug)]
 pub(crate) struct PendingTerminal {
     pub(crate) order: LighterOrder,
-    pub(crate) event: ParsedOrderEvent,
+    pub(crate) event: Option<ParsedOrderEvent>,
     pub(crate) retry_at: tokio::time::Instant,
     pub(crate) attempts: usize,
+}
+
+impl PendingTerminal {
+    pub(crate) fn requires_complete_fills(&self) -> bool {
+        self.event.is_none()
+    }
 }
 
 impl DeferredOrderEvents {
@@ -1400,6 +1470,8 @@ impl WsDispatchState {
             submission: None,
             transaction: None,
             executed: false,
+            probe_exhausted: false,
+            terminal_recovery_requested: false,
         });
 
         true
@@ -1409,6 +1481,41 @@ impl WsDispatchState {
         self.pending_order_actions
             .get(cloid)
             .is_some_and(|state| state.modify.is_some())
+    }
+
+    pub(crate) fn position_modify_pending(
+        &self,
+        identity: &OrderIdentity,
+        except: Option<&ClientOrderId>,
+    ) -> bool {
+        let same_position = |other: &OrderIdentity| {
+            other.strategy_id == identity.strategy_id
+                && other.instrument_id == identity.instrument_id
+        };
+
+        let mut contended = Vec::new();
+
+        for state in self.pending_order_actions.iter() {
+            let cloid = state.key();
+            if Some(cloid) == except || state.modify.is_none() {
+                continue;
+            }
+
+            // A blocking lookup would hold the action shard across an identity lock
+            match self.order_identities.try_get(cloid) {
+                TryResult::Present(other) if same_position(&other) => return true,
+                TryResult::Locked => contended.push(*cloid),
+                _ => {}
+            }
+        }
+
+        contended.into_iter().any(|cloid| {
+            let matches = self
+                .order_identities
+                .get(&cloid)
+                .is_some_and(|other| same_position(&other));
+            matches && self.has_pending_modify(&cloid)
+        })
     }
 
     pub(crate) fn pending_modify_shape(&self, cloid: &ClientOrderId) -> Option<OrderShapeSnapshot> {
@@ -1467,16 +1574,7 @@ impl WsDispatchState {
         cloid: &ClientOrderId,
         pending: &PendingSendTx,
     ) {
-        if let Some(mut state) = self.pending_order_actions.get_mut(cloid)
-            && let Some(modify) = state.modify.as_mut()
-            && modify.submission == Some((pending.connection_epoch, pending.nonce))
-            && modify
-                .transaction
-                .as_ref()
-                .is_some_and(|tx| tx.tx_hash == pending.tx_hash)
-        {
-            modify.executed = true;
-        }
+        self.update_pending_modify(cloid, pending, |modify| modify.executed = true);
     }
 
     pub(crate) fn pending_modify_executed(&self, cloid: &ClientOrderId) -> Option<PendingSendTx> {
@@ -1489,6 +1587,69 @@ impl WsDispatchState {
         })
     }
 
+    pub(crate) fn mark_modify_probe_exhausted(&self, cloid: &ClientOrderId, tx: &PendingSendTx) {
+        self.update_pending_modify(cloid, tx, |modify| modify.probe_exhausted = true);
+    }
+
+    pub(crate) fn request_terminal_modify_recovery(&self, cloid: &ClientOrderId) -> bool {
+        if let Some(mut state) = self.pending_order_actions.get_mut(cloid)
+            && let Some(modify) = state.modify.as_mut()
+            && modify.probe_exhausted
+            && modify.transaction.is_some()
+        {
+            modify.terminal_recovery_requested = true;
+            return true;
+        }
+
+        false
+    }
+
+    pub(crate) fn terminal_modify_recoveries(
+        &self,
+        immediate: bool,
+        stopping: bool,
+    ) -> Vec<(ClientOrderId, PendingSendTx)> {
+        self.pending_order_actions
+            .iter()
+            .filter_map(|state| {
+                let modify = state.modify.as_ref().filter(|modify| {
+                    modify.terminal_recovery_requested
+                        || (immediate && (modify.probe_exhausted || stopping))
+                })?;
+
+                Some((*state.key(), modify.transaction.clone()?))
+            })
+            .collect()
+    }
+
+    pub(crate) fn clear_terminal_modify_recovery_request(
+        &self,
+        cloid: &ClientOrderId,
+        tx: &PendingSendTx,
+    ) {
+        self.update_pending_modify(cloid, tx, |modify| {
+            modify.terminal_recovery_requested = false;
+        });
+    }
+
+    fn update_pending_modify(
+        &self,
+        cloid: &ClientOrderId,
+        tx: &PendingSendTx,
+        update: impl FnOnce(&mut PendingModify),
+    ) {
+        if let Some(mut state) = self.pending_order_actions.get_mut(cloid)
+            && let Some(modify) = state.modify.as_mut()
+            && modify.submission == Some((tx.connection_epoch, tx.nonce))
+            && modify
+                .transaction
+                .as_ref()
+                .is_some_and(|pending| pending.tx_hash == tx.tx_hash)
+        {
+            update(modify);
+        }
+    }
+
     pub(crate) fn clear_pending_modify_if_nonce(
         &self,
         cloid: &ClientOrderId,
@@ -1497,6 +1658,17 @@ impl WsDispatchState {
     ) -> bool {
         self.clear_pending_modify_matching(cloid, |modify| {
             modify.submission == Some((connection_epoch, nonce))
+        })
+    }
+
+    pub(crate) fn clear_unconfirmed_modify_if_nonce(
+        &self,
+        cloid: &ClientOrderId,
+        connection_epoch: u64,
+        nonce: i64,
+    ) -> bool {
+        self.clear_pending_modify_matching(cloid, |modify| {
+            !modify.executed && modify.submission == Some((connection_epoch, nonce))
         })
     }
 
@@ -1883,13 +2055,15 @@ impl WsDispatchState {
     /// Move a terminal order from active maps into the bounded replay cache.
     pub(crate) fn retire_order_identity(&self, cloid: &ClientOrderId) {
         self.clear_pending_order_action(cloid);
-        let Some((_, identity)) = self.order_identities.remove(cloid) else {
+
+        let Entry::Occupied(entry) = self.order_identities.entry(*cloid) else {
             return;
         };
 
+        self.retired_orders.insert(*cloid, entry.get().clone());
+        let identity = entry.remove();
         self.cloid_map
             .remove_if(&identity.client_order_index, |_, current| current == cloid);
-        self.retired_orders.insert(*cloid, identity);
         self.venue_id_map.remove(cloid);
         self.triggered_emitted.remove(cloid);
         self.order_snapshots.remove(cloid);
@@ -1927,6 +2101,66 @@ impl WsDispatchState {
             })
     }
 
+    pub(crate) fn any_order_publication(
+        &self,
+        mut predicate: impl FnMut(&ClientOrderId, &OrderIdentity) -> bool,
+    ) -> bool {
+        self.order_identities
+            .iter()
+            .any(|entry| predicate(entry.key(), entry.value()))
+            || self.retired_orders.any_publication(predicate)
+    }
+
+    pub(crate) fn publish_update(
+        &self,
+        cloid: ClientOrderId,
+        identity: &OrderIdentity,
+        event_id: UUID4,
+    ) {
+        identity.publish_update(event_id);
+        self.track_retired_publication(cloid, identity);
+    }
+
+    pub(crate) fn publish_fill(&self, identity: &OrderIdentity, fill: &OrderFilled) -> bool {
+        if !identity.publish_fill(fill) {
+            return false;
+        }
+
+        self.track_retired_publication(fill.client_order_id, identity);
+        true
+    }
+
+    pub(crate) fn publish_child(
+        &self,
+        cloid: ClientOrderId,
+        identity: &OrderIdentity,
+        report: &OrderStatusReport,
+        trade_ids: Vec<TradeId>,
+    ) {
+        identity.publish_child(report, trade_ids);
+        self.track_retired_publication(cloid, identity);
+        self.retire_order_identity(&cloid);
+    }
+
+    pub(crate) fn preserve_closing_fill_publication(
+        &self,
+        identity: &OrderIdentity,
+        fill: &OrderFilled,
+    ) {
+        identity.preserve_closing_fill_publication(fill.trade_id);
+        self.track_retired_publication(fill.client_order_id, identity);
+    }
+
+    fn track_retired_publication(&self, cloid: ClientOrderId, identity: &OrderIdentity) {
+        if !self
+            .order_identities
+            .get(&cloid)
+            .is_some_and(|active| Arc::ptr_eq(&active.binding, &identity.binding))
+        {
+            self.retired_orders.track_publication(cloid, identity);
+        }
+    }
+
     pub(crate) fn defer_fill(&self, deferred: &mut DeferredOrderEvents, fill: OrderFilled) {
         if !deferred
             .fills
@@ -1935,7 +2169,19 @@ impl WsDispatchState {
         {
             let sequence = self.fill_sequence.fetch_add(1, Ordering::Relaxed);
             deferred.fill_sequence.insert(fill.trade_id, sequence);
+            let cloid = fill.client_order_id;
             deferred.fills.push(fill);
+            if let Some(order) = deferred
+                .order
+                .as_ref()
+                .filter(|order| order.status.is_terminal())
+                && self.order_identities.get(&cloid).is_some_and(|identity| {
+                    identity.filled_qty_with_deferred(&deferred.fills)
+                        == Some(order.filled_base_amount)
+                })
+            {
+                self.request_terminal_modify_recovery(&cloid);
+            }
         }
     }
 
@@ -2016,10 +2262,12 @@ impl WsDispatchState {
     }
 
     /// Hash a Nautilus [`ClientOrderId`] into a stable positive `i64` for use
-    /// as the venue's `client_order_index`. The high bit is masked off so
-    /// every derived value passes Lighter's `client_order_index >= 0` check.
+    /// as the venue's `client_order_index`. Lighter reserves zero for orders without
+    /// a client index.
     pub(crate) fn derive_client_order_index(&self, cloid: &ClientOrderId) -> i64 {
-        derive_client_order_index_static(cloid)
+        let mut hasher = CLOID_HASHER.build_hasher();
+        hasher.write(cloid.as_str().as_bytes());
+        positive_client_order_index(hasher.finish() as u32)
     }
 
     /// Register a `(client_order_index, ClientOrderId)` mapping ahead of
@@ -2042,29 +2290,13 @@ impl WsDispatchState {
     /// Returns an error if every bounded probe candidate is occupied. No existing mapping is
     /// changed on failure.
     pub(crate) fn register_cloid(&self, index: i64, cloid: ClientOrderId) -> anyhow::Result<i64> {
-        let mut candidate = index;
+        let mut next = index;
         for attempt in 0..=CLOID_INDEX_PROBE_LIMIT {
-            if self.resolve_client_order_index(candidate).is_some() {
-                if self
-                    .cloid_map
-                    .get(&candidate)
-                    .is_some_and(|entry| *entry.value() == cloid)
-                {
-                    return Ok(candidate);
-                }
-                candidate = next_probe_index(candidate);
-                continue;
-            }
-
-            if self.retired_orders.contains_index(candidate) {
-                candidate = next_probe_index(candidate);
-                continue;
-            }
-
+            let candidate = next;
+            next = positive_client_order_index(candidate as u32 + 1);
             match self.cloid_map.entry(candidate) {
-                dashmap::mapref::entry::Entry::Vacant(entry) => {
+                Entry::Vacant(entry) => {
                     if self.retired_orders.contains_index(candidate) {
-                        candidate = next_probe_index(candidate);
                         continue;
                     }
                     entry.insert(cloid);
@@ -2077,11 +2309,10 @@ impl WsDispatchState {
                     }
                     return Ok(candidate);
                 }
-                dashmap::mapref::entry::Entry::Occupied(entry) => {
+                Entry::Occupied(entry) => {
                     if *entry.get() == cloid {
                         return Ok(candidate);
                     }
-                    candidate = next_probe_index(candidate);
                 }
             }
         }
@@ -2324,14 +2555,6 @@ impl WsDispatchState {
         self.cloid_map.remove(&index);
     }
 
-    /// Resolve a venue client-order index across active and replay caches.
-    pub(crate) fn resolve_client_order_index(&self, index: i64) -> Option<ClientOrderId> {
-        self.cloid_map
-            .get(&index)
-            .map(|entry| *entry.value())
-            .or_else(|| self.retired_orders.cloid_for_index(index))
-    }
-
     /// Resolve and bind a live venue client id across active and replay caches.
     pub(crate) fn resolve_live_order_cloid(
         &self,
@@ -2448,9 +2671,7 @@ impl WsDispatchState {
             }
 
             report.order_type = identity.order_type;
-            report.trigger_price = report
-                .trigger_price
-                .or(identity.binding.lock().trigger_price);
+            report.trigger_price = report.trigger_price.or(identity.trigger_price());
             report.contingency_type = identity.contingency_type;
             report.linked_order_ids = identity.linked_order_ids.clone();
             report.parent_order_id = identity.parent_order_id;
@@ -2691,29 +2912,9 @@ pub(crate) fn tx_hash_matches(left: &str, right: &str) -> bool {
     left.eq_ignore_ascii_case(right)
 }
 
-/// Standalone derivation so the fixed-seed contract is testable without
-/// constructing a full dispatch state, and so the seed lives in one place.
-pub(crate) fn derive_client_order_index_static(cloid: &ClientOrderId) -> i64 {
-    let mut hasher = CLOID_HASHER.build_hasher();
-    hasher.write(cloid.as_str().as_bytes());
-    let h = hasher.finish();
-    // Mask to 31 positive bits (max ~2.1B). Lighter rejects larger values
-    // with `21727 invalid client order index`; the venue's accepted range
-    // is not documented but observed empirically. Using a smaller window
-    // also keeps collision risk negligible at session scale.
-    i64::from(h as u32 & CLOID_INDEX_MAX)
-}
-
-/// Linear probe: advance the candidate index by 1, wrapping inside the
-/// 31-bit venue-safe window. Used by [`WsDispatchState::register_cloid`]
-/// when the derived index collides with another in-flight cloid.
-fn next_probe_index(candidate: i64) -> i64 {
-    let next = candidate.wrapping_add(1);
-    if (0..=i64::from(CLOID_INDEX_MAX)).contains(&next) {
-        next
-    } else {
-        0
-    }
+// Indexes above 31 bits can receive venue error 21727, and zero means no client index
+fn positive_client_order_index(value: u32) -> i64 {
+    i64::from((value & CLOID_INDEX_MAX).max(1))
 }
 
 /// Drops the `ClientOrderId → VenueOrderId` mapping for an order that has
@@ -2952,14 +3153,6 @@ impl OrderReportLookup {
             .supplied_cloid
             .filter(|cloid| dispatch.client_order_index(cloid) == Some(order.client_order_index));
         Ok((report, supplied_cloid))
-    }
-
-    pub(crate) fn finish(
-        &self,
-        dispatch: &WsDispatchState,
-        (report, supplied): (OrderStatusReport, Option<ClientOrderId>),
-    ) -> OrderStatusReport {
-        dispatch.preserve_pending_order_status(self.translate(dispatch, (report, supplied)))
     }
 
     pub(crate) fn translate(
@@ -3459,8 +3652,9 @@ pub(crate) fn derive_market_order_price_ticks(
 
 #[cfg(test)]
 mod tests {
-    use std::{future::Future, str::FromStr};
+    use std::{future::Future, str::FromStr, thread};
 
+    use nautilus_common::testing::wait_until;
     use nautilus_core::UUID4;
     use nautilus_model::{
         enums::{AccountType, LiquiditySide, OrderSide, OrderStatus, OrderType, PositionSide},
@@ -3473,6 +3667,18 @@ mod tests {
 
     use super::*;
 
+    impl RetiredOrderCache {
+        fn cloid_for_index(&self, index: i64) -> Option<ClientOrderId> {
+            let inner = self.inner.lock();
+            let bindings = inner.by_index.get(&index)?;
+            if bindings.len() != 1 {
+                return None;
+            }
+
+            bindings.values().next().map(|(retired, _)| retired.cloid)
+        }
+    }
+
     impl TradeDedupCache {
         pub(crate) fn contains(&self, trade_id: &TradeId) -> bool {
             self.inner.lock().entries.contains_key(trade_id)
@@ -3480,6 +3686,13 @@ mod tests {
     }
 
     impl WsDispatchState {
+        pub(crate) fn resolve_client_order_index(&self, index: i64) -> Option<ClientOrderId> {
+            self.cloid_map
+                .get(&index)
+                .map(|entry| *entry.value())
+                .or_else(|| self.retired_orders.cloid_for_index(index))
+        }
+
         pub(crate) fn pop_pending_sendtx_head(&self) -> Option<PendingSendTx> {
             self.pending_sendtx.lock().pop_front()
         }
@@ -3794,13 +4007,21 @@ mod tests {
     }
 
     #[rstest]
+    #[case::nil(0, 1)]
+    #[case::masked_nil(0x8000_0000, 1)]
+    #[case::maximum(0xffff_ffff, 0x7fff_ffff)]
+    fn client_order_index_excludes_nil(#[case] bits: u32, #[case] expected: i64) {
+        assert_eq!(positive_client_order_index(bits), expected);
+    }
+
+    #[rstest]
     fn derive_client_order_index_is_deterministic_within_state() {
         let state = WsDispatchState::new();
         let cid = cloid("MY-ORDER-001");
         let a = state.derive_client_order_index(&cid);
         let b = state.derive_client_order_index(&cid);
         assert_eq!(a, b);
-        assert!(a >= 0, "derived index must be non-negative");
+        assert!((1..=i64::from(CLOID_INDEX_MAX)).contains(&a));
     }
 
     #[rstest]
@@ -3852,7 +4073,12 @@ mod tests {
     }
 
     #[rstest]
-    fn register_cloid_probes_forward_on_collision() {
+    #[case::adjacent(42, 43)]
+    #[case::wraps_to_first(i64::from(CLOID_INDEX_MAX), 1)]
+    fn register_cloid_probes_forward_on_collision(
+        #[case] collision_index: i64,
+        #[case] expected: i64,
+    ) {
         // Two distinct cloids with the same derived index: the second must
         // probe to a different slot rather than overwrite the first.
         let state = WsDispatchState::new();
@@ -3860,15 +4086,11 @@ mod tests {
         let second_cid = cloid("ORDER-B");
         // Force a collision by inserting at the same index the second
         // registration will derive.
-        let collision_index = 42;
         state.cloid_map.insert(collision_index, first_cid);
 
         let chosen = state.register_cloid(collision_index, second_cid).unwrap();
 
-        assert_ne!(
-            chosen, collision_index,
-            "collided second cloid must land in a distinct slot",
-        );
+        assert_eq!(chosen, expected);
         assert_eq!(
             state.cloid_map.get(&collision_index).map(|e| *e.value()),
             Some(first_cid),
@@ -3998,6 +4220,79 @@ mod tests {
         assert!(cache.identity_for_cloid(&cloid("RETIRED-1")).is_none());
         assert_eq!(cache.cloid_for_index(2), Some(cloid("RETIRED-2")));
         assert_eq!(cache.cloid_for_index(3), Some(cloid("RETIRED-3")));
+    }
+
+    #[rstest]
+    fn retired_publication_tracks_current_binding_until_eviction() {
+        let mut state = WsDispatchState::new();
+        state.retired_orders = Arc::new(RetiredOrderCache::new(1));
+        let id = cloid("LATE-PUBLICATION");
+
+        let make_identity = |index| {
+            OrderIdentity::new(
+                InstrumentId::from("ETH-PERP.LIGHTER"),
+                StrategyId::new("S-T"),
+                OrderSide::Buy,
+                OrderType::Limit,
+                index,
+            )
+        };
+
+        let identity = make_identity(1);
+        state.register_order_identity(id, identity.clone());
+        state.retire_order_identity(&id);
+
+        let has_publication =
+            || state.any_order_publication(|_, identity| identity.has_publication());
+        assert!(!has_publication());
+        state.publish_update(id, &identity, UUID4::new());
+        assert!(has_publication());
+
+        let replacement = make_identity(2);
+        state.retired_orders.insert(id, replacement.clone());
+        state.publish_update(id, &identity, UUID4::new());
+        assert!(!has_publication());
+
+        state.publish_update(id, &replacement, UUID4::new());
+        assert!(has_publication());
+        state
+            .retired_orders
+            .insert(cloid("NEXT-RETIRED"), make_identity(3));
+        state.publish_update(id, &replacement, UUID4::new());
+        assert!(!has_publication());
+        assert!(!state.any_order_publication(|_, _| true));
+    }
+
+    #[rstest]
+    fn retiring_order_remains_visible_while_index_is_in_use() {
+        let state = WsDispatchState::new();
+        let cloid = cloid("RETIRING");
+        let index = 42;
+
+        let identity = OrderIdentity::new(
+            InstrumentId::from("ETH-PERP.LIGHTER"),
+            StrategyId::new("S-T"),
+            OrderSide::Buy,
+            OrderType::Limit,
+            index,
+        );
+
+        state.register_cloid(index, cloid).unwrap();
+        state.register_order_identity(cloid, identity.clone());
+
+        thread::scope(|scope| {
+            let index_guard = state.cloid_map.get(&index).unwrap();
+
+            scope.spawn(|| state.retire_order_identity(&cloid));
+            wait_until(
+                || !state.order_identities.contains_key(&cloid),
+                Duration::from_secs(5),
+            );
+
+            let visible = state.order_identity(&cloid);
+            drop(index_guard);
+            assert!(visible.is_some_and(|replay| Arc::ptr_eq(&replay.binding, &identity.binding)));
+        });
     }
 
     #[rstest]
