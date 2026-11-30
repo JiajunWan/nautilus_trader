@@ -249,6 +249,12 @@ Use the strategy's standard `modify_order` with the original client order ID.
 Each amendment sends one `PATCH /v2/orders/{order_id}` to the current venue
 order ID. The original session, time in force and option position intent are
 preserved. Alpaca assigns a new venue order ID to a successful replacement.
+When REST first confirms a replacement, `OrderUpdated.ts_event` uses the
+successor's `updated_at`. For a multi-leg parent first accepted through REST,
+`OrderAccepted.ts_event` uses `submitted_at`. Both use `created_at` when the
+corresponding field is absent, as in order status reports. A private-stream
+confirmation uses the stream event time. The emitter assigns `ts_init` locally.
+
 After confirmation, a delayed REST snapshot of the previous ID cannot change
 the working order or its command target. Fills on a previous ID retain that
 ID and reconcile against the same strategy order.

@@ -49,6 +49,12 @@ const INDEX_LEGS: [&str; 2] = [LONG, SHORT];
 const EQUITY_LEGS: [&str; 2] = ["AAPL261120C00245000", "AAPL261120C00250000"];
 const TS: &str = "2026-11-18T16:38:25.107400871Z";
 
+const WS_TIME: &str = "2026-11-18T16:38:25.108001111Z";
+const SUBMITTED: &str = "2026-11-18T16:38:25.108000111Z";
+const UPDATED: &str = "2026-11-18T16:38:25.800000222Z";
+const FILLED: &str = "2026-11-18T16:38:25.700000333Z";
+const LEG_FILLED: &str = "2026-11-18T16:38:25.600000444Z";
+
 fn legs(symbols: [&str; 2], asset_class: AssetClass) -> [InstrumentAny; 2] {
     symbols.map(|symbol| {
         let id = crate::provider::instrument_id(symbol).unwrap();
@@ -279,7 +285,7 @@ fn update(order: &Value, event: &str) -> Message {
     Message::Text(
         json!({
             "stream": "trade_updates",
-            "data": {"event": event, "timestamp": TS, "order": order}
+            "data": {"event": event, "timestamp": WS_TIME, "order": order}
         })
         .to_string()
         .into(),
@@ -291,6 +297,7 @@ async fn rest_fixture(
     ws: mpsc::UnboundedSender<Message>,
     symbols: [&str; 2],
     extended: bool,
+    close_accepted: Arc<tokio::sync::Notify>,
 ) {
     loop {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -324,7 +331,11 @@ async fn rest_fixture(
             ("POST", "/v2/orders") => {
                 let body: Value = serde_json::from_slice(&body).unwrap();
                 let id = body["client_order_id"].as_str().unwrap();
-                let expected = response(id, "new", symbols);
+                let mut expected = response(
+                    id,
+                    if id == "COMBO-OPEN" { "filled" } else { "new" },
+                    symbols,
+                );
                 assert_eq!(body["order_class"], "mleg");
                 assert_eq!(body["limit_price"], expected["limit_price"]);
                 assert_eq!(body["qty"], "1");
@@ -347,13 +358,22 @@ async fn rest_fixture(
                     }
                 }
                 if id != "COMBO-CANCEL" {
+                    expected["submitted_at"] = json!(SUBMITTED);
+                }
+                expected["updated_at"] = json!(UPDATED);
+                if id == "COMBO-OPEN" {
+                    // The first confirmation is already a filled REST snapshot
+                    expected["filled_at"] = json!(FILLED);
+                    expected["legs"][0]["filled_at"] = json!(LEG_FILLED);
+                    expected["legs"][1]["filled_at"] = Value::Null;
+                } else if id == "COMBO-CLOSE" {
+                    ws.send(update(&expected, "new")).unwrap();
+                    close_accepted.notified().await;
                     let fill = response(id, "filled", symbols);
                     ws.send(update(&fill["legs"][0], "fill")).unwrap();
-                    if id == "COMBO-CLOSE" {
-                        let mut without_legs = fill.clone();
-                        without_legs["legs"] = Value::Null;
-                        ws.send(update(&without_legs, "fill")).unwrap();
-                    }
+                    let mut without_legs = fill.clone();
+                    without_legs["legs"] = Value::Null;
+                    ws.send(update(&without_legs, "fill")).unwrap();
                     ws.send(update(&fill, "fill")).unwrap();
                 }
                 expected
@@ -456,7 +476,14 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
         .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
         .build();
     let (updates_tx, updates_rx) = mpsc::unbounded_channel();
-    let rest_task = tokio::spawn(rest_fixture(http, updates_tx, symbols, extended));
+    let close_accepted = Arc::new(tokio::sync::Notify::new());
+    let rest_task = tokio::spawn(rest_fixture(
+        http,
+        updates_tx.clone(),
+        symbols,
+        extended,
+        close_accepted.clone(),
+    ));
     let ws_task = tokio::spawn(ws_fixture(ws, updates_rx));
     let (events_tx, mut events) = mpsc::unbounded_channel();
     set_exec_event_sender(events_tx);
@@ -532,6 +559,7 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
             .borrow_mut()
             .add_order(order.clone(), None, Some(client_id), false)
             .unwrap();
+        let before_submit = now();
         client.submit_order(cmd).unwrap();
         assert!(matches!(
             order_event(&mut events).await,
@@ -540,6 +568,23 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
         let OrderEventAny::Accepted(accepted) = order_event(&mut events).await else {
             panic!("Expected combo acceptance");
         };
+        let expected_time = match name {
+            "COMBO-OPEN" => SUBMITTED,
+            "COMBO-CLOSE" => WS_TIME,
+            _ => TS,
+        };
+        assert_eq!(
+            accepted.ts_event,
+            reports::timestamp(expected_time).unwrap()
+        );
+        assert!((before_submit..=now()).contains(&accepted.ts_init));
+        if name == "COMBO-CLOSE" {
+            close_accepted.notify_one();
+        } else if name == "COMBO-OPEN" {
+            let replay = response(name, "filled", symbols);
+            updates_tx.send(update(&replay["legs"][0], "fill")).unwrap();
+            updates_tx.send(update(&replay, "fill")).unwrap();
+        }
         let venue_id = accepted.venue_order_id;
         assert_eq!(venue_id.as_str(), format!("{name}-PARENT"));
         if filled.is_empty() {
@@ -590,6 +635,10 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
             let OrderEventAny::Filled(fill) = order_event(&mut events).await else {
                 panic!("Expected combo leg fill");
             };
+            if name == "COMBO-OPEN" {
+                let expected = if index == 0 { LEG_FILLED } else { FILLED };
+                assert_eq!(fill.ts_event, reports::timestamp(expected).unwrap());
+            }
             assert_eq!(fill.instrument_id, leg_id);
             let suffix = ["A", "B"][index];
             assert_eq!(
@@ -602,6 +651,9 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
         let OrderEventAny::Filled(fill) = order_event(&mut events).await else {
             panic!("Expected combo parent fill");
         };
+        if name == "COMBO-OPEN" {
+            assert_eq!(fill.ts_event, reports::timestamp(FILLED).unwrap());
+        }
         assert_eq!(fill.instrument_id, id);
         assert_eq!(fill.venue_order_id, venue_id);
         assert_eq!(fill.last_px, Price::from(filled));
@@ -747,7 +799,7 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
         .handle_combo(
             &serde_json::from_value(response(name, "new", INDEX_LEGS)).unwrap(),
             &emitter,
-            ts,
+            Some(ts),
         )
         .unwrap();
     assert!(matches!(
@@ -769,7 +821,7 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
         if reconciliation {
             Box::pin(old.reconcile(epoch, ts)).await
         } else {
-            old.apply_combo(epoch, &incomplete_order, ts).await
+            old.apply_combo(epoch, &incomplete_order, Some(ts)).await
         }
     });
     let release = pending.recv().await.unwrap();

@@ -55,12 +55,9 @@ pub(super) struct TradeUpdate {
 
 impl TradeUpdate {
     pub(super) fn ts_event(&self) -> anyhow::Result<UnixNanos> {
-        timestamp(
-            self.timestamp
-                .as_deref()
-                .or(self.order.updated_at.as_deref())
-                .unwrap_or(&self.order.created_at),
-        )
+        self.timestamp
+            .as_deref()
+            .map_or_else(|| self.order.last_update_time(), timestamp)
     }
 
     pub(super) fn is_fill(&self) -> bool {
@@ -430,7 +427,7 @@ impl OrderState {
         &mut self,
         order: &BrokerOrder,
         emitter: &ExecutionEventEmitter,
-        ts_event: UnixNanos,
+        stream_time: Option<UnixNanos>,
     ) -> anyhow::Result<()> {
         let Some(predecessor) = order.confirmed_predecessor() else {
             return Ok(());
@@ -456,7 +453,7 @@ impl OrderState {
         let report = order.to_report_for(
             emitter.account_id(),
             Some(client_id),
-            ts_event,
+            super::now(),
             combo.map(Into::into),
         )?;
         tracked.set_venue_id(venue_id, &mut self.active);
@@ -468,7 +465,7 @@ impl OrderState {
             report.price,
             report.trigger_price,
             None,
-            ts_event,
+            stream_time.unwrap_or(report.ts_last),
         );
         Ok(())
     }
@@ -551,14 +548,14 @@ impl OrderState {
         &mut self,
         snapshot: &BrokerOrder,
         emitter: &ExecutionEventEmitter,
-        ts_event: UnixNanos,
+        stream_time: Option<UnixNanos>,
     ) -> anyhow::Result<()> {
         if snapshot.status == "replaced"
             || (snapshot.replaced_by.is_some() && snapshot.status != "filled")
         {
             return Ok(());
         }
-        self.confirm_replacement(snapshot, emitter, ts_event)?;
+        self.confirm_replacement(snapshot, emitter, stream_time)?;
         let Some(order) = self.combo_order(snapshot)? else {
             return Ok(());
         };
@@ -593,7 +590,7 @@ impl OrderState {
             None
         };
 
-        tracked.last_combo_update = tracked.last_combo_update.max(ts_event);
+        let ts_event = stream_time.map_or_else(|| snapshot.last_update_time(), Ok)?;
         let order = &tracked.order;
         if matches!(
             tracked.status,
@@ -602,9 +599,11 @@ impl OrderState {
             status,
             OrderStatus::Accepted | OrderStatus::PendingCancel | OrderStatus::Filled
         ) {
-            emitter.emit_order_accepted(order, venue_id, ts_event);
+            let ts_accepted = stream_time.map_or_else(|| snapshot.accepted_time(), Ok)?;
+            emitter.emit_order_accepted(order, venue_id, ts_accepted);
             tracked.status = OrderStatus::Accepted;
         }
+        tracked.last_combo_update = tracked.last_combo_update.max(ts_event);
         match status {
             OrderStatus::Filled => {
                 let (parent, legs) = filled.context("Missing Alpaca combo fill")?;
@@ -895,7 +894,7 @@ impl OrderState {
                 }
                 return Ok(());
             }
-            return self.handle_combo(&update.order, emitter, ts_event);
+            return self.handle_combo(&update.order, emitter, Some(ts_event));
         }
         if !update.order.supported() {
             return Ok(());
@@ -915,7 +914,7 @@ impl OrderState {
 
         let venue_id = update.order.venue_id()?;
         let ts_event = update.ts_event()?;
-        self.confirm_replacement(&update.order, emitter, ts_event)?;
+        self.confirm_replacement(&update.order, emitter, Some(ts_event))?;
         let Some((client_id, tracked)) =
             client_id.and_then(|id| self.tracked.get_mut(&id).map(|tracked| (id, tracked)))
         else {
@@ -1693,7 +1692,7 @@ mod tests {
         let mut successor = row("accepted", "accepted", "next", "alias");
         successor.order.replaces = Some("old".into());
         state
-            .confirm_replacement(&successor.order, &emitter, 0.into())
+            .confirm_replacement(&successor.order, &emitter, None)
             .unwrap();
         assert!(
             state
@@ -1758,14 +1757,14 @@ mod tests {
         quantity.order.replaces = Some("venue-a".to_owned());
         quantity.order.qty = Some(Decimal::from(2));
         state
-            .confirm_replacement(&quantity.order, &emitter, 0.into())
+            .confirm_replacement(&quantity.order, &emitter, None)
             .unwrap();
         assert_eq!(state.venue_for(client_id), Some("venue-a".into()));
         assert!(rx.try_recv().is_err());
 
         quantity.order.status = "new".to_owned();
         state
-            .confirm_replacement(&quantity.order, &emitter, 0.into())
+            .confirm_replacement(&quantity.order, &emitter, None)
             .unwrap();
         assert_eq!(state.venue_for(client_id), Some("venue-b".into()));
         assert_eq!(
@@ -1784,7 +1783,7 @@ mod tests {
         price.order.qty = Some(Decimal::from(2));
         price.order.limit_price = Some(Decimal::from(495));
         state
-            .confirm_replacement(&price.order, &emitter, 0.into())
+            .confirm_replacement(&price.order, &emitter, None)
             .unwrap();
         assert_eq!(state.venue_for(client_id), Some("venue-c".into()));
         assert_eq!(

@@ -352,24 +352,31 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
 }
 
 #[rstest]
-#[case::patch_first(false)]
-#[case::stream_first(true)]
+#[case::patch_first(false, false)]
+#[case::stream_first(true, false)]
+#[case::pending_patch(true, true)]
 #[tokio::test]
-async fn delayed_mass_snapshot_preserves_replacement(#[case] stream_first: bool) {
+async fn delayed_mass_snapshot_preserves_replacement(
+    #[case] stream_first: bool,
+    #[case] pending_patch: bool,
+) {
     tokio::time::timeout(
         Duration::from_secs(8),
-        exercise_delayed_snapshot(stream_first),
+        exercise_delayed_snapshot(stream_first, pending_patch),
     )
     .await
     .expect("Delayed snapshot test did not finish");
 }
 
-async fn exercise_delayed_snapshot(stream_first: bool) {
+async fn exercise_delayed_snapshot(stream_first: bool, pending_patch: bool) {
+    use nautilus_core::UnixNanos;
     use nautilus_live::testing::ExecutionHarness;
     use nautilus_model::{
         instruments::{Equity, InstrumentAny, stubs::equity_aapl},
         orders::stubs::TestOrderEventStubs,
     };
+
+    const UPDATED: &str = "2026-11-18T16:00:01.123456789Z";
 
     let mut a = order("A", false);
     a["type"] = json!("limit");
@@ -383,6 +390,8 @@ async fn exercise_delayed_snapshot(stream_first: bool) {
     let armed = Arc::new(AtomicBool::new(false));
     let hold = armed.clone();
     let (paused, mut positions) = mpsc::unbounded_channel();
+    let stream_confirmed = Arc::new(tokio::sync::Notify::new());
+    let patch_gate = stream_confirmed.clone();
     let (patches, mut patched) = mpsc::unbounded_channel();
     let (deletes, mut deleted) = mpsc::unbounded_channel();
     let app = Router::new()
@@ -427,9 +436,16 @@ async fn exercise_delayed_snapshot(stream_first: bool) {
                     successor["type"] = json!("limit");
                     successor["qty"] = json!("2");
                     successor["limit_price"] = body["limit_price"].clone();
+                    if id == "A" {
+                        successor["updated_at"] = json!(UPDATED);
+                    }
                     patches.send(successor.clone()).unwrap();
-                    if stream_first && id == "A" {
-                        successor["status"] = json!("pending_new");
+                    if id == "A" {
+                        if pending_patch {
+                            successor["status"] = json!("pending_new");
+                        } else if stream_first {
+                            patch_gate.notified().await;
+                        }
                     }
                     Json(successor)
                 },
@@ -501,6 +517,7 @@ async fn exercise_delayed_snapshot(stream_first: bool) {
     armed.store(true, Ordering::Relaxed);
     let replace = async {
         let release = positions.recv().await.unwrap();
+        let before_replace = get_atomic_clock_realtime().get_time_ns();
         modify("499");
         let b = patched.recv().await.unwrap();
         assert_eq!(b["replaces"], "A");
@@ -510,7 +527,12 @@ async fn exercise_delayed_snapshot(stream_first: bool) {
         let Some(ExecutionEvent::Order(OrderEventAny::Updated(ev))) = events.recv().await else {
             panic!("Expected replacement confirmation");
         };
+        let expected: UnixNanos = if stream_first { TS } else { UPDATED }.parse().unwrap();
+        assert_eq!(ev.ts_event, expected);
+        assert!((before_replace..=get_atomic_clock_realtime().get_time_ns()).contains(&ev.ts_init));
+        stream_confirmed.notify_one();
         assert_eq!(ev.venue_order_id, Some("B".into()));
+        update(&mut socket, "new", &b).await;
         harness
             .exec_engine()
             .borrow_mut()
@@ -558,7 +580,7 @@ async fn exercise_delayed_snapshot(stream_first: bool) {
         assert_eq!(patched.recv().await.unwrap()["replaces"], "B");
         assert!(
             matches!(events.recv().await, Some(ExecutionEvent::Order(OrderEventAny::Updated(ev)))
-            if ev.venue_order_id == Some("C".into()))
+            if ev.venue_order_id == Some("C".into()) && ev.ts_event == TS.parse::<UnixNanos>().unwrap())
         );
         "C"
     } else {

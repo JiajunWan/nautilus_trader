@@ -242,7 +242,11 @@ impl BrokerOrder {
             .context("Invalid Alpaca order submission time")
     }
 
-    fn last_update_time(&self) -> anyhow::Result<UnixNanos> {
+    pub(super) fn accepted_time(&self) -> anyhow::Result<UnixNanos> {
+        timestamp(self.submitted_at.as_deref().unwrap_or(&self.created_at))
+    }
+
+    pub(super) fn last_update_time(&self) -> anyhow::Result<UnixNanos> {
         timestamp(self.updated_at.as_deref().unwrap_or(&self.created_at))
     }
 
@@ -281,7 +285,7 @@ impl BrokerOrder {
                 value
             }
         };
-        let ts_accepted = timestamp(self.submitted_at.as_deref().unwrap_or(&self.created_at))?;
+        let ts_accepted = self.accepted_time()?;
         let ts_last = self.last_update_time()?;
         let mut report = OrderStatusReport::new(
             account_id,

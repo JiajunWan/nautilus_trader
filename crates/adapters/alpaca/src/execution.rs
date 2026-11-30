@@ -267,9 +267,7 @@ impl AlpacaExecutionClient {
         let emitter = self.emitter.clone();
         self.spawn("register_external_combo", async move {
             if let Some(parent) = reports::order(&http, None, Some(venue_order_id)).await? {
-                let ts =
-                    reports::timestamp(parent.updated_at.as_deref().unwrap_or(&parent.created_at))?;
-                apply_combo(&http, &orders, &emitter, &parent, ts, || true).await?;
+                apply_combo(&http, &orders, &emitter, &parent, None, || true).await?;
             }
             Ok(())
         })
@@ -360,7 +358,7 @@ impl AlpacaExecutionClient {
                                     state.replay_group_updates(&emitter);
                                 })
                             } else if combo {
-                                state.handle_combo(&order, &emitter, now())?;
+                                state.handle_combo(&order, &emitter, None)?;
                                 state.observe_cancel(&order)
                             } else {
                                 state.remember_advanced_instructions(&order)?;
@@ -749,7 +747,7 @@ impl ExecutionClient for AlpacaExecutionClient {
                     now(),
                 )? {
                     state.remember_advanced_instructions(&order)?;
-                    state.confirm_replacement(&order, &emitter, report.ts_last)?;
+                    state.confirm_replacement(&order, &emitter, None)?;
                     state.observe_cancel(&order)?;
                     emitter.send_order_status_report(report);
                 }
@@ -814,7 +812,7 @@ impl ExecutionClient for AlpacaExecutionClient {
                 Ok(replacement) => {
                     let mut state = lock_state(&state)?;
                     state.remember_advanced_instructions(&replacement)?;
-                    state.confirm_replacement(&replacement, &emitter, now())?;
+                    state.confirm_replacement(&replacement, &emitter, None)?;
                     state.observe_cancel(&replacement)
                 }
                 Err(error) => {
@@ -969,17 +967,15 @@ impl ExecutionClient for AlpacaExecutionClient {
             return Ok(None);
         };
         let mut state = self.order_state()?;
-        let report =
-            state.order_report(&order, self.core.account_id, cmd.client_order_id, now())?;
-        if let Some(report) = &report {
+        if let Some(report) =
+            state.order_report(&order, self.core.account_id, cmd.client_order_id, now())?
+        {
             state.remember_advanced_instructions(&order)?;
-            state.confirm_replacement(&order, &self.emitter, report.ts_last)?;
+            state.confirm_replacement(&order, &self.emitter, None)?;
             state.observe_cancel(&order)?;
+            return Ok(Some(report));
         }
-        match report {
-            Some(report) => Ok(Some(report)),
-            None => self.external_combo_report(&state, &order, cmd.instrument_id, now()),
-        }
+        self.external_combo_report(&state, &order, cmd.instrument_id, now())
     }
 
     async fn generate_order_status_reports(
@@ -1182,7 +1178,7 @@ async fn apply_combo(
     state: &Mutex<OrderState>,
     emitter: &ExecutionEventEmitter,
     snapshot: &BrokerOrder,
-    ts_event: UnixNanos,
+    stream_time: Option<UnixNanos>,
     is_current: impl Fn() -> bool,
 ) -> anyhow::Result<bool> {
     let apply = |parent: &BrokerOrder| {
@@ -1190,7 +1186,7 @@ async fn apply_combo(
         if !is_current() {
             return Ok(false);
         }
-        state.handle_combo(parent, emitter, ts_event)?;
+        state.handle_combo(parent, emitter, stream_time)?;
         state.observe_cancel(parent)?;
         anyhow::Ok(true)
     };
@@ -1417,7 +1413,10 @@ impl StreamTask {
                     let result = async {
                         let timestamp = update.ts_event()?;
                         if update.order.is_combo() && update.is_fill() {
-                            if !self.apply_combo(epoch, &update.order, timestamp).await? {
+                            if !self
+                                .apply_combo(epoch, &update.order, Some(timestamp))
+                                .await?
+                            {
                                 return Ok(());
                             }
                         } else {
@@ -1479,14 +1478,14 @@ impl StreamTask {
         &self,
         epoch: u64,
         snapshot: &BrokerOrder,
-        ts_event: UnixNanos,
+        stream_time: Option<UnixNanos>,
     ) -> anyhow::Result<bool> {
         apply_combo(
             &self.http,
             &self.state,
             &self.emitter,
             snapshot,
-            ts_event,
+            stream_time,
             || self.session.is_current(epoch),
         )
         .await
@@ -1503,14 +1502,7 @@ impl StreamTask {
             return Ok(false);
         }
         for order in snapshot.orders.values().filter(|order| order.is_combo()) {
-            if !self
-                .apply_combo(
-                    epoch,
-                    order,
-                    reports::timestamp(order.updated_at.as_deref().unwrap_or(&order.created_at))?,
-                )
-                .await?
-            {
+            if !self.apply_combo(epoch, order, None).await? {
                 return Ok(false);
             }
         }
@@ -1541,7 +1533,7 @@ impl StreamTask {
                 continue;
             };
             let client_id = report.client_order_id;
-            state.confirm_replacement(order, &self.emitter, report.ts_last)?;
+            state.confirm_replacement(order, &self.emitter, None)?;
             state.apply_snapshot(order, &report)?;
             let mut fills = fills_by_order
                 .remove(&report.venue_order_id)
