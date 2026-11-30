@@ -273,7 +273,7 @@ impl OrderState {
         let venue = row.venue_id()?;
         let current = self.venue_for(id);
         if let Some(pending) = self.cancels.replacing.get(&id) {
-            let confirmed = row.confirms_replacement()
+            let confirmed = row.confirmed_predecessor() == Some(pending.predecessor.as_str())
                 && row.client_order_id == pending.alias
                 && current == Some(venue);
             let predecessor_closed = venue == pending.predecessor && status.is_closed();

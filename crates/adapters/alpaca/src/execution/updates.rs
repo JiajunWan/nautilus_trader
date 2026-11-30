@@ -121,7 +121,11 @@ struct TrackedOrder {
     fills: HashSet<TradeId>,
 }
 
-type ActiveOrders = HashMap<ClientOrderId, Option<VenueOrderId>>;
+#[derive(Debug, Default)]
+struct ActiveOrders {
+    current: HashMap<ClientOrderId, Option<VenueOrderId>>,
+    superseded: HashSet<VenueOrderId>,
+}
 
 #[derive(Debug)]
 struct TerminalOrder {
@@ -141,14 +145,18 @@ fn can_compact(order: &OrderAny) -> bool {
 impl TrackedOrder {
     fn set_status(&mut self, status: OrderStatus, active: &mut ActiveOrders) {
         if status.is_closed() {
-            active.remove(&self.order.client_order_id());
+            active.current.remove(&self.order.client_order_id());
         }
         self.status = status;
     }
 
     fn set_venue_id(&mut self, venue_id: VenueOrderId, active: &mut ActiveOrders) {
-        self.active_venue_id = Some(venue_id);
-        if let Some(id) = active.get_mut(&self.order.client_order_id()) {
+        if let Some(previous) = self.active_venue_id.replace(venue_id)
+            && previous != venue_id
+        {
+            active.superseded.insert(previous);
+        }
+        if let Some(id) = active.current.get_mut(&self.order.client_order_id()) {
             *id = Some(venue_id);
         }
     }
@@ -189,7 +197,7 @@ impl OrderState {
                 .filter(|group| {
                     members.iter().any(|order| {
                         order.client_order_id() != group.root.client_order_id()
-                            && self.active.get(&order.client_order_id()) == Some(&None)
+                            && self.active.current.get(&order.client_order_id()) == Some(&None)
                     })
                 });
             for order in members.iter().copied().filter(|order| order.is_closed()) {
@@ -212,11 +220,14 @@ impl OrderState {
         let client_id = order.client_order_id();
         self.broker_client_ids
             .insert(client_id.to_string(), client_id);
-        for venue_id in order.venue_order_ids() {
-            self.bind_venue_id(*venue_id, client_id);
+        let venue_id = order.venue_order_id();
+        for previous in order.venue_order_ids() {
+            self.bind_venue_id(*previous, client_id);
+            if Some(*previous) != venue_id {
+                self.active.superseded.insert(*previous);
+            }
         }
         if let Entry::Vacant(entry) = self.tracked.entry(client_id) {
-            let venue_id = order.venue_order_id();
             if order.is_closed() && compact_closed {
                 self.terminal
                     .entry(client_id)
@@ -234,7 +245,7 @@ impl OrderState {
                 fills.extend(terminal.fills);
             }
             if !order.is_closed() {
-                self.active.insert(client_id, venue_id);
+                self.active.current.insert(client_id, venue_id);
             }
             if option_spread::is_spread(order.instrument_id()) {
                 self.combos.insert(client_id);
@@ -421,10 +432,10 @@ impl OrderState {
         emitter: &ExecutionEventEmitter,
         ts_event: UnixNanos,
     ) -> anyhow::Result<()> {
-        let Some(predecessor) = order.replaces.as_deref() else {
+        let Some(predecessor) = order.confirmed_predecessor() else {
             return Ok(());
         };
-        if !order.confirms_replacement() || !(order.supported() || order.is_combo()) {
+        if !(order.supported() || order.is_combo()) {
             return Ok(());
         }
         let Some(client_id) = self.broker_order_client_id(order)? else {
@@ -503,6 +514,10 @@ impl OrderState {
         Ok(())
     }
 
+    pub(super) fn is_superseded(&self, venue_id: VenueOrderId) -> bool {
+        self.active.superseded.contains(&venue_id)
+    }
+
     pub(super) fn order_report(
         &self,
         order: &BrokerOrder,
@@ -512,12 +527,12 @@ impl OrderState {
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         self.ensure_group_resolved(order)?;
         let combo = self.combo_order(order)?;
-        if !order.supported() && combo.is_none() {
+        if (!order.supported() && combo.is_none()) || self.is_superseded(order.venue_id()?) {
             return Ok(None);
         }
         let client_id = client_id.or(self.broker_order_client_id(order)?);
         if order.replaces.is_some()
-            && !order.confirms_replacement()
+            && order.confirmed_predecessor().is_none()
             && let Some(active) = client_id.and_then(|id| self.venue_for(id))
             && active != order.venue_id()?
         {
@@ -633,6 +648,7 @@ impl OrderState {
 
     pub(super) fn active_orders(&self) -> Vec<(ClientOrderId, Option<VenueOrderId>)> {
         self.active
+            .current
             .iter()
             .map(|(&client_id, &venue_id)| (client_id, venue_id))
             .collect()
@@ -650,6 +666,11 @@ impl OrderState {
                 && !tracked.status.is_closed()
                 && report.ts_last >= tracked.last_combo_update
             {
+                if let Some(previous) = order.confirmed_predecessor() {
+                    let previous = VenueOrderId::new_checked(previous)?;
+                    self.active.superseded.insert(previous);
+                    self.venue_client_ids.insert(previous, client_id);
+                }
                 tracked.set_venue_id(report.venue_order_id, &mut self.active);
                 tracked.last_combo_update = report.ts_last;
                 tracked.set_status(report.order_status, &mut self.active);
@@ -790,7 +811,7 @@ impl OrderState {
                         == tracked.order.order_type()
                     && !broker.client_order_id.is_empty()
                     && tracked.active_venue_id.is_none_or(|active| {
-                        active == *venue || broker.replaces.as_deref() == Some(active.as_str())
+                        active == *venue || broker.confirmed_predecessor() == Some(active.as_str())
                     })
                     && self
                         .broker_order_client_id(broker)?
@@ -1314,6 +1335,11 @@ mod tests {
         row.legs = Some(vec![child]);
         assert!(state.bind_group(profit_id, &row).is_err());
         row.replaces = Some(prior.to_string());
+        row.status = "pending_new".into();
+        assert!(state.bind_group(profit_id, &row).is_err());
+        assert_eq!(state.venue_for(profit_id), Some(prior));
+        assert!(!state.is_superseded(prior));
+        row.status = "new".into();
         state.bind_group(profit_id, &row).unwrap();
         assert_eq!(state.venue_for(profit_id), Some("new-profit".into()));
         assert_eq!(state.venue_for(stop_id), Some("venue-stop".into()));
@@ -1545,6 +1571,13 @@ mod tests {
         assert_eq!(restored.venue_for(id), Some("venue-b".into()));
         assert_eq!(restored.client_for("venue-a".into()), Some(id));
         assert_eq!(restored.client_for("venue-b".into()), Some(id));
+        let old = update("new", "new", "venue-a", id.as_str());
+        assert!(
+            restored
+                .order_report(&old.order, emitter.account_id(), None, 0.into())
+                .unwrap()
+                .is_none()
+        );
 
         restored
             .handle(
@@ -1688,6 +1721,27 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[test]
+    fn snapshot_can_discover_a_successor_across_a_missed_replacement() {
+        let (mut state, emitter, _rx) = execution_rig();
+        let client = ClientOrderId::from("client-id");
+        let a = update("new", "new", "a", client.as_str());
+        state.handle(&a, &emitter).unwrap();
+        let mut c = update("new", "new", "c", "last-replace").order;
+        c.replaces = Some("b".into());
+        state.register_alias(c.client_order_id.clone(), client);
+        let report = state
+            .order_report(&c, emitter.account_id(), None, 0.into())
+            .unwrap()
+            .unwrap();
+        state.apply_snapshot(&c, &report).unwrap();
+        assert_eq!(state.venue_for(client), Some("c".into()));
+        for previous in ["a", "b"] {
+            assert!(state.is_superseded(previous.into()));
+            assert_eq!(state.client_for(previous.into()), Some(client));
+        }
+    }
+
     #[rstest]
     fn confirmed_rest_replacements_rebind_successive_updates_once() {
         let (mut state, emitter, mut rx) = execution_rig();
@@ -1745,6 +1799,16 @@ mod tests {
                 && event.price == Some(Price::from("495"))
         ));
         state.handle(&price, &emitter).unwrap();
+        // Both prior legs can still lack replaced_by in an earlier REST read.
+        let original = update("new", "new", "venue-a", "client-id").order;
+        for stale in [&original, &quantity.order] {
+            assert!(
+                state
+                    .order_report(stale, emitter.account_id(), None, 0.into())
+                    .unwrap()
+                    .is_none()
+            );
+        }
         assert!(rx.try_recv().is_err());
     }
 

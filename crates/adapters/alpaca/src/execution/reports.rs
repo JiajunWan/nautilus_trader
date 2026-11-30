@@ -217,9 +217,9 @@ impl BrokerOrder {
             && self.filled_qty.is_zero()
     }
 
-    pub(super) fn confirms_replacement(&self) -> bool {
-        self.replaces.is_some()
-            && self.replaced_by.is_none()
+    pub(super) fn confirmed_predecessor(&self) -> Option<&str> {
+        let previous = self.replaces.as_deref()?;
+        (self.replaced_by.is_none()
             && matches!(
                 self.status.as_str(),
                 "new"
@@ -230,7 +230,8 @@ impl BrokerOrder {
                     | "pending_cancel"
                     | "canceled"
                     | "expired"
-            )
+            ))
+        .then_some(previous)
     }
 
     fn submission_time(&self) -> anyhow::Result<Timestamp> {

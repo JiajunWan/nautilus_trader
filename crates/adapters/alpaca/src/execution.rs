@@ -188,6 +188,7 @@ impl AlpacaExecutionClient {
 
     fn external_combo_report(
         &self,
+        state: &OrderState,
         order: &BrokerOrder,
         instrument_filter: Option<InstrumentId>,
         ts_init: UnixNanos,
@@ -198,6 +199,7 @@ impl AlpacaExecutionClient {
         };
         let client_id = order.client_id()?;
         if instrument_filter.is_some_and(|id| id != identity.instrument)
+            || state.is_superseded(order.venue_id()?)
             || cache.order(&client_id).is_some()
         {
             return Ok(None);
@@ -950,7 +952,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         }
         match report {
             Some(report) => Ok(Some(report)),
-            None => self.external_combo_report(&order, cmd.instrument_id, now()),
+            None => self.external_combo_report(&state, &order, cmd.instrument_id, now()),
         }
     }
 
@@ -973,7 +975,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         for order in orders {
             let report = match state.order_report(&order, self.core.account_id, None, now())? {
                 Some(report) => Some(report),
-                None => self.external_combo_report(&order, cmd.instrument_id, now())?,
+                None => self.external_combo_report(&state, &order, cmd.instrument_id, now())?,
             };
             if let Some(report) = report
                 && cmd
@@ -1050,16 +1052,18 @@ impl ExecutionClient for AlpacaExecutionClient {
         let account_id = self.core.account_id;
         let mut status =
             ExecutionMassStatus::new(self.core.client_id, account_id, *ALPACA, ts_init, None);
-        let (mut orders, fills) = {
+        let (orders, fills) = {
             let mut state = self.order_state()?;
             snapshot.resolve_groups(&mut state, &self.emitter)?;
-            snapshot.mass_reports(&mut state, account_id, start, ts_init)?
-        };
-        for parent in &parents {
-            if let Some(report) = self.external_combo_report(parent, None, ts_init)? {
-                orders.push(report);
+            let (mut orders, fills) =
+                snapshot.mass_reports(&mut state, account_id, start, ts_init)?;
+            for parent in &parents {
+                if let Some(report) = self.external_combo_report(&state, parent, None, ts_init)? {
+                    orders.push(report);
+                }
             }
-        }
+            (orders, fills)
+        };
         status.set_report_window(start, start.is_some() && snapshot.complete);
         let mut positions = positions
             .into_iter()

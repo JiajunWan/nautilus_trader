@@ -241,6 +241,9 @@ Use the strategy's standard `modify_order` with the original client order ID.
 Each amendment sends one `PATCH /v2/orders/{order_id}` to the current venue
 order ID. The original session, time in force and option position intent are
 preserved. Alpaca assigns a new venue order ID to a successful replacement.
+After confirmation, a delayed REST snapshot of the previous ID cannot change
+the working order or its command target. Fills on a previous ID retain that
+ID and reconcile against the same strategy order.
 
 | Working order | Editable fields |
 |---------------|-----------------|
