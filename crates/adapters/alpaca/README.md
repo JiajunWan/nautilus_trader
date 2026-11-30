@@ -407,6 +407,12 @@ and retains closed orders by their last update time, including older orders
 canceled or filled inside the inclusive report window. Full-history checks
 can read additional pages on accounts with a long order history.
 
+During runtime reconciliation, the live node collects positions, bulk orders with
+resolved group bindings, and fills for a specific bound single-leg order on a
+worker. Bulk order reports use current local order identities when collection
+finishes. Queries that need to bind group members or replay execution events
+continue through the execution client on the node thread.
+
 Alpaca uses a weighted average for intraday equity positions and compressed FIFO
 for overnight holdings. Equity reports supply the broker average to establish a
 position from flat. Existing positions retain their fill-based entry average

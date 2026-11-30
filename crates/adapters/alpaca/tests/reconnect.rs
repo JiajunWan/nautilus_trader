@@ -37,7 +37,9 @@ use nautilus_common::{
     live::runner::{set_data_event_sender, set_exec_event_sender},
     messages::{
         DataEvent, ExecutionEvent, ExecutionReport,
-        execution::{QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList},
+        execution::{
+            GenerateOrderStatusReports, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
+        },
     },
 };
 use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
@@ -452,6 +454,28 @@ async fn exercise_group_recovery() {
     }
     client.submit_order_list(list).unwrap();
     let finish = submitted.recv().await.unwrap();
+    let scope = |instrument| {
+        GenerateOrderStatusReports::new(
+            UUID4::new(),
+            0.into(),
+            true,
+            Some(instrument),
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    assert!(
+        client
+            .generate_order_status_reports_task(&scope(instrument))
+            .is_none()
+    );
+    assert!(
+        client
+            .generate_order_status_reports_task(&scope(InstrumentId::from("AAPL.ALPACA")))
+            .is_some()
+    );
     for id in [root_id, profit_id, stop_id] {
         assert!(
             matches!(events.recv().await, Some(ExecutionEvent::Order(OrderEventAny::Submitted(event))) if event.client_order_id == id)

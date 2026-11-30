@@ -23,6 +23,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use axum::{Json, Router, extract::Query, routing::get};
@@ -30,13 +31,25 @@ use nautilus_alpaca::{
     common::ALPACA_VENUE, config::AlpacaExecutionClientConfig, execution::AlpacaExecutionClient,
 };
 use nautilus_common::{
-    cache::Cache, clients::ExecutionClient, messages::execution::GenerateOrderStatusReports,
+    cache::Cache,
+    clients::{ExecutionClient, ExecutionReportTask},
+    live::runner::set_exec_event_sender,
+    messages::{
+        ExecutionEvent, ExecutionReport,
+        execution::{
+            GenerateFillReports, GenerateOrderStatusReports, GeneratePositionStatusReports,
+            QueryOrder,
+        },
+    },
 };
 use nautilus_core::UUID4;
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
-    enums::{AccountType, AvgPxReconciliation, OmsType, OrderStatus},
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, VenueOrderId},
+    enums::{AccountType, AvgPxReconciliation, OmsType, OrderSide, OrderStatus, OrderType},
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId,
+    },
+    orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
     types::{Price, Quantity},
 };
 use rstest::rstest;
@@ -44,10 +57,18 @@ use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
+    sync::{Notify, mpsc},
+    time::timeout,
 };
 use url::Url;
 
-fn execution_client(origin: String) -> AlpacaExecutionClient {
+async fn collect<T: 'static>(task: ExecutionReportTask<T>) -> anyhow::Result<T> {
+    tokio::spawn(task.collection).await.unwrap();
+    (task.finish)()
+}
+
+fn execution_client(origin: String) -> (AlpacaExecutionClient, Rc<RefCell<Cache>>) {
+    let cache = Rc::new(RefCell::new(Cache::default()));
     let config = AlpacaExecutionClientConfig::builder()
         .api_key("fixture-key".into())
         .api_secret("fixture-secret".into())
@@ -61,9 +82,9 @@ fn execution_client(origin: String) -> AlpacaExecutionClient {
         AccountId::from("ALPACA-001"),
         AccountType::Margin,
         None,
-        Rc::new(RefCell::new(Cache::default())),
+        cache.clone(),
     );
-    AlpacaExecutionClient::new(core, &config).unwrap()
+    (AlpacaExecutionClient::new(core, &config).unwrap(), cache)
 }
 
 #[tokio::test]
@@ -129,7 +150,7 @@ async fn startup_retains_old_working_orders_and_resolves_fill_only_orders() {
             socket.write_all(response.as_bytes()).await.unwrap();
         }
     });
-    let client = execution_client(origin);
+    let (client, _) = execution_client(origin);
     let mass = client.generate_mass_status(Some(1)).await.unwrap().unwrap();
     assert!(mass.lookback_start().is_some() && mass.reports_complete());
     let orders = mass.order_reports();
@@ -168,6 +189,7 @@ async fn startup_retains_old_working_orders_and_resolves_fill_only_orders() {
 #[tokio::test]
 async fn periodic_checks_keep_working_orders_and_filter_terminals_by_update(
     #[case] open_only: bool,
+    #[values(false, true)] worker: bool,
 ) {
     const OLD: &str = "2026-11-24T15:00:00Z";
     const TODAY: &str = "2026-11-27T14:45:00Z";
@@ -247,10 +269,13 @@ async fn periodic_checks_keep_working_orders_and_filter_terminals_by_update(
         None,
         None,
     );
-    let reports = execution_client(origin)
-        .generate_order_status_reports(&command)
-        .await
-        .unwrap();
+    let (client, _) = execution_client(origin);
+    let reports = if worker {
+        collect(client.generate_order_status_reports_task(&command).unwrap()).await
+    } else {
+        client.generate_order_status_reports(&command).await
+    }
+    .unwrap();
     let actual: Vec<_> = reports
         .iter()
         .map(|report| report.venue_order_id.as_str())
@@ -265,5 +290,207 @@ async fn periodic_checks_keep_working_orders_and_filter_terminals_by_update(
         requests.load(Ordering::Relaxed),
         if open_only { 1 } else { 2 }
     );
+    server.abort();
+}
+
+#[rstest]
+#[case::complete(false)]
+#[case::cancel(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_query_finishes_while_second_order_page_is_pending(#[case] cancel: bool) {
+    let page_two = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let list = get({
+        let page_two = page_two.clone();
+        let release = release.clone();
+        move |Query(query): Query<HashMap<String, String>>| {
+            let page_two = page_two.clone();
+            let release = release.clone();
+            async move {
+                if query.contains_key("after_order_id") {
+                    page_two.notify_one();
+                    release.notified().await;
+                    return Json(Vec::new());
+                }
+                Json((0..500).map(|i| order_row(&format!("order-{i}"))).collect())
+            }
+        }
+    });
+    let app = Router::new().route("/v2/orders", list).route(
+        "/v2/orders/probe",
+        get(|| async { Json(order_row("probe")) }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (tx, mut events) = mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    let (client, cache) = execution_client(origin);
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    let cmd = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        0.into(),
+        true,
+        Some(instrument),
+        None,
+        None,
+        None,
+        None,
+    );
+    let task = client.generate_order_status_reports_task(&cmd).unwrap();
+    let caller = std::thread::current().id();
+    let worker = tokio::spawn(async move {
+        assert_ne!(std::thread::current().id(), caller);
+        task.collection.await;
+    });
+    let deadline = Duration::from_secs(5);
+    timeout(deadline, page_two.notified()).await.unwrap();
+    client
+        .query_order(QueryOrder::new(
+            TraderId::from("TEST-001"),
+            None,
+            StrategyId::from("TEST-001"),
+            instrument,
+            ClientOrderId::from("probe"),
+            Some(VenueOrderId::from("probe")),
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        ))
+        .unwrap();
+    let event = timeout(deadline, events.recv()).await.unwrap().unwrap();
+    assert!(
+        matches!(event, ExecutionEvent::Report(ExecutionReport::Order(report)) if report.venue_order_id == VenueOrderId::from("probe"))
+    );
+    if cancel {
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        release.notify_one();
+        assert!((task.finish)().is_err());
+    } else {
+        release.notify_one();
+        timeout(deadline, worker).await.unwrap().unwrap();
+        let venue = VenueOrderId::from("order-0");
+        let local = ClientOrderId::from("LOCAL");
+        bind_order(&client, &cache, instrument, venue, local);
+        let reports = (task.finish)().unwrap();
+        assert_eq!(reports.len(), 500);
+        let report = reports.iter().find(|r| r.venue_order_id == venue).unwrap();
+        assert_eq!(report.client_order_id, Some(local));
+    }
+    assert!(events.try_recv().is_err());
+    server.abort();
+}
+
+fn bind_order(
+    client: &AlpacaExecutionClient,
+    cache: &RefCell<Cache>,
+    instrument: InstrumentId,
+    venue: VenueOrderId,
+    local: ClientOrderId,
+) {
+    let mut order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument)
+        .client_order_id(local)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .build();
+    order
+        .apply(TestOrderEventStubs::submitted(&order, client.account_id()))
+        .unwrap();
+    order
+        .apply(TestOrderEventStubs::accepted(
+            &order,
+            client.account_id(),
+            venue,
+        ))
+        .unwrap();
+    let strategy = order.strategy_id();
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(client.client_id()), false)
+        .unwrap();
+    client.register_external_order(local, venue, instrument, strategy, 0.into());
+}
+
+fn order_row(id: &str) -> serde_json::Value {
+    json!({"id":id, "client_order_id":id, "symbol":"SPY", "asset_class":"us_equity",
+        "type":"limit", "side":"buy", "time_in_force":"day", "status":"new", "qty":"1",
+        "filled_qty":"0", "limit_price":"600.00", "created_at":"2026-11-27T15:30:00Z"})
+}
+
+#[tokio::test]
+async fn bound_fills_and_position_errors_match_inline_reports() {
+    let app = Router::new()
+        .route("/v2/account/activities/FILL", get(|Query(query): Query<HashMap<String, String>>| async move {
+            assert_eq!(query["order_id"], "venue");
+            Json(vec![json!({"id":"fill","order_id":"venue","symbol":"SPY","qty":"1",
+                "side":"buy","cum_qty":"1","price":"600","transaction_time":"2026-11-27T15:30:00Z"})])
+        }))
+        .route("/v2/positions", get(|| async {
+            Json(vec![json!({"symbol":"SPY","asset_class":"us_equity","qty":"1","side":"unknown","avg_entry_price":"600"})])
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (client, cache) = execution_client(origin);
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    let venue = VenueOrderId::from("venue");
+    let local = ClientOrderId::from("LOCAL");
+    let cmd = GenerateFillReports::new(
+        UUID4::new(),
+        0.into(),
+        Some(instrument),
+        Some(venue),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(client.generate_fill_reports_task(&cmd).is_none());
+    bind_order(&client, &cache, instrument, venue, local);
+    let worker = collect(client.generate_fill_reports_task(&cmd).unwrap())
+        .await
+        .unwrap();
+    let mut account_query = cmd.clone();
+    account_query.venue_order_id = None;
+    assert!(client.generate_fill_reports_task(&account_query).is_none());
+    let inline = client.generate_fill_reports(cmd).await.unwrap();
+    assert_eq!(inline.len(), 1);
+    assert_eq!(worker.len(), 1);
+    assert_eq!(worker[0].client_order_id, Some(local));
+    assert_eq!(
+        (
+            worker[0].trade_id,
+            worker[0].last_px,
+            worker[0].last_qty,
+            worker[0].ts_event
+        ),
+        (
+            inline[0].trade_id,
+            inline[0].last_px,
+            inline[0].last_qty,
+            inline[0].ts_event
+        )
+    );
+    let cmd = GeneratePositionStatusReports::new(
+        UUID4::new(),
+        0.into(),
+        Some(instrument),
+        None,
+        None,
+        None,
+        None,
+    );
+    let worker = collect(client.generate_position_status_reports_task(&cmd).unwrap())
+        .await
+        .unwrap_err();
+    let inline = client
+        .generate_position_status_reports(&cmd)
+        .await
+        .unwrap_err();
+    assert!(worker.to_string().contains("Unknown Alpaca position side"));
+    assert_eq!(worker.to_string(), inline.to_string());
     server.abort();
 }

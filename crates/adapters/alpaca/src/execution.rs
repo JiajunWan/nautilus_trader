@@ -40,7 +40,7 @@ use anyhow::{Context, ensure};
 use async_trait::async_trait;
 use jiff::Timestamp;
 use nautilus_common::{
-    clients::ExecutionClient,
+    clients::{ExecutionClient, ExecutionReportTask},
     live::runner::{get_exec_event_sender, try_get_exec_event_sender},
     messages::{
         ExecutionEvent,
@@ -185,47 +185,6 @@ impl AlpacaExecutionClient {
             tasks: TaskGroup::new(),
             fee_sync: config.fee_sync.clone(),
         })
-    }
-
-    fn external_combo_report(
-        &self,
-        state: &OrderState,
-        order: &BrokerOrder,
-        instrument_filter: Option<InstrumentId>,
-        ts_init: UnixNanos,
-    ) -> anyhow::Result<Option<OrderStatusReport>> {
-        let cache = self.core.cache();
-        let Some(identity) = combos::claimed_parent(order, &cache) else {
-            return Ok(None);
-        };
-        let client_id = order.client_id()?;
-        if instrument_filter.is_some_and(|id| id != identity.instrument)
-            || state.is_superseded(order.venue_id()?)
-            || cache.order(&client_id).is_some()
-        {
-            return Ok(None);
-        }
-        ensure!(
-            matches!(
-                cache.instrument(&identity.instrument),
-                Some(InstrumentAny::OptionSpread(_))
-            ),
-            "Alpaca open combo {} matches a strategy claim but its spread definition {} is unavailable",
-            order.id,
-            identity.instrument,
-        );
-        combos::validate_closing_leg_claims(
-            order,
-            identity.instrument,
-            self.core.account_id,
-            &cache,
-        )?;
-        Ok(Some(order.to_report_for(
-            self.core.account_id,
-            Some(client_id),
-            ts_init,
-            Some(identity),
-        )?))
     }
 
     fn register_recovered_order(
@@ -975,7 +934,31 @@ impl ExecutionClient for AlpacaExecutionClient {
             state.observe_cancel(&order)?;
             return Ok(Some(report));
         }
-        self.external_combo_report(&state, &order, cmd.instrument_id, now())
+        external_combo_report(&self.core, &state, &order, cmd.instrument_id, now())
+    }
+
+    fn generate_order_status_reports_task(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+    ) -> Option<ExecutionReportTask<Vec<OrderStatusReport>>> {
+        let instrument = cmd.instrument_id;
+        // Resolving a pending group can replay execution events.
+        if !self
+            .order_state()
+            .ok()?
+            .pending_group_roots(instrument)
+            .is_empty()
+        {
+            return None;
+        }
+        let http = self.http.clone();
+        let command = cmd.clone();
+        let state = Arc::clone(&self.orders);
+        let core = self.core.clone();
+        Some(ExecutionReportTask::new(
+            async move { reports::orders_for_status_reports(&http, &command).await },
+            move |orders| finish_order_reports(&core, &state, orders, instrument),
+        ))
     }
 
     async fn generate_order_status_reports(
@@ -992,23 +975,25 @@ impl ExecutionClient for AlpacaExecutionClient {
             );
         }
         let orders = reports::orders_for_status_reports(&self.http, cmd).await?;
-        let mut state = self.order_state()?;
-        let mut result = Vec::new();
-        for order in orders {
-            let report = match state.order_report(&order, self.core.account_id, None, now())? {
-                Some(report) => Some(report),
-                None => self.external_combo_report(&state, &order, cmd.instrument_id, now())?,
-            };
-            if let Some(report) = report
-                && cmd
-                    .instrument_id
-                    .is_none_or(|id| id == report.instrument_id)
-            {
-                state.remember_advanced_instructions(&order)?;
-                result.push(report);
-            }
+        finish_order_reports(&self.core, &self.orders, orders, cmd.instrument_id)
+    }
+
+    fn generate_fill_reports_task(
+        &self,
+        cmd: &GenerateFillReports,
+    ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
+        if option_spread::is_spread(cmd.instrument_id?) {
+            return None;
         }
-        Ok(result)
+        self.order_state().ok()?.client_for(cmd.venue_order_id?)?;
+        let http = self.http.clone();
+        let command = cmd.clone();
+        let state = Arc::clone(&self.orders);
+        let account_id = self.core.account_id;
+        Some(ExecutionReportTask::new(
+            async move { matching_fills(&http, &command).await },
+            move |fills| finish_fill_reports(&state, account_id, fills),
+        ))
     }
 
     async fn generate_fill_reports(
@@ -1017,20 +1002,8 @@ impl ExecutionClient for AlpacaExecutionClient {
     ) -> anyhow::Result<Vec<FillReport>> {
         let mut result = Vec::new();
         if !cmd.instrument_id.is_some_and(option_spread::is_spread) {
-            let fills = supported_fills(
-                &self.http,
-                &self.orders,
-                cmd.instrument_id,
-                cmd.venue_order_id,
-                cmd.start,
-                cmd.end,
-            )
-            .await?;
-            let state = self.order_state()?;
-            for fill in fills {
-                let client_id = state.client_for(VenueOrderId::new_checked(&fill.order_id)?);
-                result.push(fill.to_report(self.core.account_id, client_id, now())?);
-            }
+            let fills = supported_fills(&self.http, &self.orders, &cmd).await?;
+            result = finish_fill_reports(&self.orders, self.core.account_id, fills)?;
         }
         let combos =
             self.order_state()?
@@ -1080,7 +1053,9 @@ impl ExecutionClient for AlpacaExecutionClient {
             let (mut orders, fills) =
                 snapshot.mass_reports(&mut state, account_id, start, ts_init)?;
             for parent in &parents {
-                if let Some(report) = self.external_combo_report(&state, parent, None, ts_init)? {
+                if let Some(report) =
+                    external_combo_report(&self.core, &state, parent, None, ts_init)?
+                {
                     orders.push(report);
                 }
             }
@@ -1105,20 +1080,97 @@ impl ExecutionClient for AlpacaExecutionClient {
         Ok(Some(status))
     }
 
+    fn generate_position_status_reports_task(
+        &self,
+        cmd: &GeneratePositionStatusReports,
+    ) -> Option<ExecutionReportTask<Vec<PositionStatusReport>>> {
+        let http = self.http.clone();
+        let account_id = self.core.account_id;
+        let instrument = cmd.instrument_id;
+        Some(ExecutionReportTask::new(
+            async move { position_reports(&http, account_id, instrument).await },
+            Ok,
+        ))
+    }
+
     async fn generate_position_status_reports(
         &self,
         cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        reports::positions(&self.http)
-            .await?
-            .into_iter()
-            .filter(|position| {
-                cmd.instrument_id
-                    .is_none_or(|id| id.symbol.as_str() == position.symbol)
-            })
-            .map(|position| position.to_report(self.core.account_id, now()))
-            .collect()
+        position_reports(&self.http, self.core.account_id, cmd.instrument_id).await
     }
+}
+
+async fn position_reports(
+    http: &AlpacaHttpClient,
+    account_id: AccountId,
+    instrument: Option<InstrumentId>,
+) -> anyhow::Result<Vec<PositionStatusReport>> {
+    reports::positions(http)
+        .await?
+        .into_iter()
+        .filter(|position| instrument.is_none_or(|id| id.symbol.as_str() == position.symbol))
+        .map(|position| position.to_report(account_id, now()))
+        .collect()
+}
+
+fn finish_order_reports(
+    core: &ExecutionClientCore,
+    state: &Mutex<OrderState>,
+    orders: Vec<BrokerOrder>,
+    instrument: Option<InstrumentId>,
+) -> anyhow::Result<Vec<OrderStatusReport>> {
+    let mut state = lock_state(state)?;
+    let mut result = Vec::new();
+    for order in orders {
+        let report = match state.order_report(&order, core.account_id, None, now())? {
+            Some(report) => Some(report),
+            None => external_combo_report(core, &state, &order, instrument, now())?,
+        };
+        if let Some(report) = report
+            && instrument.is_none_or(|id| id == report.instrument_id)
+        {
+            state.remember_advanced_instructions(&order)?;
+            result.push(report);
+        }
+    }
+    Ok(result)
+}
+
+fn external_combo_report(
+    core: &ExecutionClientCore,
+    state: &OrderState,
+    order: &BrokerOrder,
+    instrument_filter: Option<InstrumentId>,
+    ts_init: UnixNanos,
+) -> anyhow::Result<Option<OrderStatusReport>> {
+    let cache = core.cache();
+    let Some(identity) = combos::claimed_parent(order, &cache) else {
+        return Ok(None);
+    };
+    let client_id = order.client_id()?;
+    if instrument_filter.is_some_and(|id| id != identity.instrument)
+        || state.is_superseded(order.venue_id()?)
+        || cache.order(&client_id).is_some()
+    {
+        return Ok(None);
+    }
+    ensure!(
+        matches!(
+            cache.instrument(&identity.instrument),
+            Some(InstrumentAny::OptionSpread(_))
+        ),
+        "Alpaca open combo {} matches a strategy claim but its spread definition {} is unavailable",
+        order.id,
+        identity.instrument,
+    );
+    combos::validate_closing_leg_claims(order, identity.instrument, core.account_id, &cache)?;
+    Ok(Some(order.to_report_for(
+        core.account_id,
+        Some(client_id),
+        ts_init,
+        Some(identity),
+    )?))
 }
 
 async fn lookup_order(
@@ -1573,22 +1625,45 @@ fn retryable_recovery_error(error: &anyhow::Error) -> bool {
         .is_some_and(|e| matches!(e.status, 408 | 429 | 500..=599))
 }
 
+async fn matching_fills(
+    http: &AlpacaHttpClient,
+    cmd: &GenerateFillReports,
+) -> anyhow::Result<Vec<FillActivity>> {
+    let mut fills = reports::fills(http, cmd.venue_order_id, cmd.start, cmd.end).await?;
+    fills.retain(|fill| {
+        cmd.instrument_id
+            .is_none_or(|id| id.symbol.as_str() == fill.symbol)
+            && cmd
+                .venue_order_id
+                .is_none_or(|id| id.as_str() == fill.order_id)
+    });
+    Ok(fills)
+}
+
+fn finish_fill_reports(
+    state: &Mutex<OrderState>,
+    account_id: AccountId,
+    fills: Vec<FillActivity>,
+) -> anyhow::Result<Vec<FillReport>> {
+    let state = lock_state(state)?;
+    fills
+        .into_iter()
+        .map(|fill| {
+            let client_id = state.client_for(VenueOrderId::new_checked(&fill.order_id)?);
+            fill.to_report(account_id, client_id, now())
+        })
+        .collect()
+}
+
 async fn supported_fills(
     http: &AlpacaHttpClient,
     state: &Mutex<OrderState>,
-    instrument: Option<InstrumentId>,
-    venue_order: Option<VenueOrderId>,
-    start: Option<UnixNanos>,
-    end: Option<UnixNanos>,
+    cmd: &GenerateFillReports,
 ) -> anyhow::Result<Vec<FillActivity>> {
-    let fills = reports::fills(http, venue_order, start, end).await?;
+    let fills = matching_fills(http, cmd).await?;
     let mut supported_by_order = HashMap::new();
     let mut result = Vec::new();
-    for fill in fills
-        .into_iter()
-        .filter(|fill| instrument.is_none_or(|id| id.symbol.as_str() == fill.symbol))
-        .filter(|fill| venue_order.is_none_or(|id| id.as_str() == fill.order_id))
-    {
+    for fill in fills {
         let venue_id = VenueOrderId::new_checked(&fill.order_id)?;
         let owned = lock_state(state)?.client_for(venue_id).is_some();
         let supported = if owned {
