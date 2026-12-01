@@ -25,6 +25,8 @@ use super::*;
 #[case::submit_filled("submit-filled", None)]
 #[case::replace_ws("replace-ws", Some("SUCCESSOR"))]
 #[case::replace_refused("replace-refused", Some("ORIGINAL"))]
+#[case::replace_rest_then_stream_rejection("replace-rest-first", Some("SUCCESSOR"))]
+#[case::replace_stream_then_rest_rejection("replace-stream-first", Some("SUCCESSOR"))]
 #[case::replace_fill_first("replace-fill-first", None)]
 #[case::replace_deadline("replace-deadline", None)]
 #[tokio::test]
@@ -217,25 +219,71 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
             Some(ExecutionEvent::Order(OrderEventAny::Accepted(_)))
         ));
         let original_id = VenueOrderId::from("ORIGINAL");
-        client
-            .modify_order(ModifyOrder::new(
-                trader,
-                Some(client_id),
-                strategy,
-                instrument,
-                id,
-                Some(original_id),
-                None,
-                Some(Price::from("499.00")),
-                None,
-                UUID4::new(),
-                0.into(),
-                None,
-                None,
-            ))
-            .unwrap();
+        let modify = |price: &str, cause| {
+            client
+                .modify_order(ModifyOrder::new(
+                    trader,
+                    Some(client_id),
+                    strategy,
+                    instrument,
+                    id,
+                    Some(original_id),
+                    None,
+                    Some(Price::from(price)),
+                    None,
+                    cause,
+                    0.into(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+        };
+        let modify_id = UUID4::new();
+        modify("499.00", modify_id);
         let (alias, reply) = patch.recv().await.unwrap();
-        request_cancel(Some(original_id), command_id);
+        let refusal = || {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"message":"replace refused"})),
+            )
+        };
+        let (alias, reply, price) =
+            if matches!(scenario, "replace-rest-first" | "replace-stream-first") {
+                let mut stale = original.clone();
+                stale["id"] = json!("REJECTED-SUCCESSOR");
+                stale["status"] = json!("rejected");
+                stale["client_order_id"] = json!(alias);
+                stale["replaces"] = json!("ORIGINAL");
+                let pending_reply = if scenario == "replace-stream-first" {
+                    update(&mut socket, "rejected", &stale).await;
+                    Some(reply)
+                } else {
+                    reply.send(refusal()).unwrap();
+                    None
+                };
+                let event = events.recv().await.unwrap();
+                assert!(matches!(
+                    event,
+                    ExecutionEvent::Order(OrderEventAny::ModifyRejected(rejected))
+                        if rejected.causation_id == Some(modify_id)
+                            && rejected.venue_order_id == Some(original_id)
+                ));
+                modify("498.00", UUID4::new());
+                let (current_alias, current_reply) = patch.recv().await.unwrap();
+                assert_ne!(current_alias, alias);
+                request_cancel(Some(original_id), command_id);
+                if let Some(reply) = pending_reply {
+                    reply.send(refusal()).unwrap();
+                }
+                update(&mut socket, "order_replace_rejected", &stale).await;
+                let mut predecessor_only = original.clone();
+                predecessor_only["status"] = json!("rejected");
+                update(&mut socket, "order_replace_rejected", &predecessor_only).await;
+                (current_alias, current_reply, "498.00")
+            } else {
+                request_cancel(Some(original_id), command_id);
+                (alias, reply, "499.00")
+            };
         assert!(
             tokio::time::timeout(Duration::from_millis(60), deleted.recv())
                 .await
@@ -246,14 +294,9 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
         successor["id"] = json!("SUCCESSOR");
         successor["client_order_id"] = json!(alias);
         successor["replaces"] = json!("ORIGINAL");
-        successor["limit_price"] = json!("499.00");
+        successor["limit_price"] = json!(price);
         if scenario == "replace-refused" {
-            reply
-                .send((
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({"message":"replace refused"})),
-                ))
-                .unwrap();
+            reply.send(refusal()).unwrap();
         } else {
             let mut unconfirmed = successor.clone();
             unconfirmed["status"] = json!("accepted");
@@ -265,6 +308,15 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
             );
             match scenario {
                 "replace-ws" => update(&mut socket, "new", &successor).await,
+                "replace-rest-first" | "replace-stream-first" => {
+                    update(&mut socket, "new", &successor).await;
+                    let event = events.recv().await.unwrap();
+                    assert!(matches!(
+                        event,
+                        ExecutionEvent::Order(OrderEventAny::Updated(updated))
+                            if updated.venue_order_id == Some(VenueOrderId::from("SUCCESSOR"))
+                    ));
+                }
                 "replace-fill-first" => {
                     let mut filled = original.clone();
                     filled["status"] = json!("filled");

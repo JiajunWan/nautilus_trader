@@ -298,6 +298,9 @@ timeout. On confirmed replacement it targets the successor. After a definite
 replace rejection it can use the still-working predecessor. A terminal order
 ends the wait, and a partial fill leaves any remaining quantity eligible
 for cancellation. Only one replacement can be unresolved for a given order.
+REST and private-stream rejections settle only the matching replacement request.
+A private-stream rejection that identifies only the predecessor leaves the
+replacement pending until an attributable response or order update resolves it.
 
 If the wait ends without a safe target, the strategy receives
 `OrderCancelDenied` for the unsent command. An ambiguous result after sending

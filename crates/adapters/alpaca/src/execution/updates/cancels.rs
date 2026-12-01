@@ -17,7 +17,7 @@ use std::collections::{HashMap, hash_map::Entry};
 
 use anyhow::ensure;
 use nautilus_common::messages::execution::CancelOrder;
-use nautilus_core::UUID4;
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
     enums::OrderStatus,
@@ -46,6 +46,7 @@ struct PendingCancel {
 struct PendingReplacement {
     predecessor: VenueOrderId,
     alias: String,
+    command_id: UUID4,
 }
 
 #[derive(Debug, Default)]
@@ -169,6 +170,7 @@ impl OrderState {
         id: ClientOrderId,
         predecessor: VenueOrderId,
         alias: &str,
+        command_id: UUID4,
     ) -> anyhow::Result<()> {
         ensure!(
             !self.cancels.waiting.contains_key(&id),
@@ -180,35 +182,49 @@ impl OrderState {
         entry.insert(PendingReplacement {
             predecessor,
             alias: alias.to_owned(),
+            command_id,
         });
         Ok(())
     }
 
-    pub(in crate::execution) fn replacement_refused(&mut self, id: ClientOrderId, alias: &str) {
-        if let Some(pending) = self.cancels.replacing.get(&id)
-            && pending.alias == alias
-        {
-            let venue = pending.predecessor;
-            self.cancels.replacing.remove(&id);
-            let target = self.validate_cancel_target(id, venue);
-            self.resolve_cancel(id, target);
-        }
-    }
-
-    pub(super) fn replacement_rejected_on_stream(
+    pub(in crate::execution) fn replacement_refused(
         &mut self,
         id: ClientOrderId,
-        venue: VenueOrderId,
-        row: &BrokerOrder,
+        alias: &str,
+    ) -> Option<(VenueOrderId, UUID4)> {
+        let Entry::Occupied(entry) = self.cancels.replacing.entry(id) else {
+            return None;
+        };
+        if entry.get().alias != alias {
+            return None;
+        }
+        let pending = entry.remove();
+        self.forget_replacement_request(alias);
+        let target = self.validate_cancel_target(id, pending.predecessor);
+        self.resolve_cancel(id, target);
+        Some((pending.predecessor, pending.command_id))
+    }
+
+    pub(in crate::execution) fn reject_replacement(
+        &mut self,
+        id: ClientOrderId,
+        alias: &str,
+        reason: &str,
+        ts_event: UnixNanos,
+        emitter: &ExecutionEventEmitter,
     ) {
-        if let Some(pending) = self.cancels.replacing.get(&id)
-            && (row.client_order_id == pending.alias
-                || (row.replaces.is_none() && venue == pending.predecessor))
-        {
-            let venue = pending.predecessor;
-            self.cancels.replacing.remove(&id);
-            let target = self.validate_cancel_target(id, venue);
-            self.resolve_cancel(id, target);
+        let Some((venue, command_id)) = self.replacement_refused(id, alias) else {
+            log::debug!("Unmatched Alpaca replacement rejection for client order ID {alias}");
+            return;
+        };
+        if let Some(order) = self.working_order(id, venue) {
+            emitter.emit_order_modify_rejected(
+                order,
+                Some(venue),
+                reason,
+                ts_event,
+                Some(command_id),
+            );
         }
     }
 

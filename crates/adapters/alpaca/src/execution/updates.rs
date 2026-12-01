@@ -15,12 +15,11 @@
 
 mod cancels;
 
-pub(super) use cancels::CancelRoute;
-
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use ahash::AHashMap;
 use anyhow::{Context, ensure};
+pub(super) use cancels::CancelRoute;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::{ExecutionEventEmitter, execution::failure::CommandFailure};
 use nautilus_model::{
@@ -844,6 +843,29 @@ impl OrderState {
         update: &TradeUpdate,
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
+        let replacement_rejected = match update.event.as_str() {
+            "order_replace_rejected" => true,
+            "rejected" if update.order.replaces.is_some() => {
+                let venue = update.order.venue_id()?;
+                self.client_for(venue).and_then(|id| self.venue_for(id)) != Some(venue)
+            }
+            _ => false,
+        };
+        if replacement_rejected {
+            let alias = &update.order.client_order_id;
+            if let Some(id) = self.broker_client_ids.get(alias).copied() {
+                self.reject_replacement(
+                    id,
+                    alias,
+                    "Alpaca trade stream rejected the replace",
+                    update.ts_event()?,
+                    emitter,
+                );
+            } else {
+                log::debug!("Unmatched Alpaca replacement rejection for client order ID {alias}");
+            }
+            return Ok(());
+        }
         self.handle_update(update, emitter)?;
         self.observe_cancel(&update.order)
     }
@@ -853,33 +875,6 @@ impl OrderState {
         update: &TradeUpdate,
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
-        let replace_rejected = update.event == "order_replace_rejected";
-        if replace_rejected || (update.event == "rejected" && update.order.replaces.is_some()) {
-            if let Some(id) = self.broker_order_client_id(&update.order)? {
-                let venue = update.order.venue_id()?;
-                // A rejected successor can identify the working order by its predecessor.
-                let target = self
-                    .venue_for(id)
-                    .filter(|active| Some(active.as_str()) == update.order.replaces.as_deref())
-                    .or(replace_rejected.then_some(venue));
-                if let Some(target) = target
-                    && let Some(order) = self.working_order(id, target)
-                {
-                    emitter.emit_order_modify_rejected(
-                        order,
-                        Some(target),
-                        "Alpaca trade stream rejected the replace",
-                        update.ts_event()?,
-                        None,
-                    );
-                    self.replacement_rejected_on_stream(id, venue, &update.order);
-                    return Ok(());
-                }
-            }
-            if replace_rejected {
-                return Ok(());
-            }
-        }
         if update.order.is_combo() {
             let ts_event = update.ts_event()?;
             if update.event == "order_cancel_rejected" {

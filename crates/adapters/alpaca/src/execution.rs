@@ -427,7 +427,12 @@ impl AlpacaExecutionClient {
         let instructions = payload.get("advanced_instructions").or(existing).cloned();
         payload["client_order_id"] = json!(replacement_client_id);
         state.register(order);
-        state.begin_replacement(order.client_order_id(), venue_id, replacement_client_id)?;
+        state.begin_replacement(
+            order.client_order_id(),
+            venue_id,
+            replacement_client_id,
+            cmd.command_id,
+        )?;
         state.register_alias(replacement_client_id.to_owned(), order.client_order_id());
         if let Some(instructions) = instructions {
             state.stage_advanced_instructions(replacement_client_id.to_owned(), instructions);
@@ -776,18 +781,13 @@ impl ExecutionClient for AlpacaExecutionClient {
                 }
                 Err(error) => {
                     if let CommandFailure::VenueRejected(reason) = classify(&error) {
-                        let mut state = lock_state(&state)?;
-                        state.forget_replacement_request(&staged_id);
-                        if let Some(working) = state.working_order(cmd.client_order_id, venue_id) {
-                            emitter.emit_order_modify_rejected(
-                                working,
-                                Some(venue_id),
-                                &reason,
-                                now(),
-                                Some(cmd.command_id),
-                            );
-                        }
-                        state.replacement_refused(cmd.client_order_id, &staged_id);
+                        lock_state(&state)?.reject_replacement(
+                            cmd.client_order_id,
+                            &staged_id,
+                            &reason,
+                            now(),
+                            &emitter,
+                        );
                     }
                     Err(error)
                 }
@@ -795,8 +795,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         });
         if result.is_err() {
             let mut state = self.order_state()?;
-            state.forget_replacement_request(&replacement_client_id);
-            state.replacement_refused(cmd.client_order_id, &replacement_client_id);
+            let _ = state.replacement_refused(cmd.client_order_id, &replacement_client_id);
         }
         result
     }
