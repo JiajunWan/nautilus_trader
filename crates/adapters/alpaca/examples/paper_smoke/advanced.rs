@@ -146,7 +146,7 @@ impl From<&OrderAny> for Leg {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug, Default)]
 struct Observation {
     orders: Vec<Leg>,
     events: HashMap<ClientOrderId, Vec<OrderEventAny>>,

@@ -48,7 +48,7 @@ struct PendingReplacement {
     alias: String,
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug, Default)]
 pub(super) struct CancelState {
     submitting: HashMap<ClientOrderId, Option<VenueOrderId>>,
     replacing: HashMap<ClientOrderId, PendingReplacement>,

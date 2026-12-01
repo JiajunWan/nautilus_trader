@@ -39,7 +39,7 @@ const POSTING_OVERLAP: DurationNanos = DurationNanos::from_secs(7 * 86_400);
 /// Replacement snapshot of broker-posted option settlement for one Alpaca account.
 /// A cold replay may deliver the same evidence again. Consumers should upsert by
 /// environment, broker account ID and activity ID, or replace overlapping snapshots.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlpacaOptionSettlementUpdate {
     /// Trading API environment that returned the evidence.
     pub environment: AlpacaEnvironment,

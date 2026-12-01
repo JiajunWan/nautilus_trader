@@ -91,7 +91,7 @@ mod carryover;
 #[path = "paper_smoke/options.rs"]
 mod options;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum LimitRoute {
     Regular,
     Extended,
@@ -119,7 +119,7 @@ impl LimitRoute {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Mode {
     Data,
     History(Date),

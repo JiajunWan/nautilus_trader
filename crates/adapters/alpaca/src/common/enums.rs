@@ -16,7 +16,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Alpaca Trading API environment.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
@@ -41,7 +41,7 @@ pub enum AlpacaEnvironment {
 }
 
 /// Stock feed for regular and extended daytime sessions.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
@@ -86,7 +86,7 @@ impl AlpacaStockFeed {
 }
 
 /// Stock feed for the overnight session.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
@@ -130,7 +130,7 @@ impl AlpacaOvernightFeed {
 }
 
 /// US options market data feed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(
     feature = "python",

@@ -61,7 +61,7 @@ pub(crate) enum StockChannel {
 
 const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct StockSubscriptions {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]

@@ -40,7 +40,7 @@ use crate::{
 const CONTRACTS_PATH: &str = "/v2/options/contracts";
 const STANDARD_MULTIPLIER: u64 = 100;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct AlpacaOptionContract {
     symbol: String,
     root_symbol: String,
@@ -60,7 +60,7 @@ struct AlpacaOptionContract {
     metadata: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct AlpacaOptionDeliverable {
     #[serde(rename = "type")]
     asset_type: String,

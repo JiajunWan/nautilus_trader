@@ -99,7 +99,7 @@ async fn authenticate(ws: &TcpListener) -> WebSocketStream<TcpStream> {
     socket
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Clone, Copy, Debug)]
 enum Outcome {
     Cancel,
     Fill,

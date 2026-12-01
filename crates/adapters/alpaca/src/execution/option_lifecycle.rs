@@ -68,7 +68,7 @@ impl ActivityKind {
 }
 
 /// Signed broker record. Cash includes only the amounts actually posted.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptionActivity {
     /// Opaque activity ID, scoped to one account and environment.
     pub id: String,
@@ -109,7 +109,7 @@ impl OptionActivity {
 }
 
 /// Evidence for the settlement, independent of the reconstructed closing position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Settlement {
     /// Broker expiry with a contract removal and zero posted cash.
@@ -123,7 +123,7 @@ pub enum Settlement {
 }
 
 /// Outcome for one executed option removal.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptionOutcome {
     /// Kind of verified delivery, or unresolved.
     pub settlement: Settlement,
@@ -137,7 +137,7 @@ pub struct OptionOutcome {
 }
 
 /// Broker fill evidence used for contract inventory.
-#[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptionFill {
     /// Broker activity ID.
     pub id: String,
@@ -154,7 +154,7 @@ pub struct OptionFill {
 }
 
 /// Rebuilt read-only snapshot for one account. All maps are deterministic on reread.
-#[derive(Debug, Eq, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct OptionLifecycleReport {
     /// Broker creation-time upper bound used on every page.
     pub through: UnixNanos,

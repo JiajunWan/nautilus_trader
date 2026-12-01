@@ -152,7 +152,7 @@ pub(super) async fn account_state(
     account.to_state(account_id, account_type, super::now())
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(remote = "Self")]
 pub(super) struct BrokerOrder {
     pub id: String,
