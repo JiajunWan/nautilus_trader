@@ -269,6 +269,8 @@ impl AlpacaHttpClient {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use rstest::rstest;
 
     use super::*;
@@ -342,7 +344,7 @@ mod tests {
     ) {
         let response = HttpResponse {
             status: status.try_into().unwrap(),
-            headers: Default::default(),
+            headers: HashMap::new(),
             body: serde_json::json!({"code":code, "message":message})
                 .to_string()
                 .into(),

@@ -318,13 +318,13 @@ nautilus_strategy!(AuctionStrategy, {
 
     fn on_order_denied(&mut self, event: OrderDenied) {
         self.update(event.client_order_id, |case| {
-            case.result = Some(Err(event.reason.to_string()))
+            case.result = Some(Err(event.reason.to_string()));
         });
     }
 
     fn on_order_rejected(&mut self, event: OrderRejected) {
         self.update(event.client_order_id, |case| {
-            case.result = Some(Err(event.reason.to_string()))
+            case.result = Some(Err(event.reason.to_string()));
         });
     }
 });

@@ -1192,7 +1192,7 @@ async fn main() -> Result<()> {
     if let Some(case) = advanced {
         let rest = account::paper_client(proxy_url.as_ref())?;
         let execution_config = paper_execution_config(proxy_url, relay_port);
-        return advanced::run(case, &rest, data_config, execution_config).await;
+        return Box::pin(advanced::run(case, &rest, data_config, execution_config)).await;
     }
     let trader = if auction.is_some() {
         "PAPER-AUCTION-001"
