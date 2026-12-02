@@ -349,13 +349,17 @@ impl BrokerOrder {
         Ok(VenueOrderId::new_checked(&self.id)?)
     }
 
+    pub(super) fn is_simple(&self) -> bool {
+        self.order_class
+            .as_deref()
+            .is_none_or(|class| matches!(class, "" | "simple"))
+    }
+
     pub(super) fn supported(&self) -> bool {
         match self.asset_class.as_str() {
             "us_equity" => self.order_class.as_deref() != Some("mleg"),
             "us_option" => {
-                self.order_class
-                    .as_deref()
-                    .is_none_or(|class| matches!(class, "" | "simple"))
+                self.is_simple()
                     && is_option_symbol(&self.symbol)
                     && matches!(self.side.as_str(), "buy" | "sell")
             }

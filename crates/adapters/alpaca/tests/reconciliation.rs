@@ -185,6 +185,70 @@ async fn startup_retains_old_working_orders_and_resolves_fill_only_orders() {
 }
 
 #[rstest]
+#[case::no_fills(&[], true, None, false)]
+#[case::repeated_fill(&[2, 2], true, None, false)]
+#[case::distinct_fills(&[1, 2], true, None, true)]
+#[case::newer_fills(&[1, 2, 3], true, None, true)]
+#[case::old_order(&[], false, None, true)]
+#[case::successor(&[], true, Some("previous"), true)]
+#[tokio::test]
+async fn startup_checks_distinct_fills_for_new_standalone_orders(
+    #[case] cumulative: &[u32],
+    #[case] recent: bool,
+    #[case] replaces: Option<&str>,
+    #[case] complete: bool,
+    #[values(("QQQ", "us_equity"), ("SPY261218C00650000", "us_option"))] asset: (
+        &'static str,
+        &'static str,
+    ),
+) {
+    let (symbol, class) = asset;
+    let now = jiff::Timestamp::now().to_string();
+    let submitted = if recent { &now } else { "2020-01-01T00:00:00Z" };
+    let filled = recent && cumulative.is_empty() && replaces.is_none();
+    let order = json!({
+        "id": "venue-a", "client_order_id": "client-a", "symbol": symbol, "asset_class": class,
+        "order_class": "simple", "type": "limit", "side": "buy", "time_in_force": "gtc",
+        "status": if filled { "filled" } else { "partially_filled" }, "qty": if filled { "2" } else { "5" }, "filled_qty": "2", "limit_price": "10",
+        "created_at": submitted, "submitted_at": submitted, "replaces": replaces,
+    });
+    let fills = cumulative
+        .iter()
+        .map(|qty| {
+            json!({
+                "id": format!("fill-{qty}"), "order_id": "venue-a", "symbol": symbol, "side": "buy",
+                "qty": "1", "cum_qty": qty.to_string(), "price": "10", "transaction_time": now,
+            })
+        })
+        .collect::<Vec<_>>();
+    let router = Router::new()
+        .route("/v2/orders", get(move |Query(query): Query<HashMap<String, String>>| async move {
+            let include = if query["status"] == "open" { !filled } else { recent };
+            Json(if include { vec![order] } else { Vec::new() })
+        }))
+        .route("/v2/account/activities/FILL", get(move || async move { Json(fills) }))
+        .route("/v2/positions", get(move || async move { Json(json!([{
+            "symbol": symbol, "asset_class": class, "qty": "2", "side": "long", "avg_entry_price": "10"
+        }])) }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mass = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mass.reports_complete(), complete);
+    assert_eq!(mass.order_reports().len(), 1);
+    assert_eq!(mass.position_reports().len(), 1);
+    assert_eq!(
+        mass.fill_reports().values().map(Vec::len).sum::<usize>(),
+        cumulative.len()
+    );
+    server.abort();
+}
+
+#[rstest]
 #[case::working_only(true)]
 #[case::full_history(false)]
 #[tokio::test]

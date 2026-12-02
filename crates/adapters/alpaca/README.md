@@ -459,6 +459,12 @@ confirm a bound child's zero-fill cancellation using the order record alone.
 If a known group's child cannot be identified, the child query returns an error.
 The account snapshot returns confirmed orders and fills and marks its coverage incomplete.
 
+During bounded startup reconciliation, the adapter checks newly submitted, standalone
+equity and single-leg option orders against the distinct fills returned for each broker
+order ID. If these fills account for less than the order's cumulative filled quantity,
+it returns the available reports and marks the window incomplete. Replacement chains
+and orders submitted before the window are excluded from this quantity check.
+
 An order placed outside Nautilus is imported by the execution engine as an
 external order. To claim external orders at startup, configure
 `StrategyConfig.external_order_instrument_ids`. Native Rust strategies return

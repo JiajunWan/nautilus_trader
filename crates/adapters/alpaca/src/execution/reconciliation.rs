@@ -318,7 +318,7 @@ impl Snapshot {
     }
 
     pub(super) fn mass_reports(
-        &self,
+        &mut self,
         state: &mut OrderState,
         account_id: AccountId,
         start: Option<UnixNanos>,
@@ -326,6 +326,7 @@ impl Snapshot {
     ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<FillReport>)> {
         let mut orders = Vec::new();
         let mut fills = Vec::new();
+        let mut missing_qty = HashMap::new();
         for order in self.orders.values() {
             if order.is_combo()
                 && order.status == "filled"
@@ -340,15 +341,38 @@ impl Snapshot {
                 continue;
             }
             if let Some(report) = state.order_report(order, account_id, None, ts_init)? {
+                // Only a new, standalone order has its entire execution history in this window.
+                if start.is_some_and(|start| report.ts_accepted >= start)
+                    && !report.filled_qty.is_zero()
+                    && order.is_simple()
+                    && order.replaces.is_none()
+                {
+                    missing_qty.insert(report.venue_order_id, report.filled_qty.as_decimal());
+                }
                 state.apply_snapshot(order, &report)?;
                 orders.push(report);
             }
         }
+        let mut seen = HashSet::new();
         for (activity, order) in self.simple_fills() {
             let id = state
                 .broker_order_client_id(order)?
                 .or(Some(order.client_id()?));
-            fills.push(activity.to_report(account_id, id, ts_init)?);
+            let fill = activity.to_report(account_id, id, ts_init)?;
+            if let Some(missing) = missing_qty.get_mut(&fill.venue_order_id)
+                && seen.insert(fill.trade_id)
+            {
+                *missing -= fill.last_qty.as_decimal();
+            }
+            fills.push(fill);
+        }
+        for (venue_id, missing) in missing_qty {
+            if missing > rust_decimal::Decimal::ZERO {
+                log::warn!(
+                    "Alpaca startup fill reports for order {venue_id} are short by {missing}"
+                );
+                self.complete = false;
+            }
         }
         Ok((orders, fills))
     }
