@@ -141,7 +141,7 @@ fn test_bar_high_first_preserves_stored_distances(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         Rc::new(RefCell::new(Cache::default())),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     engine.config.bar_adaptive_high_low_ordering = true;
     let mut prices = [Price::from(open), Price::from(high), Price::from(low)];
@@ -223,7 +223,7 @@ fn test_pending_fills_exclude_instruments_without_positions(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let (order, fill) = pending_position_fill(
         &instrument,
@@ -263,7 +263,7 @@ fn test_pending_fills_wait_for_position_acknowledgement(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let position_id = PositionId::from("POSITION-001");
 
@@ -398,7 +398,7 @@ fn test_pending_spot_fills_include_base_currency_commission(
         AccountType::Cash,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let position_id = PositionId::from("POSITION-001");
     let (opening, opening_fill) = pending_position_fill(
@@ -467,7 +467,7 @@ fn test_pending_fills_survive_position_flip_and_archive_acknowledgement() {
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let position_id = PositionId::from("POSITION-001");
     let (opening, opening_fill) =
@@ -918,7 +918,7 @@ fn test_position_sync_handles_unacknowledged_sibling_acceptance(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let (opening, opening_fill) = pending_position_fill(
         &instrument,
@@ -1128,7 +1128,7 @@ fn test_position_sync_mixed_ouo_does_not_match_recursively(#[values(0, 1, 2)] de
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let (opening, opening_fill) = pending_position_fill(
         &instrument,
@@ -1414,7 +1414,7 @@ fn test_position_sync_includes_newly_activated_oto_child(#[values(false, true)] 
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         cache.clone(),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let (opening, opening_fill) = pending_position_fill(
         &instrument,
@@ -2062,7 +2062,7 @@ fn test_fill_order_calculates_commission_from_fill_liquidity_side() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let events = Rc::new(RefCell::new(Vec::new()));
     let events_handler = Rc::clone(&events);
@@ -2124,7 +2124,7 @@ fn test_fill_order_does_not_cache_filled_qty_when_fee_model_fails() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let events = Rc::new(RefCell::new(Vec::new()));
     let events_handler = Rc::clone(&events);
@@ -2186,7 +2186,7 @@ fn test_l1_depth_skips_padding_for_last_quote_tracking() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
     let mut bids = [BookOrder::default(); DEPTH10_LEN];
     let mut asks = [BookOrder::default(); DEPTH10_LEN];
@@ -3010,7 +3010,7 @@ fn option_settlement_engine(
         AccountType::Margin,
         Rc::new(RefCell::new(VirtualClock::new())),
         Rc::new(RefCell::new(cache)),
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     )
 }
 
@@ -3093,7 +3093,7 @@ fn test_fee_underlying_price_uses_valid_cached_greeks_price() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
 
     let price = engine
@@ -3132,7 +3132,7 @@ fn test_fee_underlying_price_rejects_invalid_cached_greeks_price() {
         AccountType::Margin,
         clock,
         cache,
-        Default::default(),
+        OrderMatchingEngineConfig::default(),
     );
 
     let error = engine.fee_underlying_price(&engine.instrument).unwrap_err();
@@ -9433,7 +9433,7 @@ mod spread_price_allocator {
         identifiers::{InstrumentId, Symbol},
         instruments::{
             CryptoFuture, CryptoFuturesSpread, TickScheme, TieredTickScheme, register_tick_scheme,
-            stubs::futures_spread_es,
+            stubs::futures_spread_es, tick_scheme::SIGNIFICANT_FIGURES_TICK_SCHEME_NAME,
         },
     };
     use ustr::Ustr;
@@ -9625,6 +9625,85 @@ mod spread_price_allocator {
         let prices = execute(&legs, target).unwrap();
         assert_eq!(prices, expected.map(Price::from));
         assert_eq!([prices[0].precision, prices[1].precision], [2, 2]);
+    }
+
+    #[rstest]
+    #[case::fractional_target(1, -1, "0.05", "0.1", Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME))]
+    #[case::ratio(2, -2, "0.10", "0.1", Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME))]
+    #[case::mixed(1, -1, "0.05", "0.50", None)]
+    fn test_spread_price_allocator_rejects_target_outside_variable_grid(
+        #[case] left_ratio: i64,
+        #[case] right_ratio: i64,
+        #[case] target: &str,
+        #[case] right_tick: &str,
+        #[case] right_scheme: Option<&'static str>,
+    ) {
+        let mut legs = [
+            Leg::new(left_ratio, "3000.0", "3000.0", "0.1"),
+            Leg::new(right_ratio, "3000.0", "3000.0", right_tick),
+        ];
+
+        legs[0].scheme = Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME);
+        legs[1].scheme = right_scheme;
+
+        assert_eq!(
+            execute(&legs, target).unwrap_err().to_string(),
+            format!(
+                "Spread execution price {target} cannot be allocated exactly on leg price grids"
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::integer_band("10000.10", "0.50", None)]
+    #[case::mixed_bands("9999.60", "0.25", None)]
+    #[case::nearby("10000.50", "0.30", Some(["11001.0", "1000.50"]))]
+    fn test_spread_price_allocator_with_significant_figures_and_fixed_tick(
+        #[case] target: &str,
+        #[case] fixed_tick: &str,
+        #[case] expected: Option<[&str; 2]>,
+    ) {
+        let mut legs = [
+            Leg::new(1, "11000.0", "11000.0", "0.1"),
+            Leg::new(-1, "1000.00", "1000.00", fixed_tick),
+        ];
+
+        legs[0].scheme = Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME);
+        legs[1].min = Some(Price::from(fixed_tick));
+
+        let result = execute(&legs, target);
+
+        if let Some(expected) = expected {
+            assert_eq!(result.unwrap(), expected.map(Price::from));
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!(
+                    "Spread execution price {target} cannot be allocated exactly on leg price grids"
+                )
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::impossible("20000.37")]
+    #[case::distant("-20.50")]
+    fn test_spread_price_allocator_limits_significant_figures_search(#[case] target: &str) {
+        let mut legs = [
+            Leg::new(1, "110000.00", "110000.00", "0.01"),
+            Leg::new(-1, "110000.0", "110000.0", "0.1"),
+        ];
+
+        for leg in &mut legs {
+            leg.scheme = Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME);
+        }
+
+        assert_eq!(
+            execute(&legs, target).unwrap_err().to_string(),
+            format!(
+                "Spread execution price {target} cannot be allocated exactly on leg price grids"
+            )
+        );
     }
 
     #[rstest]
@@ -9860,7 +9939,7 @@ mod spread_price_allocator {
             AccountType::Margin,
             Rc::new(RefCell::new(VirtualClock::new())),
             cache,
-            Default::default(),
+            OrderMatchingEngineConfig::default(),
         );
 
         let events = Rc::new(RefCell::new(Vec::new()));

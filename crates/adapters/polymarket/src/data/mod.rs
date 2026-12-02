@@ -23,6 +23,7 @@ mod lifecycle;
 mod requests;
 mod runtime;
 mod subscriptions;
+mod tick_recovery;
 
 #[cfg(test)]
 mod test_logging;
@@ -143,6 +144,8 @@ pub struct PolymarketDataClient {
     polybolt_credential: Option<Credential>,
     proxy_url: Option<ProxyUrl>,
     reset_pending: bool,
+    // A reset discards live ticks, so the next bootstrap must not replay the original provider load
+    reload_instruments: bool,
     shutdown_errors: Vec<String>,
 }
 
@@ -195,6 +198,7 @@ impl PolymarketDataClient {
             .with_connect_timeout(config.ws_timeout_secs)
             .with_socket_factory(socket_factory.clone());
         let polybolt_socket_control = Some(socket_factory.control(POLYBOLT_STREAMS_ENDPOINT));
+        let gamma_client = gamma_client.with_http_max_retries(config.gamma_http_max_retries);
         let provider =
             PolymarketInstrumentProvider::new(gamma_client, config.instrument_config.clone())?;
         let configured_fetch_max_concurrency = config.new_market_fetch_max_concurrency;
@@ -248,8 +252,8 @@ impl PolymarketDataClient {
             data_sender,
             cache: None,
             instruments,
+            instrument_update_state: subscriptions.instrument_update_state.clone(),
             subscriptions,
-            instrument_update_state: Arc::new(Mutex::new(InstrumentUpdateState::default())),
             resolve_poll_watchlist,
             resolve_watch_apply_mutex,
             pending_resolutions: Arc::new(DashMap::new()),
@@ -274,6 +278,7 @@ impl PolymarketDataClient {
             polybolt_credential,
             proxy_url,
             reset_pending: false,
+            reload_instruments: false,
             shutdown_errors: Vec::new(),
         })
     }

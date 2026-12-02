@@ -108,13 +108,31 @@ impl OrderAny {
     #[must_use]
     pub fn init_event(&self) -> &crate::events::OrderInitialized {
         match self
-            .events()
+            .events_ref()
             .first()
             .expect("Order invariant violated: no events")
         {
             OrderEventAny::Initialized(init) => init,
             _ => panic!("Order invariant violated: first event must be OrderInitialized"),
         }
+    }
+
+    /// Borrows the order events in application order.
+    #[must_use]
+    pub fn events_ref(&self) -> &[OrderEventAny] {
+        let order: &OrderCore = match self {
+            Self::Limit(order) => order,
+            Self::LimitIfTouched(order) => order,
+            Self::Market(order) => order,
+            Self::MarketIfTouched(order) => order,
+            Self::MarketToLimit(order) => order,
+            Self::StopLimit(order) => order,
+            Self::StopMarket(order) => order,
+            Self::TrailingStopLimit(order) => order,
+            Self::TrailingStopMarket(order) => order,
+        };
+
+        order.events()
     }
 
     /// Returns whether standalone venue fills determine this synthetic order's quantity.
@@ -401,8 +419,8 @@ mod tests {
         events::{
             OrderEventAny, OrderInitialized, OrderUpdated, order::spec::OrderInitializedSpec,
         },
-        identifiers::{ClientOrderId, InstrumentId, StrategyId},
-        orders::{OrderError, builder::OrderTestBuilder},
+        identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId},
+        orders::{OrderError, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{Price, Quantity},
     };
 
@@ -456,15 +474,18 @@ mod tests {
             .build();
 
         // Create a vector of events
-        let events = vec![OrderEventAny::Initialized(init_event.clone())];
+        let initialized = OrderEventAny::Initialized(init_event.clone());
 
         // Create OrderAny from events
-        let order = OrderAny::from_events(events).unwrap();
+        let mut order = OrderAny::from_events(vec![initialized.clone()]).unwrap();
+        let submitted = TestOrderEventStubs::submitted(&order, AccountId::from("BINANCE-007"));
+        order.apply(submitted.clone()).unwrap();
 
         // Verify the order was created properly
         assert_eq!(order.order_type(), OrderType::Market);
         assert_eq!(order.instrument_id(), init_event.instrument_id);
         assert_eq!(order.quantity(), init_event.quantity);
+        assert_eq!(order.events_ref(), &[initialized, submitted]);
     }
 
     #[rstest]
@@ -496,6 +517,7 @@ mod tests {
             persisted_events,
             vec![OrderEventAny::Initialized(expected_init.clone())]
         );
+        assert_eq!(order.events_ref(), persisted_events.as_slice());
 
         let replayed = OrderAny::from_events(persisted_events).unwrap();
         assert_eq!(replayed.order_list_id(), Some(order_list_id));
@@ -568,8 +590,11 @@ mod tests {
     #[case::stop_market(OrderType::StopMarket)]
     #[case::trailing_stop_limit(OrderType::TrailingStopLimit)]
     #[case::trailing_stop_market(OrderType::TrailingStopMarket)]
-    fn test_last_event_borrows_latest_native_event(#[case] order_type: OrderType) {
+    fn test_order_event_accessors_preserve_initial_and_latest_events(
+        #[case] order_type: OrderType,
+    ) {
         let mut order = order_for_list_id_test(order_type);
+        let initialized = order.init_event().clone();
         assert_last_event_views(&order);
 
         let denied = crate::events::OrderDenied::new(
@@ -584,6 +609,7 @@ mod tests {
         );
         order.apply(OrderEventAny::Denied(denied)).unwrap();
         assert_last_event_views(&order);
+        assert_eq!(order.init_event(), &initialized);
     }
 
     #[rstest]
