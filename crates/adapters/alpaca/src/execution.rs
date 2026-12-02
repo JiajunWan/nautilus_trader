@@ -204,19 +204,18 @@ impl AlpacaExecutionClient {
         } else {
             order.is_open() && order.venue_order_id() == Some(venue_order_id)
         };
-        if !track
-            || state
-                .working_order(client_order_id, venue_order_id)
-                .is_some()
-        {
+        if !track {
             return Ok(());
         }
         ensure!(
             order.instrument_id() == instrument_id && order.strategy_id() == strategy_id,
             "Alpaca recovered order identity mismatch for {client_order_id}"
         );
+        let existing = state
+            .working_order(client_order_id, venue_order_id)
+            .is_some();
         state.register(&order);
-        if !spread {
+        if !spread || existing {
             return Ok(());
         }
         drop(state);
@@ -713,6 +712,7 @@ impl ExecutionClient for AlpacaExecutionClient {
                     state.remember_advanced_instructions(&order)?;
                     state.confirm_replacement(&order, &emitter, None)?;
                     state.observe_cancel(&order)?;
+                    state.remember_report_acceptance(&report);
                     emitter.send_order_status_report(report);
                 }
             }
@@ -1071,6 +1071,12 @@ impl ExecutionClient for AlpacaExecutionClient {
             &mut positions,
             ts_init,
         )?;
+        {
+            let mut state = self.order_state()?;
+            for report in &orders {
+                state.remember_report_acceptance(report);
+            }
+        }
         status.add_order_reports(orders);
         status.add_fill_reports(fills);
         status.add_position_reports(positions);
@@ -1591,6 +1597,7 @@ impl StreamTask {
                 fill.client_order_id = client_id;
                 state.remember_fill(fill);
             }
+            state.remember_report_acceptance(&report);
             self.emitter.send_order_with_fills(report, fills);
         }
         for fill in fills_by_order.into_values().flatten() {

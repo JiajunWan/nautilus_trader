@@ -113,6 +113,7 @@ struct TrackedOrder {
     order: OrderAny,
     active_venue_id: Option<VenueOrderId>,
     status: OrderStatus,
+    accepted: bool,
     last_combo_update: UnixNanos,
     fills: HashSet<TradeId>,
 }
@@ -139,6 +140,19 @@ fn can_compact(order: &OrderAny) -> bool {
 }
 
 impl TrackedOrder {
+    fn accept(
+        &mut self,
+        venue_id: VenueOrderId,
+        ts_event: UnixNanos,
+        emitter: &ExecutionEventEmitter,
+    ) {
+        if !self.accepted {
+            emitter.emit_order_accepted(&self.order, venue_id, ts_event);
+            self.accepted = true;
+        }
+        self.status = OrderStatus::Accepted;
+    }
+
     fn set_status(&mut self, status: OrderStatus, active: &mut ActiveOrders) {
         if status.is_closed() {
             active.current.remove(&self.order.client_order_id());
@@ -223,7 +237,10 @@ impl OrderState {
                 self.active.superseded.insert(*previous);
             }
         }
-        if let Entry::Vacant(entry) = self.tracked.entry(client_id) {
+        let entry = self.tracked.entry(client_id).and_modify(|tracked| {
+            tracked.accepted |= order.ts_accepted().is_some();
+        });
+        if let Entry::Vacant(entry) = entry {
             if order.is_closed() && compact_closed {
                 self.terminal
                     .entry(client_id)
@@ -248,6 +265,7 @@ impl OrderState {
             }
             entry.insert(TrackedOrder {
                 status: order.status(),
+                accepted: order.ts_accepted().is_some(),
                 active_venue_id: venue_id,
                 last_combo_update: order.ts_last(),
                 fills,
@@ -590,7 +608,6 @@ impl OrderState {
         };
 
         let ts_event = stream_time.map_or_else(|| snapshot.last_update_time(), Ok)?;
-        let order = &tracked.order;
         if matches!(
             tracked.status,
             OrderStatus::Initialized | OrderStatus::Submitted
@@ -599,9 +616,9 @@ impl OrderState {
             OrderStatus::Accepted | OrderStatus::PendingCancel | OrderStatus::Filled
         ) {
             let ts_accepted = stream_time.map_or_else(|| snapshot.accepted_time(), Ok)?;
-            emitter.emit_order_accepted(order, venue_id, ts_accepted);
-            tracked.status = OrderStatus::Accepted;
+            tracked.accept(venue_id, ts_accepted, emitter);
         }
+        let order = &tracked.order;
         tracked.last_combo_update = tracked.last_combo_update.max(ts_event);
         match status {
             OrderStatus::Filled => {
@@ -655,7 +672,7 @@ impl OrderState {
     pub(super) fn apply_snapshot(
         &mut self,
         order: &BrokerOrder,
-        report: &nautilus_model::reports::OrderStatusReport,
+        report: &OrderStatusReport,
     ) -> anyhow::Result<()> {
         self.remember_advanced_instructions(order)?;
         if let Some(client_id) = report.client_order_id {
@@ -678,6 +695,19 @@ impl OrderState {
             }
         }
         self.observe_cancel(order)
+    }
+
+    // Confirmed working reports handed to reconciliation cover acceptance too.
+    pub(super) fn remember_report_acceptance(&mut self, report: &OrderStatusReport) {
+        if matches!(
+            report.order_status,
+            OrderStatus::Accepted | OrderStatus::PartiallyFilled
+        ) && let Some(tracked) = report
+            .client_order_id
+            .and_then(|id| self.tracked.get_mut(&id))
+        {
+            tracked.accepted = true;
+        }
     }
 
     pub(super) fn remember_fill(&mut self, fill: &FillReport) {
@@ -982,9 +1012,8 @@ impl OrderState {
                 "new" | "accepted" | "fill" | "partial_fill"
             )
         {
-            emitter.emit_order_accepted(&tracked.order, venue_id, ts_event);
+            tracked.accept(venue_id, ts_event, emitter);
             tracked.set_venue_id(venue_id, &mut self.active);
-            tracked.set_status(OrderStatus::Accepted, &mut self.active);
         }
 
         match update.event.as_str() {
@@ -1210,6 +1239,97 @@ mod tests {
         assert_eq!(fill.instrument_id, report.instrument_id);
         assert_eq!(fill.last_qty, report.last_qty);
         assert_eq!(fill.last_px, report.last_px);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::stock("SPY", "us_equity")]
+    #[case::option("SPY261120C00745000", "us_option")]
+    fn pending_snapshot_preserves_first_acceptance(
+        #[case] symbol: &str,
+        #[case] asset_class: &str,
+        #[values(false, true)] snapshot_first: bool,
+    ) {
+        let (mut state, emitter, mut rx) = execution_rig_for(symbol);
+        let message = |event, status| {
+            let mut msg = update(event, status, "venue-a", "client-id");
+            msg.order.symbol = symbol.into();
+            msg.order.asset_class = asset_class.into();
+            msg
+        };
+        let accepted = message("new", "new");
+        if snapshot_first {
+            let report = state
+                .order_report(&accepted.order, emitter.account_id(), None, 0.into())
+                .unwrap()
+                .unwrap();
+            state.apply_snapshot(&accepted.order, &report).unwrap();
+            state.remember_report_acceptance(&report);
+        } else {
+            state.handle(&accepted, &emitter).unwrap();
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ExecutionEvent::Order(OrderEventAny::Accepted(_))
+            ));
+        }
+        let pending = message("pending_new", "pending_new");
+        let report = pending
+            .order
+            .to_report(
+                emitter.account_id(),
+                Some(pending.order.client_id().unwrap()),
+                0.into(),
+            )
+            .unwrap();
+        state.apply_snapshot(&pending.order, &report).unwrap();
+        let fill = message("fill", "filled");
+        state.handle(&fill, &emitter).unwrap();
+        state.handle(&fill, &emitter).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Filled(_))
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn cache_restores_acceptance_for_new_and_existing_tracking(
+        #[values(false, true)] existing: bool,
+    ) {
+        let (mut state, emitter, mut rx) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        let venue = VenueOrderId::from("venue-a");
+        let mut order = state.tracked[&id].order.clone();
+        let stale = order.clone();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, emitter.account_id()))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(
+                &order,
+                emitter.account_id(),
+                venue,
+            ))
+            .unwrap();
+        if !existing {
+            state = OrderState::default();
+        }
+        state.restore([&order].into_iter());
+        state.register(&stale);
+        let pending = update("pending_new", "pending_new", "venue-a", "client-id");
+        let mut report = pending
+            .order
+            .to_report(emitter.account_id(), Some(id), 0.into())
+            .unwrap();
+        report.ts_last = order.ts_last();
+        state.apply_snapshot(&pending.order, &report).unwrap();
+        state
+            .handle(&update("fill", "filled", "venue-a", "client-id"), &emitter)
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Filled(_))
+        ));
         assert!(rx.try_recv().is_err());
     }
 

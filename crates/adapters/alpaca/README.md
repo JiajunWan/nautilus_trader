@@ -259,6 +259,11 @@ successor's `updated_at`. For a multi-leg parent first accepted through REST,
 corresponding field is absent, as in order status reports. A private-stream
 confirmation uses the stream event time. The emitter assigns `ts_init` locally.
 
+A tracked strategy order receives one `OrderAccepted` across REST reconciliation,
+private-stream updates and replacements. If the first execution notice is a fill,
+acceptance precedes the fill. A later `pending_new` snapshot for the same broker
+ID preserves the earlier acceptance.
+
 After confirmation, a delayed REST snapshot of the previous ID cannot change
 the working order or its command target. Fills on a previous ID retain that
 ID and reconcile against the same strategy order.
