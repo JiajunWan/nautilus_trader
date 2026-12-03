@@ -13,8 +13,19 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use nautilus_common::messages::execution::{BatchCancelOrders, CancelOrder, ModifyOrder};
-use nautilus_model::identifiers::VenueOrderId;
+use nautilus_common::{
+    actor::DataActor,
+    messages::execution::{BatchCancelOrders, CancelOrder, ModifyOrder},
+};
+use nautilus_live::{
+    builder::LiveNodeBuilder,
+    config::{LiveExecutionEngineConfig, LiveNodeConfig},
+};
+use nautilus_model::{
+    events::OrderFilled,
+    identifiers::{StrategyId, VenueOrderId},
+};
+use nautilus_trading::{Strategy, StrategyConfig, StrategyCore, nautilus_strategy};
 
 use super::*;
 
@@ -661,5 +672,186 @@ async fn exercise_delayed_snapshot(stream_first: bool, pending_patch: bool) {
         if ev.venue_order_id == Some(target.into()))
     );
     client.disconnect().await.unwrap();
+    server.abort();
+}
+
+#[derive(Debug)]
+struct RecoverCancelFill {
+    core: StrategyCore,
+    fills: mpsc::UnboundedSender<OrderFilled>,
+}
+
+nautilus_strategy!(RecoverCancelFill, {
+    fn external_order_instrument_ids(&self) -> Option<Vec<InstrumentId>> {
+        Some(vec![InstrumentId::from("SPY.ALPACA")])
+    }
+
+    fn on_order_filled(&mut self, event: &OrderFilled) {
+        self.fills.send(event.clone()).unwrap();
+    }
+});
+
+impl DataActor for RecoverCancelFill {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.cancel_order(ClientOrderId::from("TARGET"), None, None)
+    }
+}
+
+#[tokio::test]
+async fn cancel_404_recovers_rest_fills_without_touching_the_resting_order() {
+    use std::sync::atomic::AtomicUsize;
+
+    let mut target = order("TARGET", false);
+    target["qty"] = json!("2");
+    let mut resting = order("RESTING", false);
+    resting["type"] = json!("limit");
+    resting["time_in_force"] = json!("gtc");
+    resting["limit_price"] = json!("450");
+    let mut filled = target.clone();
+    filled["status"] = json!("filled");
+    filled["filled_qty"] = json!("2");
+    filled["filled_avg_price"] = json!("500");
+    let replay = filled.clone();
+    let first = json!({
+        "id":"fill-1", "order_id":"TARGET", "symbol":"SPY", "qty":"1",
+        "side":"buy", "cum_qty":"1", "price":"500", "transaction_time": TS,
+    });
+    let second = json!({
+        "id":"fill-2", "order_id":"TARGET", "symbol":"SPY", "qty":"1",
+        "side":"buy", "cum_qty":"2", "price":"500", "transaction_time": TS,
+    });
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let cancel = deletes.clone();
+    let fill_queries = requests.clone();
+    let app = Router::new()
+        .route(
+            "/v2/account",
+            get(|| async {
+                Json(json!({"account_number":"TEST","currency":"USD","cash":"10000"}))
+            }),
+        )
+        .route("/v2/positions", get(|| async { Json(json!([])) }))
+        .route("/v2/account/activities", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/assets/SPY",
+            get(|| async {
+                Json(json!({"symbol":"SPY","class":"us_equity","exchange":"ARCA",
+                "status":"active","tradable":true,"fractionable":false}))
+            }),
+        )
+        .route(
+            "/v2/orders",
+            get(move || async move { Json(json!([target, resting])) }),
+        )
+        .route(
+            "/v2/orders/TARGET",
+            get(move || async move { Json(filled) }).delete(move || async move {
+                cancel.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"message":"Order not found"})),
+                )
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(
+                move |Query(query): Query<HashMap<String, String>>| async move {
+                    match query.get("order_id") {
+                        None => Json(vec![]),
+                        Some(id) => {
+                            assert_eq!(id, "TARGET");
+                            let page = if fill_queries.fetch_add(1, Ordering::SeqCst) == 0 {
+                                vec![first.clone(), first]
+                            } else {
+                                vec![first, second]
+                            };
+                            Json(page)
+                        }
+                    }
+                },
+            ),
+        );
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = AlpacaExecutionClientConfig::builder()
+        .api_key("fixture-key".into())
+        .api_secret("fixture-secret".into())
+        .base_url_http(format!("http://{}", http.local_addr().unwrap()))
+        .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
+        .build();
+    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let mut node = LiveNodeBuilder::from_config(LiveNodeConfig {
+        delay_post_stop: Duration::ZERO,
+        ..LiveNodeConfig::default()
+    })
+    .unwrap()
+    .with_exec_engine_config(LiveExecutionEngineConfig {
+        reconciliation_startup_delay_secs: 0.0,
+        inflight_check_interval_ms: 50,
+        inflight_check_threshold_ms: 150,
+        open_check_interval_secs: None,
+        ..LiveExecutionEngineConfig::default()
+    })
+    .add_exec_client(
+        Some("ALPACA".into()),
+        Box::new(nautilus_alpaca::factories::AlpacaExecutionClientFactory),
+        Box::new(config),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let (fills, mut received) = mpsc::unbounded_channel();
+    node.add_strategy(RecoverCancelFill {
+        core: StrategyCore::new(StrategyConfig {
+            strategy_id: Some(StrategyId::from("RECOVER-001")),
+            ..StrategyConfig::default()
+        }),
+        fills,
+    })
+    .unwrap();
+    let handle = node.handle();
+    let fixture = async {
+        let mut socket = accept_private(&ws).await;
+        for _ in 0..2 {
+            let fill = received.recv().await.unwrap();
+            assert_eq!(fill.client_order_id, ClientOrderId::from("TARGET"));
+            assert_eq!(fill.venue_order_id, VenueOrderId::from("TARGET"));
+            assert_eq!(fill.last_qty, Quantity::from(1));
+        }
+        update(&mut socket, "fill", &replay).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), received.recv())
+                .await
+                .is_err(),
+            "WebSocket replay produced another strategy fill"
+        );
+        handle.stop();
+        socket
+    };
+    let (result, _socket) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(node.run(), fixture)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    let cache = node.kernel().cache();
+    let cache = cache.borrow();
+    let target = cache.order(&ClientOrderId::from("TARGET")).unwrap();
+    assert_eq!(target.status(), OrderStatus::Filled);
+    assert_eq!(target.trade_ids().len(), 2);
+    let resting = cache.order(&ClientOrderId::from("RESTING")).unwrap();
+    assert_eq!(resting.status(), OrderStatus::Accepted);
+    assert_eq!(
+        resting.venue_order_id(),
+        Some(VenueOrderId::from("RESTING"))
+    );
+    assert_eq!(resting.leaves_qty(), Quantity::from(1));
+    let positions = cache.positions_open(None, Some(&target.instrument_id()), None, None, None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].quantity, Quantity::from(2));
+    assert_eq!(deletes.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
     server.abort();
 }

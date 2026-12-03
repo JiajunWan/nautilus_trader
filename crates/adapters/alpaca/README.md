@@ -459,6 +459,12 @@ confirm a bound child's zero-fill cancellation using the order record alone.
 If a known group's child cannot be identified, the child query returns an error.
 The account snapshot returns confirmed orders and fills and marks its coverage incomplete.
 
+An ambiguous cancel response leaves the order outcome to venue evidence. When an
+in-flight order query finds a higher filled quantity on a known standalone order,
+the adapter reads fills for that broker order ID and reports them with the status.
+If the fill history is still incomplete, it reports the available fills and leaves
+the order status for a subsequent update or query.
+
 During bounded startup reconciliation, the adapter checks newly submitted, standalone
 equity and single-leg option orders against the distinct fills returned for each broker
 order ID. If these fills account for less than the order's cumulative filled quantity,
