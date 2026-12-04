@@ -1109,8 +1109,13 @@ impl ExecutionClient for AlpacaExecutionClient {
         let (orders, fills) = {
             let mut state = self.order_state()?;
             snapshot.resolve_groups(&mut state, &self.emitter)?;
-            let (mut orders, fills) =
-                snapshot.mass_reports(&mut state, account_id, start, ts_init)?;
+            let (mut orders, fills) = snapshot.mass_reports(
+                &mut state,
+                &self.core.cache(),
+                account_id,
+                start,
+                ts_init,
+            )?;
             for parent in &parents {
                 if let Some(report) =
                     external_combo_report(&self.core, &state, parent, None, ts_init)?

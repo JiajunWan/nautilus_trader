@@ -24,9 +24,9 @@ use anyhow::Context;
 use futures_util::{StreamExt, stream};
 use nautilus_common::{live::runner::try_get_data_event_sender, messages::DataEvent};
 use nautilus_model::{identifiers::InstrumentId, instruments::InstrumentAny, orders::Order};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
-use super::{AlpacaExecutionClient, now, reports};
+use super::{AlpacaExecutionClient, now, recovery_backoff, reports, retryable_recovery_error};
 use crate::{
     option_spread,
     provider::{MAX_INSTRUMENT_LOOKUPS, instrument_id, load_instrument, merge_definition},
@@ -72,7 +72,7 @@ impl AlpacaExecutionClient {
             };
 
             let mut lookups = stream::iter(singles)
-                .map(|id| async move { (id, load_instrument(&self.http, id, now()).await) })
+                .map(|id| async move { (id, self.load_account_instrument(id).await) })
                 .buffer_unordered(MAX_INSTRUMENT_LOOKUPS);
             while let Some((id, result)) = lookups.next().await {
                 match result {
@@ -84,8 +84,15 @@ impl AlpacaExecutionClient {
             }
 
             for (id, legs) in spreads {
-                let legs: Vec<_> = legs.iter().filter_map(|leg| definitions.get(leg)).collect();
-                match option_spread::definition(id, &legs, ts_init) {
+                let spread = {
+                    let cache = self.core.cache();
+                    let legs: Vec<_> = legs
+                        .iter()
+                        .filter_map(|leg| definitions.get(leg).or_else(|| cache.instrument(leg)))
+                        .collect();
+                    option_spread::definition(id, &legs, ts_init)
+                };
+                match spread {
                     Ok(spread) => {
                         publish(id, spread.into())?;
                     }
@@ -100,6 +107,18 @@ impl AlpacaExecutionClient {
             Ok(Ok(())) => {}
             Ok(Err(e)) => log::warn!("Failed to publish Alpaca account instruments: {e:#}"),
             Err(e) => log::warn!("Alpaca account instrument loading timed out: {e}"),
+        }
+    }
+
+    async fn load_account_instrument(&self, id: InstrumentId) -> anyhow::Result<InstrumentAny> {
+        match load_instrument(&self.http, id, now()).await {
+            Err(e)
+                if retryable_recovery_error(&e) && self.core.cache().instrument(&id).is_none() =>
+            {
+                sleep(recovery_backoff()?.next_duration()).await;
+                load_instrument(&self.http, id, now()).await
+            }
+            result => result,
         }
     }
 

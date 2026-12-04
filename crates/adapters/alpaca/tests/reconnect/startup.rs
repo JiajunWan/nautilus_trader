@@ -1184,12 +1184,38 @@ async fn configured_fee_sync_publishes_upserts_and_empty_polls_on_the_node_bus()
 }
 
 #[rstest]
-#[case::external_stock("AAPL", "us_equity", StrategyId::external(), OrderStatus::Canceled)]
+#[case::external_stock("AAPL", "us_equity", StrategyId::external(), OrderStatus::Canceled, &[], true)]
 #[case::claimed_option(
     "SPY261218C00650000",
     "us_option",
     StrategyId::from("CLAIM-001"),
-    OrderStatus::Expired
+    OrderStatus::Expired,
+    &[],
+    true
+)]
+#[case::claimed_option_transient_definition_failure(
+    "SPY261218C00650000",
+    "us_option",
+    StrategyId::from("CLAIM-001"),
+    OrderStatus::Expired,
+    &[StatusCode::SERVICE_UNAVAILABLE],
+    true
+)]
+#[case::claimed_option_persistent_definition_failure(
+    "SPY261218C00650000",
+    "us_option",
+    StrategyId::from("CLAIM-001"),
+    OrderStatus::Expired,
+    &[StatusCode::SERVICE_UNAVAILABLE; 2],
+    false
+)]
+#[case::claimed_option_unknown_definition(
+    "SPY261218C00650000",
+    "us_option",
+    StrategyId::from("CLAIM-001"),
+    OrderStatus::Expired,
+    &[StatusCode::NOT_FOUND],
+    false
 )]
 #[tokio::test]
 async fn reconnect_recovers_imported_working_order(
@@ -1197,6 +1223,8 @@ async fn reconnect_recovers_imported_working_order(
     #[case] asset_class: &'static str,
     #[case] owner: StrategyId,
     #[case] terminal: OrderStatus,
+    #[case] definition_failures: &'static [StatusCode],
+    #[case] should_recover: bool,
 ) {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1210,6 +1238,8 @@ async fn reconnect_recovers_imported_working_order(
     let generation = Arc::new(AtomicUsize::new(0));
     let account_generation = Arc::clone(&generation);
     let list_generation = Arc::clone(&generation);
+    let definition_reads = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::clone(&definition_reads);
     let (probes, mut probed) = mpsc::unbounded_channel();
     let id = ClientOrderId::from("MANUAL-GTC");
     let uuid = VenueOrderId::from("97bde636-20a8-4384-9946-b81f6410947e");
@@ -1237,12 +1267,20 @@ async fn reconnect_recovers_imported_working_order(
         .route("/v2/assets/AAPL", get(|| async { Json(json!({
             "symbol":"AAPL","class":"us_equity","exchange":"NASDAQ","status":"active","tradable":true,"fractionable":true
         })) }))
-        .route("/v2/options/contracts/{symbol}", get(move || async move { Json(json!({
-            "symbol":symbol, "root_symbol":"SPY", "underlying_symbol":"SPY",
-            "expiration_date":"2026-12-18", "type":"call", "style":"american", "strike_price":"650",
-            "size":"100","multiplier":"100","status":"active","tradable":true,
-            "deliverables":[{"type":"equity","symbol":"SPY","amount":"100","allocation_percentage":"100","settlement_method":"DTC","delayed_settlement":false}]
-        })) }))
+        .route("/v2/options/contracts/{symbol}", get(move || {
+            let index = reads.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if let Some(status) = definition_failures.get(index) {
+                    return Err(*status);
+                }
+                Ok(Json(json!({
+                    "symbol":symbol, "root_symbol":"SPY", "underlying_symbol":"SPY",
+                    "expiration_date":"2026-12-18", "type":"call", "style":"american", "strike_price":"650",
+                    "size":"100","multiplier":"100","status":"active","tradable":true,
+                    "deliverables":[{"type":"equity","symbol":"SPY","amount":"100","allocation_percentage":"100","settlement_method":"DTC","delayed_settlement":false}]
+                })))
+            }
+        }))
         .route("/v2/orders", get(move |Query(q): Query<HashMap<String, String>>| {
             let rows = match q["status"].as_str() {
                 "open" if list_generation.load(Ordering::SeqCst) == 0 => json!([working]),
@@ -1284,6 +1322,9 @@ async fn reconnect_recovers_imported_working_order(
     assert!(cache.borrow().order(&id).is_none());
     let broker = async {
         let mut socket = accept_private(&ws).await;
+        if !should_recover {
+            return socket;
+        }
         while !handle.is_running() {
             tokio::task::yield_now().await;
         }
@@ -1329,7 +1370,21 @@ async fn reconnect_recovers_imported_working_order(
     })
     .await
     .unwrap();
-    result.unwrap();
+    if should_recover {
+        result.unwrap();
+    } else {
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains(uuid.as_str()), "{message}");
+        assert!(message.contains(&instrument.to_string()), "{message}");
+        assert!(cache.borrow().order(&id).is_none());
+        assert!(probed.try_recv().is_err());
+    }
+    if asset_class == "us_option" {
+        assert_eq!(
+            definition_reads.load(Ordering::SeqCst),
+            definition_failures.len() + usize::from(should_recover)
+        );
+    }
     node.dispose();
     server.abort();
 }

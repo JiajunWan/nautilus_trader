@@ -105,6 +105,7 @@ enum Outcome {
     Fill,
     ReconnectFill,
     RegistrationFill,
+    TransientDefinitionFailure,
     MissingDefinition,
     ClosingWithLegClaims,
     ClosingWithoutLegClaims,
@@ -116,6 +117,7 @@ enum Outcome {
 #[case::fill_during_cancel(Outcome::Fill)]
 #[case::fill_during_disconnect(Outcome::ReconnectFill)]
 #[case::fill_before_stream_tracking(Outcome::RegistrationFill)]
+#[case::transient_leg_definition_failure(Outcome::TransientDefinitionFailure)]
 #[case::missing_leg_definition(Outcome::MissingDefinition)]
 #[case::closing_with_leg_claims(Outcome::ClosingWithLegClaims)]
 #[case::closing_without_leg_claims(Outcome::ClosingWithoutLegClaims)]
@@ -123,7 +125,11 @@ enum Outcome {
 #[tokio::test]
 async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
     let unrelated_canceled = matches!(outcome, Outcome::UnrelatedComboCanceled);
-    let fills = !matches!(outcome, Outcome::Cancel | Outcome::UnrelatedComboCanceled);
+    let fills = !matches!(
+        outcome,
+        Outcome::Cancel | Outcome::TransientDefinitionFailure | Outcome::UnrelatedComboCanceled
+    );
+    let transient_definition_failure = matches!(outcome, Outcome::TransientDefinitionFailure);
     let missing_definition = matches!(outcome, Outcome::MissingDefinition);
     let closing = matches!(
         outcome,
@@ -150,6 +156,8 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
     let detail_count = details_read.clone();
     let nested_reads = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
     let snapshot_reads = Arc::clone(&nested_reads);
+    let definition_reads = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let contract_reads = Arc::clone(&definition_reads);
     let app = Router::new()
         .route(
             "/v2/account",
@@ -170,14 +178,18 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
         }))
         .route(
             "/v2/options/contracts/{symbol}",
-            get(move |path: Path<String>| async move {
-                if missing_definition && path.0 == LONG {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(json!({"message":"contract unavailable"})),
-                    );
+            get(move |path: Path<String>| {
+                let index = usize::from(path.0 != LONG);
+                let attempt = contract_reads[index].fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if index == 0 && missing_definition {
+                        return Err(StatusCode::NOT_FOUND);
+                    }
+                    if index == 0 && transient_definition_failure && attempt == 0 {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    Ok(contract(path).await)
                 }
-                (StatusCode::OK, contract(path).await)
             }),
         )
         .route(
@@ -290,6 +302,12 @@ async fn fresh_node_claims_an_existing_parent(#[case] outcome: Outcome) {
     })
     .await
     .unwrap();
+    assert_eq!(
+        definition_reads
+            .each_ref()
+            .map(|count| count.load(Ordering::SeqCst)),
+        [1 + usize::from(transient_definition_failure), 1]
+    );
     if missing_definition || missing_leg_claim {
         let error = format!("{:#}", order.unwrap_err());
         assert!(error.contains(VENUE), "{error}");

@@ -20,6 +20,7 @@ use std::{
     sync::Mutex,
 };
 
+use anyhow::ensure;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nautilus_common::cache::Cache;
 use nautilus_core::UnixNanos;
@@ -28,6 +29,7 @@ use nautilus_model::{
     enums::PositionSide,
     identifiers::{AccountId, ClientOrderId, VenueOrderId},
     instruments::InstrumentAny,
+    orders::Order,
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::Quantity,
 };
@@ -320,6 +322,7 @@ impl Snapshot {
     pub(super) fn mass_reports(
         &mut self,
         state: &mut OrderState,
+        cache: &Cache,
         account_id: AccountId,
         start: Option<UnixNanos>,
         ts_init: UnixNanos,
@@ -341,6 +344,8 @@ impl Snapshot {
                 continue;
             }
             if let Some(report) = state.order_report(order, account_id, None, ts_init)? {
+                Self::ensure_working_order_instrument(cache, &report)?;
+
                 // Only a new, standalone order has its entire execution history in this window.
                 if start.is_some_and(|start| report.ts_accepted >= start)
                     && !report.filled_qty.is_zero()
@@ -375,6 +380,34 @@ impl Snapshot {
             }
         }
         Ok((orders, fills))
+    }
+
+    fn ensure_working_order_instrument(
+        cache: &Cache,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<()> {
+        let status = report.order_status;
+        if !(status.is_open() || status.is_inflight())
+            || cache.instrument(&report.instrument_id).is_some()
+        {
+            return Ok(());
+        }
+
+        let managed = cache.external_order_claim(&report.instrument_id).is_some()
+            || report
+                .client_order_id
+                .and_then(|id| cache.order(&id))
+                .is_some_and(|order| {
+                    order.instrument_id() == report.instrument_id
+                        && order.account_id().is_none_or(|id| id == report.account_id)
+                });
+        ensure!(
+            !managed,
+            "Alpaca working order {} requires unavailable instrument definition {}",
+            report.venue_order_id,
+            report.instrument_id,
+        );
+        Ok(())
     }
 }
 
