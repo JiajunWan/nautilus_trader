@@ -81,6 +81,15 @@ impl Symbology {
         contract: &Contract,
         venue: Option<Venue>,
     ) -> anyhow::Result<InstrumentId> {
+        if contract.security_type == SecurityType::Stock {
+            let symbol = if contract.local_symbol.is_empty() {
+                contract.symbol.as_str()
+            } else {
+                contract.local_symbol.as_str()
+            };
+            anyhow::ensure!(!symbol.trim().is_empty(), "Missing IB stock symbol");
+        }
+
         let instrument_id = match self.method {
             SymbologyMethod::Simplified => contract_to_instrument_id_simplified(
                 contract,
@@ -151,9 +160,9 @@ fn ib_option_right_to_option_right(right: IbOptionRight) -> OptionRight {
     }
 }
 
-/// Convert an IB Contract to an InstrumentId using simplified symbology.
+/// Convert an IB Contract to an `InstrumentId` using simplified symbology.
 ///
-/// This implements IB_SIMPLIFIED symbology: clean, readable symbols.
+/// This implements `IB_SIMPLIFIED` symbology: clean, readable symbols.
 /// For example:
 /// - STK: "AAPL" -> "AAPL.SMART"
 /// - CASH: "EUR.USD" -> "EUR/USD.IDEALPRO"
@@ -361,9 +370,9 @@ fn contract_to_instrument_id_simplified(
     InstrumentId::new(symbol, venue)
 }
 
-/// Convert an IB Contract to an InstrumentId using raw symbology.
+/// Convert an IB Contract to an `InstrumentId` using raw symbology.
 ///
-/// This implements IB_RAW symbology: preserves IB raw format with security type suffix.
+/// This implements `IB_RAW` symbology: preserves IB raw format with security type suffix.
 /// For example:
 /// - "AAPL=STK.SMART"
 /// - "EUR.USD=CASH.IDEALPRO"
@@ -435,7 +444,7 @@ pub static VENUE_MEMBERS: LazyLock<HashMap<&'static str, Vec<&'static str>>> =
         map.insert("NDEX", vec!["ENDEX"]);
         // CME Group Exchanges
         map.insert("XCME", vec!["CME"]);
-        map.insert("XCEC", vec!["CME"]);
+        map.insert("XCEC", vec!["COMEX"]);
         map.insert("XFXS", vec!["CME"]);
         // Chicago Board of Trade Segments
         map.insert("XCBT", vec!["CBOT"]);
@@ -649,7 +658,7 @@ const FUTURES_MONTH_CODES: &[(char, &str)] = &[
     ('Z', "12"),
 ];
 
-/// Returns the venue `symbol_to_mic_venue` maps the contract's symbol to, by prefix match.
+/// Returns the venue for the longest `symbol_to_mic_venue` prefix that matches the contract symbol.
 #[must_use]
 pub fn symbol_mic_venue(
     contract: &Contract,
@@ -658,7 +667,8 @@ pub fn symbol_mic_venue(
     let symbol = contract.symbol.as_str();
     symbol_to_mic_venue
         .iter()
-        .find(|(symbol_prefix, _)| symbol.starts_with(symbol_prefix.as_str()))
+        .filter(|(symbol_prefix, _)| symbol.starts_with(symbol_prefix.as_str()))
+        .max_by_key(|(symbol_prefix, _)| symbol_prefix.len())
         .map(|(_, symbol_venue)| symbol_venue.clone())
 }
 
@@ -666,7 +676,7 @@ pub fn symbol_mic_venue(
 ///
 /// This implements the same logic as Python's `determine_venue_from_contract`:
 /// 1. Check symbol-specific venue mapping first (prefix matching)
-/// 2. Use VENUE_MEMBERS mapping if convert_exchange_to_mic_venue is enabled
+/// 2. Use `VENUE_MEMBERS` mapping if `convert_exchange_to_mic_venue` is enabled
 /// 3. Fall back to exchange
 pub fn determine_venue_from_contract(
     contract: &Contract,
@@ -722,11 +732,15 @@ pub fn determine_venue_from_contract(
 /// Convert an Interactive Brokers exchange code to a MIC venue when known.
 #[must_use]
 pub fn exchange_to_mic_venue(exchange: &str) -> Option<String> {
-    VENUE_MEMBERS.iter().find_map(|(venue_member, exchanges)| {
-        exchanges
-            .contains(&exchange)
-            .then(|| (*venue_member).to_string())
-    })
+    // Prefer operating MICs where CME Group exchanges have multiple venue entries
+    ["XCME", "XCBT", "XNYM"]
+        .iter()
+        .chain(VENUE_MEMBERS.keys())
+        .find_map(|venue| {
+            VENUE_MEMBERS[*venue]
+                .contains(&exchange)
+                .then(|| (*venue).to_string())
+        })
 }
 
 /// Convert a NautilusTrader `InstrumentId` to an Interactive Brokers `Contract`.
@@ -1384,6 +1398,7 @@ mod tests {
 
     use super::{
         Symbology, exchange_to_mic_venue, instrument_id_to_contract, possible_exchanges_for_venue,
+        symbol_mic_venue,
     };
     use crate::config::SymbologyMethod;
 
@@ -1625,11 +1640,11 @@ mod tests {
     }
 
     #[rstest]
-    fn test_possible_exchanges_for_opra_routes_to_smart() {
-        assert_eq!(
-            possible_exchanges_for_venue("OPRA"),
-            vec!["SMART".to_string()]
-        );
+    #[case("OPRA", &["SMART"])]
+    #[case("XCEC", &["COMEX"])]
+    #[case("GLBX", &["CBOT", "CME", "NYBOT", "NYMEX"])]
+    fn test_possible_exchanges_for_venue(#[case] venue: &str, #[case] expected: &[&str]) {
+        assert_eq!(possible_exchanges_for_venue(venue), expected);
     }
 
     #[rstest]
@@ -1717,8 +1732,36 @@ mod tests {
     }
 
     #[rstest]
-    fn test_opra_route_does_not_create_reverse_smart_mapping() {
-        assert_eq!(exchange_to_mic_venue("SMART"), None);
+    #[case("SMART", None)]
+    #[case("COMEX", Some("XCEC"))]
+    #[case("CME", Some("XCME"))]
+    #[case("CBOT", Some("XCBT"))]
+    #[case("NYMEX", Some("XNYM"))]
+    fn test_exchange_to_mic_venue(#[case] exchange: &str, #[case] expected: Option<&str>) {
+        assert_eq!(exchange_to_mic_venue(exchange).as_deref(), expected);
+    }
+
+    #[rstest]
+    fn test_overlapping_symbol_prefixes_resolve_to_the_longest_match() {
+        let contract = Contract {
+            symbol: Symbol::from("SPYG"),
+            security_type: SecurityType::Stock,
+            ..Default::default()
+        };
+
+        // Repeat with independently seeded maps to catch first-match lookup
+        for _ in 0..64 {
+            let overrides = std::collections::HashMap::from([
+                ("SP".to_string(), "XNYS".to_string()),
+                ("SPY".to_string(), "ARCX".to_string()),
+                ("S".to_string(), "XNAS".to_string()),
+            ]);
+
+            assert_eq!(
+                symbol_mic_venue(&contract, &overrides).as_deref(),
+                Some("ARCX")
+            );
+        }
     }
 
     #[rstest]

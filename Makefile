@@ -209,13 +209,14 @@ CORE_SELECTED_FEATURES := $(subst $(space),$(comma),$(strip $(CORE_SELECTED_FEAT
 # clippy reports it under this selection.
 STANDARD_PRECISION_ARGS := --workspace --exclude nautilus-blockchain --no-default-features --lib --tests --features "ffi,python"
 SIM_PACKAGES := -p nautilus-common -p nautilus-core -p nautilus-event-store \
-	-p nautilus-network -p nautilus-execution -p nautilus-live
+	-p nautilus-network -p nautilus-execution -p nautilus-live -p nautilus-aperiodic
 SIM_ADAPTER_PACKAGES := -p nautilus-okx -p nautilus-coinapi -p nautilus-derive -p nautilus-finfeed -p nautilus-kalshi
 SIM_MODULE_FILTER := test(dst::)
 SIM_ADAPTER_FILTERSET := $(SIM_MODULE_FILTER) + package(nautilus-finfeed) + package(nautilus-kalshi)
 SIM_FILTERSET := package(nautilus-common) + package(nautilus-event-store) + \
 	package(nautilus-network) + \
 	package(nautilus-execution) + \
+	package(nautilus-aperiodic) + \
 	(package(nautilus-live) & test(test_startup_reconciliation_times_out_waiting_for_mass_status)) + \
 	(package(nautilus-live) & $(SIM_MODULE_FILTER)) + \
 	(package(nautilus-live) & test(~task::tests)) + \
@@ -283,7 +284,7 @@ CORE_CRATES := nautilus-analysis nautilus-backtest nautilus-common nautilus-core
     nautilus-system nautilus-testkit nautilus-trading
 
 # Crates tested in the workspace-compiled adapter lane
-ADAPTER_CRATES := nautilus-alpaca nautilus-architect-ax nautilus-betfair nautilus-binance \
+ADAPTER_CRATES := nautilus-alpaca nautilus-aperiodic nautilus-architect-ax nautilus-betfair nautilus-binance \
     nautilus-blockchain nautilus-bybit nautilus-cli \
     nautilus-coinapi nautilus-coinbase nautilus-databento nautilus-deribit nautilus-derive \
     nautilus-dydx nautilus-finfeed nautilus-hyperliquid nautilus-interactive-brokers nautilus-kalshi \
@@ -752,6 +753,7 @@ docs-rust: check-cargo-cooldown  #-- Build Rust documentation with cargo doc
 check-docsrs: export DOCS_RS=1
 check-docsrs: export RUSTDOCFLAGS=--cfg docsrs -D warnings
 check-docsrs: check-cargo-cooldown check-hack-installed #-- Check documentation builds for docs.rs compatibility
+	$(Q)bash scripts/ci/check-nightly-toolchain.bash docsrs "$(DOCSRS_TOOLCHAIN)"
 	cargo +$(DOCSRS_TOOLCHAIN) hack --workspace --ignore-private --ignore-unknown-features \
 		--features arrow,arrow-display,cloud,defi \
 		--features example-databento,examples,ffi,high-precision,host \
@@ -990,7 +992,7 @@ test-scripts:  #-- Run repository script tests
 	$(call run_script_test,bash scripts/ci/test-wheel-isolation.bash)
 	$(call run_script_test,bash scripts/ci/test-python-isolation-setup.bash)
 	$(call run_script_test,bash scripts/ci/test-check-docker-toolchain-pins.bash)
-	$(call run_script_test,bash scripts/ci/test-check-miri-toolchain.bash)
+	$(call run_script_test,bash scripts/ci/test-check-nightly-toolchain.bash)
 	$(call run_script_test,bash scripts/ci/test-check-nightly-merge-status.bash)
 	$(call run_script_test,bash scripts/ci/test-check-python-result.bash)
 	$(call run_script_test,bash scripts/ci/test-check-workspace-test-coverage.bash)
@@ -1297,7 +1299,7 @@ MIRI_PLUGIN_MANIFEST_FILTER ?= -E 'test(/^manifest::/)'
 
 .PHONY: check-miri-toolchain
 check-miri-toolchain:
-	$(Q)bash scripts/ci/check-miri-toolchain.bash
+	$(Q)bash scripts/ci/check-nightly-toolchain.bash miri
 
 .PHONY: check-miri-installed
 check-miri-installed: check-miri-toolchain

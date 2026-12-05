@@ -48,6 +48,7 @@ fn test_embedded_module_shares_host_types_and_selects_adapters() {
 
         for name in [
             "alpaca",
+            "aperiodic",
             "architect_ax",
             "betfair",
             "binance",

@@ -445,8 +445,39 @@ reconciliation handles the unknown price.
 | Leverage control | -    | ✓      | ✓       | -      | Not applicable for Options.                                 |
 | Margin mode      | -    | ✓      | ✓       | ✓      | `ISOLATED_MARGIN`, `REGULAR_MARGIN`, or `PORTFOLIO_MARGIN`. |
 
-Set `margin_mode` on the execution client config to apply a `BybitMarginMode` to the account when
-the client connects.
+At startup, the execution client requests any configured `margin_mode`, then reads and logs the
+effective mode from `/v5/account/info`. Leave `margin_mode` unset to keep the account's current mode.
+Startup fails if the switch request fails, even when the account already uses the configured mode.
+It also fails if the client cannot read the mode or the effective mode differs from the configured
+mode. For a rejected switch, the client logs Bybit's error code and any reason codes and messages
+Bybit returns.
+
+In `PORTFOLIO_MARGIN`, the client logs a warning and skips configured `futures_leverages` from the
+Rust execution client config.
+
+#### Portfolio margin account state
+
+In portfolio margin mode, Bybit reports margin only at account level. The adapter detects the mode when every
+coin in the wallet data has an empty `totalPositionMM`, whether or not `margin_mode` is set.
+
+- **Margins**: One account-wide USD `MarginBalance` carries `totalInitialMargin` and `totalMaintenanceMargin`
+  without rounding to cents. The adapter omits it when both values are zero.
+- **Balances**: `AccountBalance.locked` comes from Bybit's per-coin `locked` field, the amount reserved for
+  Spot open orders.
+- **Metadata**: `AccountState.info` carries the USD available balance (`total_available_balance`) and the
+  account initial and maintenance margin rates (`account_im_rate`, `account_mm_rate`) as decimal strings.
+- **Freshness**: Unrealized PnL changes alone do not trigger a Bybit wallet update, so margin can lag price
+  moves. Send `query_account` without an `action` to emit a fresh `AccountState` from REST.
+
+In other margin modes, the adapter reports margin per coin, in that coin's currency.
+
+Configure [spot hedging](https://bybit-exchange.github.io/docs/v5/account/set-spot-hedge) on the Bybit account
+in `PORTFOLIO_MARGIN` mode. When enabled, Bybit includes eligible spot holdings in its portfolio risk
+calculation. The adapter reports the resulting account-wide margin totals.
+
+Use Bybit's [account info endpoint](https://bybit-exchange.github.io/docs/v5/account/account-info) to check
+`spotHedgingStatus` and its [wallet balance endpoint](https://bybit-exchange.github.io/docs/v5/account/wallet-balance)
+to check `spotHedgingQty` for each coin.
 
 #### Hedge mode (BothSides)
 

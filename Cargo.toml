@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates",
   "crates/adapters/alpaca",
+  "crates/adapters/aperiodic",
   "crates/adapters/architect_ax",
   "crates/adapters/betfair",
   "crates/adapters/binance",
@@ -97,6 +98,7 @@ nautilus-trading = { path = "crates/trading", version = "0.70.0" }
 # Note: default-features = false keeps high-precision selection explicit
 # -----------------------------------------------------------------------------
 nautilus-alpaca = { path = "crates/adapters/alpaca", version = "0.70.0", default-features = false }
+nautilus-aperiodic = { path = "crates/adapters/aperiodic", version = "0.70.0", default-features = false }
 nautilus-architect-ax = { path = "crates/adapters/architect_ax", version = "0.70.0" }
 nautilus-betfair = { path = "crates/adapters/betfair", version = "0.70.0", default-features = false }
 nautilus-binance = { path = "crates/adapters/binance", version = "0.70.0", default-features = false }
@@ -143,7 +145,7 @@ aws-lc-rs = { version = "1.19.0", default-features = false, features = [
   "non-fips", # FIPS 140-3 mode blocked: aws-lc-fips-sys requires Go toolchain
 ] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
-blake3 = { version = "1.8.8", default-features = false, features = ["std"] }
+blake3 = { version = "1.8.9", default-features = false, features = ["std"] }
 # Pinned: 3.10.1 pulls prettyplease 0.3 while prost-build still requires 0.2.
 bon = "=3.9.3"
 bytes = { version = "1.12.2", features = ["serde"] }
@@ -172,7 +174,7 @@ futures-util = { version = "0.3.34", default-features = false, features = [
   "sink",
 ] }
 h2 = "0.4.21"
-http = "1.5.0"
+http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", default-features = false, features = [
@@ -292,7 +294,7 @@ sqlx = { version = "0.9.0", default-features = false, features = [
 ] }
 strum = { version = "0.28.0", features = ["derive"] }
 syn = { version = "3.0.10", features = ["full"] }
-sysinfo = { version = "0.40.4", default-features = false, features = [
+sysinfo = { version = "0.40.5", default-features = false, features = [
   "system",
 ] }
 tabled = { version = "0.22.0", default-features = false, features = ["std"] }
@@ -337,8 +339,8 @@ zeroize = { version = "1.9.2", features = ["alloc", "zeroize_derive"] }
 # -----------------------------------------------------------------------------
 # Adapter dependencies
 # -----------------------------------------------------------------------------
-alloy = { version = "2.6.1", default-features = false }
-bollard = { version = "0.21.1", default-features = false, features = [
+alloy = { version = "2.7.0", default-features = false }
+bollard = { version = "0.22.0", default-features = false, features = [
   "http",
   "pipe",
 ] }
@@ -385,7 +387,7 @@ rcgen = { version = "0.14.10", default-features = false, features = [
   "crypto",
   "pem",
 ] }
-rstest = { version = "0.29.0", default-features = false }
+rstest = { version = "0.29.1", default-features = false }
 tempfile = "3.27.0"
 turmoil = "0.7.2"
 
@@ -412,9 +414,9 @@ store = { path = '.supply-chain' }
 days = 3
 trusted-base = "origin/develop"
 
-# Remove this exception after 2026-12-02 06:38 UTC (RUSTSEC-2026-0620).
+# Remove this exception after 2026-12-05 16:29:14 UTC (upstream yanked 0.2.18)
 [workspace.metadata.cooldown.allow]
-curve25519-dalek = "5.1.0"
+pin-project-lite = "0.2.19"
 
 # -----------------------------------------------------------------------------
 # Profiles
@@ -580,7 +582,6 @@ needless_update = "warn"
 
 # Code simplification
 redundant_closure = "warn"
-# redundant_closure_for_method_calls = "warn" # Pending adapter cleanup; pedantic crates already enable it
 collapsible_if = "warn"
 collapsible_else_if = "warn"
 useless_conversion = "warn"
@@ -637,6 +638,8 @@ bool_to_int_with_if = "warn"
 explicit_iter_loop = "warn"
 uninlined_format_args = "warn"
 unseparated_literal_suffix = "warn"
+semicolon_inside_block = "warn" # Multi-line blocks only, see clippy.toml
+semicolon_outside_block = "warn" # Single-line blocks only, see clippy.toml
 
 # Pedantic (explicitness and clarity)
 borrow_as_ptr = "warn"
@@ -668,6 +671,9 @@ items_after_statements = "warn"
 ignored_unit_patterns = "warn"
 if_not_else = "warn"
 unreadable_literal = "warn"
+large_digit_groups = "warn"
+doc_markdown = "warn"
+explicit_deref_methods = "warn"
 
 # Security and robustness
 disallowed_methods = "warn"
@@ -711,6 +717,7 @@ if_let_mutex = "warn"
 # Shared allowances, also generated after source pedantic opt-ins by
 # scripts/update-clippy-allowances.py because attributes override Cargo flags.
 redundant_else = "allow" # Sometimes explicit else blocks improve readability
+redundant_closure_for_method_calls = "allow" # Sometimes a closure is more readable than a method path
 single_match_else = "allow" # Match can be clearer than if-let-else for some patterns
 manual_let_else = "allow" # Match can be clearer than let-else for some patterns
 or_fun_call = "allow" # Used consistently for display with map_or("None".to_string(), ...)

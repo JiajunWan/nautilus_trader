@@ -426,11 +426,33 @@ Pool discovery:
 - `use_hypersync_for_live_data = false`: use WSS RPC block and pool-log subscriptions for live
   swaps, liquidity updates, fee collections, flash events, and fee-protocol events.
 
+WSS RPC subscriptions become active when the node confirms them. For `SubscribeBlocks`, the block
+feed falls back to HyperSync if the RPC send fails or the node rejects the subscription. The adapter
+logs failures for pool-log subscriptions and for block feeds requested only by pool subscriptions.
+
+HyperSync live streams recover from failed requests without a new subscription.
+
+- **Request retries**: The HTTP client first retries transient failures. When a height or data
+  request still fails, the stream retries it after 1 second, or after the reported reset for
+  HTTP 429. A height response that omits the height counts as a failed request. Data requests
+  resume at the same block, so recovery skips no blocks.
+- **Skipped blocks**: The block stream logs and skips a block that lacks a required field or has
+  an out-of-range timestamp. A response that fails to decode counts as a failed request.
+- **Pool events** wait for the block feed to advance past their block. When the pending buffer fills,
+  the adapter resolves the oldest waiting event first. In both cases, the adapter publishes an
+  event only if its block hash matches the cached hash and the cache has a timestamp. Otherwise,
+  the adapter drops the event and logs the block number.
+- **Stream lifetime**: A failure does not end a stream. A stream stops when its subscriptions end
+  or the client disconnects.
+
 ### Snapshot bootstrap
 
 For Uniswap V3-compatible snapshots, the default bootstrap replays stored pool events to rebuild
 price, liquidity, ticks, positions, fees, and counters. Validation then reads on-chain state through
 HTTP RPC and Multicall.
+
+If a live pool snapshot request cannot resolve the HyperSync height, the adapter logs the error
+and keeps processing live data.
 
 Bootstrap modes:
 
