@@ -868,6 +868,9 @@ async fn exercise_recovery(faults: &[StatusCode], reconnect_again: bool) {
 #[path = "reconnect/groups.rs"]
 mod groups;
 
+#[path = "reconnect/fills.rs"]
+mod fills;
+
 #[path = "reconnect/startup.rs"]
 mod startup;
 

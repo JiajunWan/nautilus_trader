@@ -819,7 +819,7 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
     let old = Arc::clone(&task);
     let old_lookup = tokio::spawn(async move {
         if reconciliation {
-            Box::pin(old.reconcile(epoch, ts)).await
+            Box::pin(old.reconcile(epoch, ts, &mut reconnect_fills::PendingFills::default())).await
         } else {
             old.apply_combo(epoch, &incomplete_order, Some(ts)).await
         }
@@ -835,9 +835,13 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
     assert!(events.try_recv().is_err());
     assert_eq!(lock_state(&task.state).unwrap().active_orders().len(), 1);
 
-    let (current_lookup, ()) = tokio::join!(Box::pin(task.reconcile(current, ts)), async {
-        pending.recv().await.unwrap().send(()).unwrap();
-    },);
+    let mut current_fills = reconnect_fills::PendingFills::default();
+    let (current_lookup, ()) = tokio::join!(
+        Box::pin(task.reconcile(current, ts, &mut current_fills)),
+        async {
+            pending.recv().await.unwrap().send(()).unwrap();
+        },
+    );
     assert!(current_lookup.unwrap());
     for instrument in leg_ids.into_iter().chain([spread]) {
         assert!(

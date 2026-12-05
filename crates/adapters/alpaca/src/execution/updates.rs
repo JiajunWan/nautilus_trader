@@ -63,6 +63,10 @@ impl TradeUpdate {
         matches!(self.event.as_str(), "fill" | "partial_fill")
     }
 
+    pub(super) fn carries_fill_evidence(&self) -> bool {
+        self.is_fill() || matches!(self.event.as_str(), "canceled" | "expired")
+    }
+
     pub(super) fn affects_account(&self) -> bool {
         matches!(
             self.event.as_str(),
@@ -82,7 +86,7 @@ impl TradeUpdate {
         )
     }
 
-    fn fill(
+    pub(super) fn fill(
         &self,
         emitter: &ExecutionEventEmitter,
         client_id: Option<ClientOrderId>,
@@ -116,6 +120,7 @@ struct TrackedOrder {
     accepted: bool,
     last_combo_update: UnixNanos,
     fills: HashSet<TradeId>,
+    filled_qty: Decimal,
 }
 
 #[derive(Debug, Default)]
@@ -140,6 +145,19 @@ fn can_compact(order: &OrderAny) -> bool {
 }
 
 impl TrackedOrder {
+    fn remember_fill(&mut self, fill: &FillReport) -> bool {
+        if !self.fills.insert(fill.trade_id) {
+            return false;
+        }
+        if self
+            .active_venue_id
+            .is_none_or(|venue| venue == fill.venue_order_id)
+        {
+            self.filled_qty += fill.last_qty.as_decimal();
+        }
+        true
+    }
+
     fn accept(
         &mut self,
         venue_id: VenueOrderId,
@@ -269,6 +287,7 @@ impl OrderState {
                 active_venue_id: venue_id,
                 last_combo_update: order.ts_last(),
                 fills,
+                filled_qty: order.filled_qty().as_decimal(),
                 order: order.clone(),
             });
         }
@@ -713,11 +732,23 @@ impl OrderState {
     pub(super) fn remember_fill(&mut self, fill: &FillReport) {
         if let Some(client_id) = fill.client_order_id {
             if let Some(tracked) = self.tracked.get_mut(&client_id) {
-                tracked.fills.insert(fill.trade_id);
+                tracked.remember_fill(fill);
             } else if let Some(terminal) = self.terminal.get_mut(&client_id) {
                 terminal.fills.insert(fill.trade_id);
             }
         }
+    }
+
+    pub(super) fn fill_evidence(
+        &self,
+        report: &OrderStatusReport,
+    ) -> Option<(Decimal, &HashSet<TradeId>)> {
+        let tracked = self.tracked.get(&report.client_order_id?)?;
+        (!tracked.status.is_closed()
+            && tracked.active_venue_id == Some(report.venue_order_id)
+            && tracked.order.instrument_id() == report.instrument_id
+            && can_compact(&tracked.order))
+        .then_some((tracked.filled_qty, &tracked.fills))
     }
 
     pub(super) fn begin_group(
@@ -1019,7 +1050,7 @@ impl OrderState {
         match update.event.as_str() {
             "fill" | "partial_fill" => {
                 let fill = fill.context("Missing Alpaca fill report")?;
-                if tracked.fills.insert(fill.trade_id) {
+                if tracked.remember_fill(&fill) {
                     emitter.emit_order_filled(
                         &tracked.order,
                         venue_id,

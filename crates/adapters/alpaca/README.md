@@ -446,6 +446,12 @@ The execution client reauthenticates the private stream and catches up on order
 updates and fills after a reconnect. If a fill references an order not yet visible
 in REST, or a recovery read encounters a transient HTTP or transport error,
 the client retries with capped exponential backoff from the original lookback.
+If a tracked standalone order with an unchanged broker ID reports more filled
+quantity than its confirmed executions, recovery publishes available fills and
+waits to apply the order status. It retries the fill query by broker order ID
+within a 30-second budget. A matching stream fill can also complete coverage.
+If evidence is still missing at the deadline, the session reports a recovery
+failure with the outstanding order and quantity.
 It processes private-stream updates between attempts and permits new submissions
 and modifications once reconciliation completes on the current connection.
 WebSocket and REST fills share a trade

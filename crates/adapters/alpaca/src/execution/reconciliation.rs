@@ -45,7 +45,7 @@ use crate::{
     option_spread,
 };
 
-const MAX_ORDER_LOOKUPS: usize = 8;
+pub(super) const MAX_ORDER_LOOKUPS: usize = 8;
 
 /// A successful account snapshot lists only open positions. Report covered absences
 /// explicitly so bounded-history reconciliation can apply their closing executions.

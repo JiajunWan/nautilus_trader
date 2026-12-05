@@ -359,6 +359,10 @@ impl BrokerOrder {
             .is_none_or(|class| matches!(class, "" | "simple"))
     }
 
+    pub(super) fn supports_fill_recovery(&self) -> bool {
+        self.is_simple() && self.replaces.is_none() && self.replaced_by.is_none()
+    }
+
     pub(super) fn supported(&self) -> bool {
         match self.asset_class.as_str() {
             "us_equity" => self.order_class.as_deref() != Some("mleg"),

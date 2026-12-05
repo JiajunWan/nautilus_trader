@@ -25,6 +25,7 @@ pub mod fees;
 pub mod option_lifecycle;
 mod orders;
 mod reconciliation;
+mod reconnect_fills;
 mod reports;
 mod updates;
 
@@ -272,10 +273,9 @@ impl AlpacaExecutionClient {
         body: Value,
         group: Option<OrderGroup<'_>>,
     ) -> anyhow::Result<()> {
-        if !self.is_connected() {
+        if let Err(error) = self.ensure_trading_ready() {
             for order in orders {
-                self.emitter
-                    .emit_order_denied(order, "Alpaca trade update stream is unavailable");
+                self.emitter.emit_order_denied(order, &error.to_string());
             }
             return Ok(());
         }
@@ -415,10 +415,7 @@ impl AlpacaExecutionClient {
         cmd: &ModifyOrder,
         replacement_client_id: &str,
     ) -> anyhow::Result<(VenueOrderId, Value)> {
-        ensure!(
-            self.is_connected(),
-            "Alpaca trade update stream is unavailable"
-        );
+        self.ensure_trading_ready()?;
         let mut state = self.order_state()?;
         let venue_id = state.active_order_id(order, cmd.venue_order_id)?;
         let existing = state.advanced_instructions(venue_id);
@@ -437,6 +434,16 @@ impl AlpacaExecutionClient {
             state.stage_advanced_instructions(replacement_client_id.to_owned(), instructions);
         }
         Ok((venue_id, payload))
+    }
+
+    fn ensure_trading_ready(&self) -> anyhow::Result<()> {
+        if self.is_connected() {
+            return Ok(());
+        }
+        if let Some(session) = &self.session {
+            session.check_ready()?;
+        }
+        anyhow::bail!("Alpaca trade update stream is unavailable")
     }
 
     async fn wait_connected(&self, session: &Session) -> anyhow::Result<()> {
@@ -738,9 +745,7 @@ impl ExecutionClient for AlpacaExecutionClient {
                 Some((venue, filled_qty, seen))
                     if venue == report.venue_order_id
                         && report.instrument_id == cmd.instrument_id
-                        && order.is_simple()
-                        && order.replaces.is_none()
-                        && order.replaced_by.is_none()
+                        && order.supports_fill_recovery()
                         && report.filled_qty > filled_qty =>
                 {
                     query_order_fills(&http, &report, filled_qty, seen).await?
@@ -1496,13 +1501,14 @@ impl StreamTask {
         settlement: &watch::Sender<u64>,
     ) -> anyhow::Result<()> {
         let mut retry: Option<RecoveryAttempt> = None;
+        let mut pending_fills = reconnect_fills::PendingFills::default();
         let mut backoff = recovery_backoff()?;
         loop {
             let frame = if let Some(attempt) = retry {
                 tokio::select! {
                     biased;
                     () = sleep_until(attempt.deadline) => {
-                        retry = self.recover(attempt, &mut backoff, last_seen).await?;
+                        retry = self.recover(attempt, &mut backoff, last_seen, &mut pending_fills).await?;
                         if self.session.is_ready_for(attempt.epoch) {
                             settlement.send_replace(attempt.epoch);
                         }
@@ -1522,6 +1528,7 @@ impl StreamTask {
             if frame.as_text() == Some(RECONNECTED) {
                 if !self.session.is_ready_for(epoch) {
                     let authenticated = self.session.authenticate(rx, &self.credentials).await?;
+                    pending_fills.deadline = None;
                     retry = Some(RecoveryAttempt::new(authenticated));
                 }
                 continue;
@@ -1542,7 +1549,15 @@ impl StreamTask {
                                 return Ok(());
                             }
                         } else {
-                            lock_state(&self.state)?.handle(&update, &self.emitter)?;
+                            let mut state = lock_state(&self.state)?;
+                            if !pending_fills.apply_update(&mut state, &self.emitter, &update)? {
+                                state.handle(&update, &self.emitter)?;
+                            } else if pending_fills.is_empty()
+                                && pending_fills.deadline.is_some()
+                                && let Some(attempt) = &mut retry
+                            {
+                                attempt.deadline = Instant::now();
+                            }
                         }
                         // Keep the original lookback until the gap is closed, even if newer
                         // WebSocket updates arrive during backoff or the socket reconnects again
@@ -1572,26 +1587,48 @@ impl StreamTask {
         mut attempt: RecoveryAttempt,
         backoff: &mut ExponentialBackoff,
         last_seen: UnixNanos,
+        pending_fills: &mut reconnect_fills::PendingFills,
     ) -> anyhow::Result<Option<RecoveryAttempt>> {
         let epoch = attempt.epoch;
         if !self.session.is_current(epoch) {
             return Ok(None);
         }
-        let result = Box::pin(self.reconcile(epoch, last_seen)).await;
+        let result = if let Some(deadline) = pending_fills.deadline {
+            match tokio::time::timeout_at(deadline, self.retry_fills(epoch, pending_fills)).await {
+                Ok(result) => result,
+                Err(_) => Err(pending_fills
+                    .incomplete()
+                    .context("Alpaca fill recovery timed out")),
+            }
+        } else {
+            let result = Box::pin(self.reconcile(epoch, last_seen, pending_fills)).await;
+            if matches!(result, Ok(true)) && !pending_fills.is_empty() {
+                pending_fills.start();
+            }
+            result
+        };
         if !self.session.is_current(epoch) {
             return Ok(None);
         }
         let error = match result {
-            Ok(true) => {
+            Ok(true) if pending_fills.is_empty() => {
                 self.session.mark_ready(epoch);
                 backoff.reset();
                 return Ok(None);
             }
-            Ok(false) => anyhow::anyhow!("Alpaca reconciliation evidence is incomplete"),
+            Ok(_) if pending_fills.deadline.is_some() => pending_fills.incomplete(),
+            Ok(_) => anyhow::anyhow!("Alpaca reconciliation evidence is incomplete"),
             Err(e) if retryable_recovery_error(&e) => e,
             Err(e) => return Err(e),
         };
-        let delay = attempt.schedule_retry(&error, backoff.next_duration(), Timestamp::now());
+        attempt.schedule_retry(&error, backoff.next_duration(), Timestamp::now());
+        if let Some(deadline) = pending_fills.deadline {
+            if Instant::now() >= deadline {
+                return Err(error.context("Alpaca fill recovery timed out"));
+            }
+            attempt.deadline = attempt.deadline.min(deadline);
+        }
+        let delay = attempt.deadline.saturating_duration_since(Instant::now());
         log::warn!("Alpaca reconciliation for epoch {epoch} will retry in {delay:?}: {error:#}");
         Ok(Some(attempt))
     }
@@ -1613,7 +1650,12 @@ impl StreamTask {
         .await
     }
 
-    async fn reconcile(&self, epoch: u64, last_seen: UnixNanos) -> anyhow::Result<bool> {
+    async fn reconcile(
+        &self,
+        epoch: u64,
+        last_seen: UnixNanos,
+        pending_fills: &mut reconnect_fills::PendingFills,
+    ) -> anyhow::Result<bool> {
         let ticket = self.accounts.begin();
         let start = last_seen.saturating_sub(DurationNanos::from_secs(1));
         let (mut snapshot, account) = tokio::try_join!(
@@ -1647,25 +1689,13 @@ impl StreamTask {
 
         for order in snapshot
             .orders
-            .values()
+            .into_values()
             .filter(|order| order.supported() && order.replaced_by.is_none())
         {
-            let Some(report) = state.order_report(order, self.emitter.account_id(), None, now())?
-            else {
-                continue;
-            };
-            let client_id = report.client_order_id;
-            state.confirm_replacement(order, &self.emitter, None)?;
-            state.apply_snapshot(order, &report)?;
-            let mut fills = fills_by_order
-                .remove(&report.venue_order_id)
+            let fills = fills_by_order
+                .remove(&order.venue_id()?)
                 .unwrap_or_default();
-            for fill in &mut fills {
-                fill.client_order_id = client_id;
-                state.remember_fill(fill);
-            }
-            state.remember_report_acceptance(&report);
-            self.emitter.send_order_with_fills(report, fills);
+            pending_fills.apply(&mut state, &self.emitter, order, fills)?;
         }
         for fill in fills_by_order.into_values().flatten() {
             state.remember_fill(&fill);
@@ -1700,28 +1730,11 @@ async fn query_order_fills(
     http: &AlpacaHttpClient,
     report: &OrderStatusReport,
     filled_qty: Quantity,
-    mut seen: HashSet<TradeId>,
+    seen: HashSet<TradeId>,
 ) -> anyhow::Result<(Vec<FillReport>, bool)> {
-    let activities = matching_fills(
-        http,
-        Some(report.instrument_id),
-        Some(report.venue_order_id),
-        None,
-        None,
-    )
-    .await?;
-    let mut covered = filled_qty.as_decimal();
-    let mut fills = Vec::new();
-    for activity in activities {
-        let fill = activity.to_report(report.account_id, report.client_order_id, report.ts_init)?;
-        if Some(fill.order_side) == report.order_side
-            && !fill.last_qty.is_zero()
-            && seen.insert(fill.trade_id)
-        {
-            covered += fill.last_qty.as_decimal();
-            fills.push(fill);
-        }
-    }
+    let mut fills = order_fills(http, report).await?;
+    let covered =
+        reconnect_fills::accounted_qty(report, filled_qty.as_decimal(), &seen, &mut fills);
     let complete = covered >= report.filled_qty.as_decimal();
     if !complete {
         log::warn!(
@@ -1731,6 +1744,26 @@ async fn query_order_fills(
         );
     }
     Ok((fills, complete))
+}
+
+async fn order_fills(
+    http: &AlpacaHttpClient,
+    report: &OrderStatusReport,
+) -> anyhow::Result<Vec<FillReport>> {
+    let activities = matching_fills(
+        http,
+        Some(report.instrument_id),
+        Some(report.venue_order_id),
+        None,
+        None,
+    )
+    .await?;
+    activities
+        .into_iter()
+        .map(|activity| {
+            activity.to_report(report.account_id, report.client_order_id, report.ts_init)
+        })
+        .collect()
 }
 
 async fn matching_fills(
