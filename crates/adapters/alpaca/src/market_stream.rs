@@ -876,6 +876,98 @@ mod tests {
         assert!(state.next_request().is_none());
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ReconnectCase {
+        AddSymbol,
+        Resubscribe,
+        DropRestoreAck,
+    }
+
+    #[rstest]
+    #[case::sip(WireFormat::Json, "sip", ["SPY", "QQQ", "NVDA"])]
+    #[case::opra(
+        WireFormat::MsgPack,
+        "opra",
+        ["SPY270115C00650000", "QQQ270115C00600000", "NVDA270115C00170000"]
+    )]
+    #[tokio::test]
+    async fn restores_quotes_after_unacknowledged_unsubscribe(
+        #[case] format: WireFormat,
+        #[case] feed: &'static str,
+        #[case] symbols: [&str; 3],
+        #[values(
+            ReconnectCase::AddSymbol,
+            ReconnectCase::Resubscribe,
+            ReconnectCase::DropRestoreAck
+        )]
+        scenario: ReconnectCase,
+    ) {
+        let [keep, removed, added] = symbols;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (mut fixture, mut socket) = MarketFixture::start(format, feed).await;
+            let change_quotes = |symbols: &[&str], subscribe| {
+                fixture.subscriptions.send_modify(|desired| {
+                    assert!(desired.change(
+                        StockChannel::Quotes,
+                        symbols.iter().map(|&symbol| Symbol::from(symbol)),
+                        subscribe,
+                    ));
+                });
+            };
+
+            change_quotes(&[keep, removed], true);
+            assert_eq!(
+                receive_market(&mut socket, format).await,
+                subscribe_quotes(&[removed, keep]),
+            );
+            send_market(&mut socket, format, quote_subscriptions(&[removed, keep])).await;
+            send_market(&mut socket, format, quote_update(keep)).await;
+            expect_quote(&mut fixture.events, keep).await;
+
+            change_quotes(&[removed], false);
+            assert_eq!(
+                receive_market(&mut socket, format).await,
+                json!({"action": "unsubscribe", "quotes": [removed]}),
+            );
+            drop(socket);
+
+            let mut socket = accept_market_socket(&fixture.listener, format).await;
+            change_quotes(&[added], true);
+            let mut restored = vec![keep];
+            if scenario == ReconnectCase::Resubscribe {
+                change_quotes(&[removed], true);
+                restored.insert(0, removed);
+            }
+            authenticate_market(&mut socket, format).await;
+            let restore = subscribe_quotes(&restored);
+            assert_eq!(receive_market(&mut socket, format).await, restore);
+
+            if scenario == ReconnectCase::DropRestoreAck {
+                drop(socket);
+                socket = accept_market(&fixture.listener, format).await;
+                assert_eq!(receive_market(&mut socket, format).await, restore);
+            }
+
+            send_market(&mut socket, format, quote_subscriptions(&restored)).await;
+            assert_eq!(
+                receive_market(&mut socket, format).await,
+                subscribe_quotes(&[added]),
+            );
+            send_market(&mut socket, format, quote_update(keep)).await;
+            expect_quote(&mut fixture.events, keep).await;
+
+            restored.push(added);
+            send_market(&mut socket, format, quote_subscriptions(&restored)).await;
+            for symbol in restored {
+                send_market(&mut socket, format, quote_update(symbol)).await;
+                expect_quote(&mut fixture.events, symbol).await;
+            }
+            fixture.stop().await;
+        })
+        .await
+        .expect("Market stream did not resume after the interrupted unsubscribe");
+    }
+
     #[rstest]
     #[case(WireFormat::Json, ["SPY", "QQQ", "NVDA"])]
     #[case(WireFormat::MsgPack, ["SPY270115C00650000", "QQQ270115C00600000", "NVDA270115C00170000"])]
@@ -896,59 +988,29 @@ mod tests {
         format: WireFormat,
         [first, rejected, next]: [&str; 3],
     ) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let credential = AlpacaCredentials::resolve(
-            AlpacaEnvironment::Paper,
-            Some(&"fixture-key".into()),
-            Some(&"fixture-secret".into()),
-        )
-        .unwrap();
-        let (stream, socket) = tokio::join!(
-            StockStream::connect_with_format(url, "test", credential, None, format),
-            accept_market(&listener, format),
-        );
-        let mut socket = socket;
-        let (subscriptions, desired) = watch::channel(StockSubscriptions::default());
-        let (data_tx, mut events) = mpsc::unbounded_channel();
-        let cancel = CancellationToken::new();
-        let task = tokio::spawn(stream.unwrap().run(
-            desired,
-            data_tx.into(),
-            cancel.clone(),
-            Arc::default(),
-        ));
+        let (mut fixture, mut socket) = MarketFixture::start(format, "test").await;
         let change = |symbol, add| {
-            subscriptions.send_modify(|desired| {
+            fixture.subscriptions.send_modify(|desired| {
                 assert!(desired.change(StockChannel::Quotes, [Symbol::from(symbol)], add));
             });
         };
-        let subscribe = |quotes: &[&str]| json!({"action": "subscribe", "quotes": quotes});
-        let snapshot =
-            |quotes: &[&str]| json!([{"T": "subscription", "quotes": quotes, "trades": []}]);
         let rejection = json!([{"T": "error", "code": 405, "msg": "symbol limit exceeded"}]);
-        let quote = json!([{
-            "T": "q", "S": first, "t": "2026-11-23T20:59:59.123456789Z",
-            "bp": 12.5, "ap": 12.75, "bs": 1, "as": 2
-        }]);
+        let quote = quote_update(first);
 
         change(first, true);
         assert_eq!(
             receive_market(&mut socket, format).await,
-            subscribe(&[first])
+            subscribe_quotes(&[first])
         );
-        send_market(&mut socket, format, snapshot(&[first])).await;
+        send_market(&mut socket, format, quote_subscriptions(&[first])).await;
         change(rejected, true);
         assert_eq!(
             receive_market(&mut socket, format).await,
-            subscribe(&[rejected])
+            subscribe_quotes(&[rejected])
         );
         send_market(&mut socket, format, rejection.clone()).await;
         send_market(&mut socket, format, quote.clone()).await;
-        let Some(DataEvent::Data(Data::Quote(tick))) = events.recv().await else {
-            panic!("The original connection stopped publishing quotes");
-        };
-        assert_eq!(tick.instrument_id, instrument_id(first).unwrap());
+        expect_quote(&mut fixture.events, first).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(100), socket.next())
                 .await
@@ -959,34 +1021,28 @@ mod tests {
         change(next, true);
         assert_eq!(
             receive_market(&mut socket, format).await,
-            subscribe(&[next])
+            subscribe_quotes(&[next])
         );
-        send_market(&mut socket, format, snapshot(&[first, next])).await;
+        send_market(&mut socket, format, quote_subscriptions(&[first, next])).await;
         send_market(&mut socket, format, quote.clone()).await;
-        assert!(matches!(
-            events.recv().await,
-            Some(DataEvent::Data(Data::Quote(_)))
-        ));
+        expect_quote(&mut fixture.events, first).await;
         drop(socket);
 
-        let mut socket = accept_market(&listener, format).await;
+        let mut socket = accept_market(&fixture.listener, format).await;
         assert_eq!(
             receive_market(&mut socket, format).await,
-            subscribe(&[next, first])
+            subscribe_quotes(&[next, first])
         );
-        send_market(&mut socket, format, snapshot(&[first, next])).await;
+        send_market(&mut socket, format, quote_subscriptions(&[first, next])).await;
         assert_eq!(
             receive_market(&mut socket, format).await,
-            subscribe(&[rejected])
+            subscribe_quotes(&[rejected])
         );
         send_market(&mut socket, format, rejection).await;
         send_market(&mut socket, format, quote).await;
-        assert!(matches!(
-            events.recv().await,
-            Some(DataEvent::Data(Data::Quote(_)))
-        ));
+        expect_quote(&mut fixture.events, first).await;
 
-        subscriptions.send_modify(|desired| {
+        fixture.subscriptions.send_modify(|desired| {
             desired.change(
                 StockChannel::Quotes,
                 [Symbol::from(rejected), Symbol::from(next)],
@@ -997,21 +1053,103 @@ mod tests {
             receive_market(&mut socket, format).await,
             json!({"action": "unsubscribe", "quotes": [next]})
         );
-        send_market(&mut socket, format, snapshot(&[first])).await;
+        send_market(&mut socket, format, quote_subscriptions(&[first])).await;
 
-        cancel.cancel();
-        task.await.unwrap();
+        fixture.stop().await;
+    }
+
+    struct MarketFixture {
+        listener: TcpListener,
+        subscriptions: watch::Sender<StockSubscriptions>,
+        events: mpsc::UnboundedReceiver<DataEvent>,
+        cancel: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl MarketFixture {
+        async fn start(
+            format: WireFormat,
+            feed: &'static str,
+        ) -> (Self, WebSocketStream<TcpStream>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let credential = AlpacaCredentials::resolve(
+                AlpacaEnvironment::Paper,
+                Some(&"fixture-key".into()),
+                Some(&"fixture-secret".into()),
+            )
+            .unwrap();
+            let (stream, socket) = tokio::join!(
+                StockStream::connect_with_format(url, feed, credential, None, format),
+                accept_market(&listener, format),
+            );
+            let (subscriptions, desired) = watch::channel(StockSubscriptions::default());
+            let (data_tx, events) = mpsc::unbounded_channel();
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn(stream.unwrap().run(
+                desired,
+                data_tx.into(),
+                cancel.clone(),
+                Arc::default(),
+            ));
+            (
+                Self {
+                    listener,
+                    subscriptions,
+                    events,
+                    cancel,
+                    task,
+                },
+                socket,
+            )
+        }
+
+        async fn stop(self) {
+            self.cancel.cancel();
+            self.task.await.unwrap();
+        }
+    }
+
+    fn subscribe_quotes(quotes: &[&str]) -> Value {
+        json!({"action": "subscribe", "quotes": quotes})
+    }
+
+    fn quote_subscriptions(quotes: &[&str]) -> Value {
+        json!([{"T": "subscription", "quotes": quotes, "trades": []}])
+    }
+
+    fn quote_update(symbol: &str) -> Value {
+        json!([{
+            "T": "q", "S": symbol, "t": "2026-11-23T20:59:59.123456789Z",
+            "bp": 12.5, "ap": 12.75, "bs": 1, "as": 2
+        }])
+    }
+
+    async fn expect_quote(events: &mut mpsc::UnboundedReceiver<DataEvent>, symbol: &str) {
+        let Some(DataEvent::Data(Data::Quote(tick))) = events.recv().await else {
+            panic!("Expected a quote for {symbol}");
+        };
+        assert_eq!(tick.instrument_id, instrument_id(symbol).unwrap());
+    }
+
+    async fn accept_market(
+        listener: &TcpListener,
+        format: WireFormat,
+    ) -> WebSocketStream<TcpStream> {
+        let mut socket = accept_market_socket(listener, format).await;
+        authenticate_market(&mut socket, format).await;
+        socket
     }
 
     #[expect(
         clippy::result_large_err,
         reason = "tungstenite fixes the handshake callback error type"
     )]
-    async fn accept_market(
+    async fn accept_market_socket(
         listener: &TcpListener,
         format: WireFormat,
     ) -> WebSocketStream<TcpStream> {
-        let mut socket = accept_hdr_async(
+        accept_hdr_async(
             listener.accept().await.unwrap().0,
             |req: &Request, resp: Response| {
                 assert!(!req.headers().contains_key("user-agent"));
@@ -1022,16 +1160,18 @@ mod tests {
             },
         )
         .await
-        .unwrap();
-        let auth = receive_market(&mut socket, format).await;
+        .unwrap()
+    }
+
+    async fn authenticate_market(socket: &mut WebSocketStream<TcpStream>, format: WireFormat) {
+        let auth = receive_market(socket, format).await;
         assert_eq!(auth["action"], "auth");
         send_market(
-            &mut socket,
+            socket,
             format,
             json!([{"T": "success", "msg": "authenticated"}]),
         )
         .await;
-        socket
     }
 
     async fn receive_market(socket: &mut WebSocketStream<TcpStream>, format: WireFormat) -> Value {
