@@ -32,8 +32,12 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use tokio::time::sleep;
 
-use super::orders::{parse_order_status, parse_order_type, parse_time_in_force};
+use super::{
+    orders::{parse_order_status, parse_order_type, parse_time_in_force},
+    recovery_backoff, retryable_recovery_error,
+};
 use crate::{
     http::{AlpacaHttpClient, PageTokens},
     option_provider::is_option_symbol,
@@ -390,6 +394,28 @@ pub(super) async fn positions(http: &AlpacaHttpClient) -> anyhow::Result<Vec<Pos
     Ok(positions)
 }
 
+pub(super) enum ReadRetry {
+    Never,
+    Once,
+}
+
+impl ReadRetry {
+    pub(super) async fn run<T, F>(&mut self, read: impl Fn() -> F) -> anyhow::Result<T>
+    where
+        F: Future<Output = anyhow::Result<T>>,
+    {
+        match read().await {
+            Err(error) if matches!(self, Self::Once) && retryable_recovery_error(&error) => {
+                *self = Self::Never;
+                log::debug!("Retrying Alpaca account discovery read: {error:#}");
+                sleep(recovery_backoff()?.next_duration()).await;
+                read().await
+            }
+            result => result,
+        }
+    }
+}
+
 impl Position {
     pub(super) fn signed_qty(&self) -> anyhow::Result<Decimal> {
         match self.side.as_str() {
@@ -539,7 +565,16 @@ pub(super) async fn nested_account_orders(
         after_order_id: None,
         symbols: None,
     };
-    fetch_orders(http, query, |order| Ok(!options_only || order.is_combo())).await
+    fetch_orders(http, query, ReadRetry::Never, |order| {
+        Ok(!options_only || order.is_combo())
+    })
+    .await
+}
+
+pub(super) async fn open_orders_for_discovery(
+    http: &AlpacaHttpClient,
+) -> anyhow::Result<Vec<BrokerOrder>> {
+    query_orders(http, None, true, None, None, ReadRetry::Once, |_| Ok(true)).await
 }
 
 pub(super) async fn orders(
@@ -549,7 +584,16 @@ pub(super) async fn orders(
     start: Option<UnixNanos>,
     end: Option<UnixNanos>,
 ) -> anyhow::Result<Vec<BrokerOrder>> {
-    query_orders(http, instrument, open_only, start, end, |_| Ok(true)).await
+    query_orders(
+        http,
+        instrument,
+        open_only,
+        start,
+        end,
+        ReadRetry::Never,
+        |_| Ok(true),
+    )
+    .await
 }
 
 pub(super) async fn orders_for_status_reports(
@@ -564,6 +608,7 @@ pub(super) async fn orders_for_status_reports(
         cmd.open_only,
         None,
         None,
+        ReadRetry::Never,
         |order| {
             if order.replaced_by.is_some() {
                 return Ok(false);
@@ -594,6 +639,7 @@ async fn query_orders(
     open_only: bool,
     start: Option<UnixNanos>,
     end: Option<UnixNanos>,
+    retry: ReadRetry,
     keep: impl Fn(&BrokerOrder) -> anyhow::Result<bool>,
 ) -> anyhow::Result<Vec<BrokerOrder>> {
     let combo = instrument.is_some_and(crate::option_spread::is_spread);
@@ -617,7 +663,7 @@ async fn query_orders(
             .filter(|_| !option)
             .map(|id| id.symbol.to_string()),
     };
-    fetch_orders(http, query, |order| {
+    fetch_orders(http, query, retry, |order| {
         let matches_instrument = match instrument {
             Some(_) if combo => order.is_combo(),
             Some(id) => order.symbol == id.symbol.as_str(),
@@ -631,13 +677,14 @@ async fn query_orders(
 async fn fetch_orders(
     http: &AlpacaHttpClient,
     mut query: OrdersQuery<'_>,
+    mut retry: ReadRetry,
     keep: impl Fn(&BrokerOrder) -> anyhow::Result<bool>,
 ) -> anyhow::Result<Vec<BrokerOrder>> {
     let mut result = Vec::new();
     let mut seen = PageTokens::default();
     let end = query.until;
     loop {
-        let page: Vec<BrokerOrder> = http.get("/v2/orders", &query).await?;
+        let page: Vec<BrokerOrder> = retry.run(|| http.get("/v2/orders", &query)).await?;
         let next = next_page_id(&page, query.limit, |order| &order.id);
         let local_end = end.filter(|_| query.after_order_id.is_some());
         for order in page {

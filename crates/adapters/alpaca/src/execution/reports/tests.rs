@@ -13,9 +13,12 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
-use axum::{Json, Router, extract::Query, routing::get};
+use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
 use nautilus_common::{
     messages::execution::TradingCommand,
     msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
@@ -284,6 +287,61 @@ async fn orders_follow_the_last_raw_id_across_equal_timestamps(
     assert_eq!(
         rows.into_iter().map(|r| r.id).collect::<Vec<_>>(),
         (first..last).map(|id| id.to_string()).collect::<Vec<_>>()
+    );
+}
+
+#[rstest]
+#[case::successful_retry(false)]
+#[case::retry_budget_spent(true)]
+#[tokio::test]
+async fn discovery_retries_only_the_failed_order_page(#[case] fail_third_page: bool) {
+    let cursors = Arc::new(Mutex::new(Vec::new()));
+    let requests = Arc::clone(&cursors);
+    let http = client(Router::new().route(
+        "/v2/orders",
+        get(move |Query(query): Query<HashMap<String, String>>| {
+            assert_eq!(query["status"], "open");
+            let mut requests = requests.lock().unwrap();
+            requests.push(query.get("after_order_id").cloned());
+            let rows = match (requests.len(), requests.last().unwrap().as_deref()) {
+                (1, None) => Ok(0..500),
+                (2, Some("499")) => Err(StatusCode::SERVICE_UNAVAILABLE),
+                (3, Some("499")) => Ok(500..1000),
+                (4, Some("999")) if fail_third_page => Err(StatusCode::BAD_GATEWAY),
+                (4, Some("999")) => Ok(1000..1001),
+                _ => panic!("Unexpected order page sequence: {requests:?}"),
+            };
+            async move {
+                rows.map(|ids| {
+                    Json(
+                        ids.map(|id| order_row(id, EARLY, CONTRACT))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+            }
+        }),
+    ))
+    .await;
+
+    let result = open_orders_for_discovery(&http).await;
+    if fail_third_page {
+        let error = result.unwrap_err();
+        let error = error.downcast_ref::<crate::http::AlpacaApiError>().unwrap();
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY.as_u16());
+    } else {
+        assert_eq!(
+            result
+                .unwrap()
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            (0..1001).map(|id| id.to_string()).collect::<Vec<_>>()
+        );
+    }
+    let cursors = cursors.lock().unwrap();
+    assert_eq!(
+        cursors.iter().map(Option::as_deref).collect::<Vec<_>>(),
+        [None, Some("499"), Some("499"), Some("999")]
     );
 }
 

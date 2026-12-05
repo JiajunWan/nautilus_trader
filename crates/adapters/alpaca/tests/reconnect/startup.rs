@@ -641,6 +641,161 @@ async fn strategy_amends_a_working_order(
     server.abort();
 }
 
+#[rstest]
+#[case::healthy_orders(false, &[], 1, true)]
+#[case::orders_retry(false, &[StatusCode::SERVICE_UNAVAILABLE], 2, true)]
+#[case::positions_retry(true, &[StatusCode::SERVICE_UNAVAILABLE], 2, true)]
+#[case::persistent_failure(false, &[StatusCode::SERVICE_UNAVAILABLE; 2], 2, false)]
+#[case::forbidden(false, &[StatusCode::FORBIDDEN], 1, false)]
+#[tokio::test]
+async fn startup_discovers_instruments_before_reconciling(
+    #[case] positions_only: bool,
+    #[case] discovery_failures: &'static [StatusCode],
+    #[case] discovery_attempts: usize,
+    #[case] should_start: bool,
+) {
+    const SYMBOL: &str = "SPY261218C00650000";
+    let instrument = InstrumentId::from("SPY261218C00650000.ALPACA");
+    let owner = StrategyId::from("CLAIM-001");
+    let client_order_id = ClientOrderId::from("DISCOVERY-GTC");
+    let venue_order_id = VenueOrderId::from("97bde636-20a8-4384-9946-b81f6410947e");
+    let submitted = get_atomic_clock_realtime()
+        .get_time_ns()
+        .saturating_sub(DurationNanos::from_secs(600));
+    let order = json!({
+        "id":venue_order_id.as_str(), "client_order_id":client_order_id.as_str(), "symbol":SYMBOL,
+        "asset_class":"us_option", "type":"limit", "side":"buy", "time_in_force":"gtc",
+        "qty":"1", "limit_price":"1.00", "status":"new", "filled_qty":"0",
+        "created_at":submitted.to_rfc3339()
+    });
+    let orders = Arc::new(AtomicUsize::new(0));
+    let positions = Arc::new(AtomicUsize::new(0));
+    let order_reads = Arc::clone(&orders);
+    let position_reads = Arc::clone(&positions);
+    let app = Router::new()
+        .route("/v2/account", get(|| async { Json(json!({"account_number":"001","currency":"USD","cash":"10000"})) }))
+        .route("/v2/account/activities/FILL", get(|| async { Json(json!([])) }))
+        .route("/v2/orders", get(move |Query(query): Query<HashMap<String, String>>| {
+            let order = order.clone();
+            let orders = Arc::clone(&order_reads);
+            async move {
+                if query["status"] != "open" {
+                    return Ok(Json(json!([])));
+                }
+                let attempt = orders.fetch_add(1, Ordering::SeqCst);
+                if positions_only {
+                    return Ok(Json(json!([])));
+                }
+                if let Some(status) = discovery_failures.get(attempt) {
+                    return Err(*status);
+                }
+                Ok(Json(json!([order])))
+            }
+        }))
+        .route("/v2/positions", get(move || {
+            let attempt = position_reads.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if !positions_only {
+                    return Ok(Json(json!([])));
+                }
+                if let Some(status) = discovery_failures.get(attempt) {
+                    return Err(*status);
+                }
+                Ok(Json(json!([{"symbol":SYMBOL,"asset_class":"us_option","qty":"1","side":"long","avg_entry_price":"1.05"}])))
+            }
+        }))
+        .route("/v2/options/contracts/{symbol}", get(async || Json(json!({
+            "symbol":SYMBOL, "root_symbol":"SPY", "underlying_symbol":"SPY", "expiration_date":"2026-12-18",
+            "type":"call", "style":"american", "strike_price":"650", "size":"100", "multiplier":"100",
+            "status":"active", "tradable":true,
+            "deliverables":[{"type":"equity","symbol":"SPY","amount":"100","allocation_percentage":"100","settlement_method":"DTC","delayed_settlement":false}]
+        }))));
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = AlpacaExecutionClientConfig::builder()
+        .api_key("fixture".into())
+        .api_secret("fixture".into())
+        .base_url_http(format!("http://{}", http.local_addr().unwrap()))
+        .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
+        .build();
+    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let mut node = LiveNodeBuilder::from_config(LiveNodeConfig {
+        delay_post_stop: Duration::ZERO,
+        ..Default::default()
+    })
+    .unwrap()
+    .with_reconciliation_lookback_mins(5)
+    .add_exec_client(
+        Some("ALPACA".into()),
+        Box::new(AlpacaExecutionClientFactory),
+        Box::new(config),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    node.register_external_order_claims(owner, &[instrument])
+        .unwrap();
+    let cache = node.kernel().cache();
+    assert!(cache.borrow().instrument(&instrument).is_none());
+    let handle = node.handle();
+    let broker = async {
+        let socket = accept_private(&ws).await;
+        if should_start {
+            while !handle.is_running() {
+                tokio::task::yield_now().await;
+            }
+            let cache = cache.borrow();
+            assert!(cache.instrument(&instrument).is_some());
+            if positions_only {
+                assert_eq!(
+                    cache
+                        .positions_open(Some(&ALPACA_VENUE), Some(&instrument), None, None, None)
+                        .len(),
+                    1
+                );
+            } else {
+                let working = cache.order(&client_order_id).unwrap();
+                assert_eq!(working.venue_order_id(), Some(venue_order_id));
+                assert_eq!(working.strategy_id(), owner);
+                assert_eq!(working.status(), OrderStatus::Accepted);
+            }
+            handle.stop();
+        }
+        socket
+    };
+    let (result, _socket) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(node.run(), broker)
+    })
+    .await
+    .unwrap();
+    if should_start {
+        result.unwrap();
+    } else {
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains(venue_order_id.as_str()), "{error}");
+        assert!(error.contains(&instrument.to_string()), "{error}");
+        assert!(cache.borrow().instrument(&instrument).is_none());
+    }
+    assert_eq!(
+        orders.load(Ordering::SeqCst),
+        if positions_only {
+            2
+        } else {
+            discovery_attempts + 1
+        }
+    );
+    assert_eq!(
+        positions.load(Ordering::SeqCst),
+        if positions_only {
+            discovery_attempts + 1
+        } else {
+            2
+        }
+    );
+    node.dispose();
+    server.abort();
+}
+
 #[tokio::test]
 async fn offline_close_replays_once_before_strategy_starts() {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();

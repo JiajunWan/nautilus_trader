@@ -81,11 +81,14 @@ Otherwise the client fetches the configured stocks by ID, along with
 `load_option_symbols` and instruments with active definition, quote, trade
 or bar subscriptions. Removing the last subscription drops the ID from future
 refreshes unless configuration still includes it. An execution-only node reads
-definitions for its positions and open orders when connecting. A missing
-definition gets one more lookup after a transient failure within the same
-startup time budget. A spread reuses available leg definitions. Startup
-reconciliation returns an error with the broker order ID and instrument ID
-if a tracked or strategy-claimed working order still lacks its definition.
+definitions for its positions and open orders when connecting. Each list can
+retry one transient read failure within its existing startup time budget. An
+open-order retry resumes at the failed page. A successful list still supplies
+instrument IDs if the other list fails. A missing definition gets one more
+lookup after a transient failure within the definition loading budget. A spread
+reuses available leg definitions. Startup reconciliation returns an error with
+the broker order ID and instrument ID if a tracked or strategy-claimed working
+order still lacks its definition.
 
 For each instrument, the latest REST request start time wins. An unchanged
 definition advances that time without sending another update. A first definition

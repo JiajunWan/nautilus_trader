@@ -123,12 +123,16 @@ impl AlpacaExecutionClient {
     }
 
     async fn account_instrument_ids(&self) -> HashSet<InstrumentId> {
+        let mut positions_retry = reports::ReadRetry::Once;
         let (orders, positions) = tokio::join!(
             timeout(
                 ACCOUNT_SNAPSHOT_TIMEOUT,
-                reports::orders(&self.http, None, true, None, None),
+                reports::open_orders_for_discovery(&self.http),
             ),
-            timeout(ACCOUNT_SNAPSHOT_TIMEOUT, reports::positions(&self.http)),
+            timeout(
+                ACCOUNT_SNAPSHOT_TIMEOUT,
+                positions_retry.run(|| reports::positions(&self.http)),
+            ),
         );
         let mut ids = HashSet::new();
         let mut insert_symbol = |symbol: &str| match instrument_id(symbol) {
