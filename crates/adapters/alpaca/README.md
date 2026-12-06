@@ -431,6 +431,10 @@ and retains closed orders by their last update time, including older orders
 canceled or filled inside the inclusive report window. Full-history checks
 can read additional pages on accounts with a long order history.
 
+When a periodic check finds more filled quantity than the local order records,
+the live node requests real `FILL` activities for that broker order ID. It applies
+any available fills and defers status changes that depend on missing executions.
+
 During runtime reconciliation, the live node collects positions, bulk orders with
 resolved group bindings, and fills for a specific bound single-leg order on a
 worker. Bulk order reports use current local order identities when collection
