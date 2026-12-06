@@ -15,7 +15,12 @@
 
 use std::sync::atomic::AtomicUsize;
 
-use nautilus_model::{identifiers::VenueOrderId, orders::stubs::TestOrderEventStubs};
+use nautilus_model::{
+    identifiers::VenueOrderId,
+    instruments::stubs::equity_aapl,
+    orders::stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
+    reports::FillReport,
+};
 
 use super::*;
 
@@ -326,4 +331,264 @@ async fn exercise_delayed_fills(evidence: Evidence) {
     );
     client.disconnect().await.unwrap();
     server.abort();
+}
+
+#[rstest]
+#[case::query(true, false)]
+#[case::query_multiple_replacements(true, true)]
+#[case::reconnect(false, false)]
+#[case::reconnect_multiple_replacements(false, true)]
+#[tokio::test]
+async fn recovers_real_fills_for_both_replacement_uuids(
+    #[case] query: bool,
+    #[case] intermediate: bool,
+) {
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        exercise_replacement_fills(query, intermediate),
+    )
+    .await
+    .expect("Alpaca replacement fills did not resolve");
+}
+
+async fn exercise_replacement_fills(query: bool, intermediate: bool) {
+    const OLD: &str = "A-PREDECESSOR";
+    const MIDDLE: &str = "INTERMEDIATE";
+    const NEW: &str = "B-SUCCESSOR";
+    const LOCAL: &str = "REPLACE-FILLS";
+    let first = get_atomic_clock_realtime().get_time_ns();
+    let second = first + DurationNanos::from_millis(1);
+    let settled = second + DurationNanos::from_millis(1);
+    let mut old = order(OLD, false);
+    old["client_order_id"] = json!(LOCAL);
+    old["status"] = json!("replaced");
+    old["replaced_by"] = json!(NEW);
+    old["qty"] = json!("12");
+    old["filled_qty"] = json!("3");
+    old["created_at"] = json!(first.to_rfc3339());
+    old["updated_at"] = json!(first.to_rfc3339());
+    let mut new = order(NEW, false);
+    new["replaces"] = json!(OLD);
+    new["status"] = json!("canceled");
+    new["qty"] = json!("12");
+    new["filled_qty"] = json!("10");
+    new["created_at"] = json!(second.to_rfc3339());
+    new["updated_at"] = json!(settled.to_rfc3339());
+    let activity = |id, qty, cum_qty, price, ts: UnixNanos| {
+        json!({"id":id,"order_id":id,"symbol":"SPY","side":"buy","qty":qty,
+            "cum_qty":cum_qty,"price":price,"transaction_time": ts.to_rfc3339()})
+    };
+    let old_fill = activity(OLD, "3", "3", "650", first);
+    let new_fill = activity(NEW, "7", "10", "651", second);
+    let (request_tx, mut requests) = mpsc::unbounded_channel();
+    let old_reads = Arc::new(AtomicUsize::new(0));
+    let mut history = Vec::new();
+    if intermediate {
+        let mut middle = old.clone();
+        middle["id"] = json!(MIDDLE);
+        middle["client_order_id"] = json!(MIDDLE);
+        middle["replaces"] = json!(OLD);
+        middle["replaced_by"] = json!(NEW);
+        old["replaced_by"] = json!(MIDDLE);
+        new["replaces"] = json!(MIDDLE);
+        history.push(middle);
+    }
+    history.extend([old.clone(), new.clone()]);
+    let exact = history.clone();
+    let app = Router::new()
+        .route(
+            "/v2/account",
+            get(|| async { Json(json!({"currency":"USD","cash":"10000","account_number":"001"})) }),
+        )
+        .route("/v2/positions", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/orders",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let rows = if q["status"] == "open" {
+                    Vec::new()
+                } else {
+                    history.clone()
+                };
+                async move { Json(rows) }
+            }),
+        )
+        .route(
+            "/v2/orders/{id}",
+            get(move |Path(id): Path<String>| {
+                let row = exact.iter().find(|row| row["id"] == id).cloned().unwrap();
+                async move { Json(row) }
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let result = match q.get("order_id").map(String::as_str) {
+                    None => Ok(Json(vec![new_fill.clone(), new_fill.clone()])),
+                    Some(venue) => {
+                        assert!(!q.contains_key("after"));
+                        request_tx.send(venue.to_owned()).unwrap();
+                        match venue {
+                            OLD if query && old_reads.fetch_add(1, Ordering::SeqCst) == 0 => {
+                                Err(StatusCode::SERVICE_UNAVAILABLE)
+                            }
+                            OLD => Ok(Json(vec![old_fill.clone(), old_fill.clone()])),
+                            NEW => Ok(Json(vec![new_fill.clone(), new_fill.clone()])),
+                            _ => panic!("Unexpected fill query for {venue}"),
+                        }
+                    }
+                };
+                async move { result }
+            }),
+        );
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = AlpacaExecutionClientConfig::builder()
+        .api_key("fixture".into())
+        .api_secret("fixture".into())
+        .base_url_http(format!("http://{}", http.local_addr().unwrap()))
+        .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
+        .build();
+    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let (events_tx, mut events) = mpsc::unbounded_channel();
+    set_exec_event_sender(events_tx);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let trader = TraderId::from("TEST-001");
+    let client_id = ClientId::from("ALPACA");
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    let local = ClientOrderId::from(LOCAL);
+    let core = ExecutionClientCore::new(
+        trader,
+        client_id,
+        *ALPACA_VENUE,
+        OmsType::Netting,
+        config.account_id,
+        AccountType::Margin,
+        None,
+        cache.clone(),
+    );
+    let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
+    let mut cached = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument)
+        .client_order_id(local)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(12))
+        .build();
+    cached
+        .apply(TestOrderEventStubs::submitted(&cached, config.account_id))
+        .unwrap();
+    cached
+        .apply(TestOrderEventStubs::accepted(
+            &cached,
+            config.account_id,
+            OLD.into(),
+        ))
+        .unwrap();
+    let strategy = cached.strategy_id();
+    cache
+        .borrow_mut()
+        .add_order(cached.clone(), None, Some(client_id), false)
+        .unwrap();
+    let (connected, original, _) = tokio::join!(
+        client.connect(),
+        accept_private(&ws),
+        register_account(&cache, &mut events)
+    );
+    connected.unwrap();
+    let query_order = || {
+        QueryOrder::new(
+            trader,
+            Some(client_id),
+            strategy,
+            instrument,
+            local,
+            Some(OLD.into()),
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        )
+    };
+    let mut socket = if query {
+        client.query_order(query_order()).unwrap();
+        original
+    } else {
+        drop(original);
+        accept_private(&ws).await
+    };
+    let chain: &[_] = if intermediate { &[MIDDLE, NEW] } else { &[NEW] };
+    for &id in chain {
+        let ExecutionEvent::Order(OrderEventAny::Updated(update)) = events.recv().await.unwrap()
+        else {
+            panic!("Expected the replacement binding before its fills");
+        };
+        assert_eq!(update.venue_order_id, Some(id.into()));
+        assert_eq!(update.client_order_id, local);
+        cached.apply(OrderEventAny::Updated(update)).unwrap();
+    }
+    let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = events.recv().await.unwrap() else {
+        panic!("Expected the available successor fill before the terminal report");
+    };
+    assert_eq!(fill.venue_order_id, NEW.into());
+    assert_eq!(fill.client_order_id, Some(local));
+    assert_eq!(fill.last_qty, Quantity::from(7));
+    assert_eq!(fill.last_px, Price::from("651"));
+    apply_recovered_fill(&mut cached, &fill);
+    if query {
+        assert_eq!(requests.recv().await.as_deref(), Some(OLD));
+        assert_eq!(requests.recv().await.as_deref(), Some(NEW));
+        client.query_order(query_order()).unwrap();
+    } else {
+        assert!(matches!(
+            events.recv().await,
+            Some(ExecutionEvent::Account(_))
+        ));
+    }
+    assert_eq!(requests.recv().await.as_deref(), Some(OLD));
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) =
+        events.recv().await.unwrap()
+    else {
+        panic!("Expected the predecessor fill and confirmed terminal report");
+    };
+    assert_eq!(report.venue_order_id, NEW.into());
+    assert_eq!(report.client_order_id, Some(local));
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+    assert_eq!(report.filled_qty, Quantity::from(10));
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].venue_order_id, OLD.into());
+    assert_eq!(fills[0].client_order_id, Some(local));
+    assert_eq!(fills[0].last_qty, Quantity::from(3));
+    assert_eq!(fills[0].last_px, Price::from("650"));
+    apply_recovered_fill(&mut cached, &fills[0]);
+    assert_eq!(cached.filled_qty(), Quantity::from(10));
+    assert_eq!(cached.venue_order_id(), Some(NEW.into()));
+    for (mut row, qty, px, ts) in [(old, "3", "650", first), (new, "7", "651", second)] {
+        row["status"] = json!("partially_filled");
+        socket.send(Message::text(json!({"stream":"trade_updates","data":{
+            "event":"partial_fill","order":row,"qty":qty,"price":px,"timestamp":ts.to_rfc3339()
+        }}).to_string())).await.unwrap();
+    }
+    stream_update(&mut socket, "REPLACE-BARRIER", false).await;
+    assert!(
+        matches!(events.recv().await.unwrap(), ExecutionEvent::Report(ExecutionReport::Order(report))
+        if report.venue_order_id.as_str() == "REPLACE-BARRIER")
+    );
+    assert!(requests.try_recv().is_err());
+    client.disconnect().await.unwrap();
+    server.abort();
+}
+
+fn apply_recovered_fill(order: &mut OrderAny, report: &FillReport) {
+    let instrument = equity_aapl().into();
+    let event = OrderFilledTestBuilder::new(order, &instrument)
+        .trade_id(report.trade_id)
+        .last_qty(report.last_qty)
+        .last_px(report.last_px)
+        .ts_event(report.ts_event)
+        .build();
+    let OrderEventAny::Filled(mut fill) = event else {
+        unreachable!()
+    };
+    fill.venue_order_id = report.venue_order_id;
+    fill.reconciliation = true;
+    order.apply(OrderEventAny::Filled(fill)).unwrap();
 }

@@ -30,7 +30,7 @@ mod reports;
 mod updates;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     future::Future,
     sync::{Arc, Mutex, MutexGuard},
@@ -66,12 +66,12 @@ use nautilus_model::{
     enums::{AccountType, AssetClass, OmsType, OrderStatus},
     events::OrderEventAny,
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
-    types::{AccountBalance, Currency, MarginBalance, Quantity},
+    types::{AccountBalance, Currency, MarginBalance},
 };
 use nautilus_network::{
     RECONNECTED,
@@ -759,26 +759,12 @@ impl ExecutionClient for AlpacaExecutionClient {
         let http = self.http.clone();
         let emitter = self.emitter.clone();
         let state = Arc::clone(&self.orders);
-        let cached = self
-            .core
-            .cache()
-            .order(&cmd.client_order_id)
-            .and_then(|order| {
-                let venue = order.venue_order_id()?;
-                (order.account_id() == Some(emitter.account_id())
-                    && order.instrument_id() == cmd.instrument_id)
-                    .then(|| {
-                        (
-                            venue,
-                            order.filled_qty(),
-                            order
-                                .trade_ids()
-                                .into_iter()
-                                .copied()
-                                .collect::<HashSet<_>>(),
-                        )
-                    })
-            });
+        if let Some(order) = self.core.cache().order(&cmd.client_order_id)
+            && order.account_id() == Some(emitter.account_id())
+            && order.instrument_id() == cmd.instrument_id
+        {
+            lock_state(&state)?.register(&order);
+        }
         self.spawn("query_order", async move {
             let Some(order) = lookup_order(
                 &http,
@@ -791,48 +777,16 @@ impl ExecutionClient for AlpacaExecutionClient {
             else {
                 return Ok(());
             };
-            let Some(report) = lock_state(&state)?.order_report(
-                &order,
-                emitter.account_id(),
-                Some(cmd.client_order_id),
-                now(),
-            )?
-            else {
-                return Ok(());
-            };
-
-            let (fills, complete) = match cached {
-                Some((venue, filled_qty, seen))
-                    if venue == report.venue_order_id
-                        && report.instrument_id == cmd.instrument_id
-                        && order.supports_fill_recovery()
-                        && report.filled_qty > filled_qty =>
-                {
-                    query_order_fills(&http, &report, filled_qty, seen).await?
-                }
-                _ => (Vec::new(), true),
-            };
-
-            let mut state = lock_state(&state)?;
-            let publish_status = complete && !state.is_superseded(report.venue_order_id);
-            if publish_status {
-                state.remember_advanced_instructions(&order)?;
-                state.confirm_replacement(&order, &emitter, None)?;
-                state.observe_cancel(&order)?;
-                state.remember_report_acceptance(&report);
+            let mut pending = reconnect_fills::PendingFills::query(cmd.client_order_id);
+            {
+                let mut state = lock_state(&state)?;
+                pending.apply(&mut state, &emitter, order, Vec::new())?;
             }
-            for fill in &fills {
-                state.remember_fill(fill);
+            if !pending.is_empty() {
+                pending.retry(&http, &state, &emitter, || true).await?;
             }
-            if !publish_status {
-                // Fills remain valid if the order status is incomplete or superseded.
-                for fill in fills {
-                    emitter.send_fill_report(fill);
-                }
-            } else if fills.is_empty() {
-                emitter.send_order_status_report(report);
-            } else {
-                emitter.send_order_with_fills(report, fills);
+            if !pending.is_empty() {
+                return Err(pending.incomplete());
             }
             Ok(())
         })
@@ -1715,7 +1669,14 @@ impl StreamTask {
             return Ok(None);
         }
         let result = if let Some(deadline) = pending_fills.deadline {
-            match tokio::time::timeout_at(deadline, self.retry_fills(epoch, pending_fills)).await {
+            match tokio::time::timeout_at(
+                deadline,
+                pending_fills.retry(&self.http, &self.state, &self.emitter, || {
+                    self.session.is_current(epoch)
+                }),
+            )
+            .await
+            {
                 Ok(result) => result,
                 Err(_) => Err(pending_fills
                     .incomplete()
@@ -1800,28 +1761,43 @@ impl StreamTask {
         if !snapshot.complete {
             return Ok(false);
         }
+        reconnect_fills::bind_snapshot_replacements(&snapshot.orders, &mut state, &self.emitter)?;
+
         let mut fills_by_order: HashMap<_, Vec<_>> = HashMap::new();
         for (activity, order) in snapshot.simple_fills() {
             let venue_id = order.venue_id()?;
-            let fill =
-                activity.to_report(self.emitter.account_id(), state.client_for(venue_id), now())?;
-            fills_by_order.entry(venue_id).or_default().push(fill);
+            let client_id = state.client_for(venue_id);
+            let fill = activity.to_report(self.emitter.account_id(), client_id, now())?;
+            let target = if state.is_superseded(venue_id) {
+                client_id
+                    .and_then(|id| state.venue_for(id))
+                    .unwrap_or(venue_id)
+            } else {
+                venue_id
+            };
+            fills_by_order.entry(target).or_default().push(fill);
         }
 
-        for order in snapshot
+        let mut predecessors = BTreeMap::new();
+        for (id, order) in snapshot
             .orders
-            .into_values()
-            .filter(|order| order.supported() && order.replaced_by.is_none())
+            .into_iter()
+            .filter(|(_, order)| order.supported())
         {
-            let fills = fills_by_order
-                .remove(&order.venue_id()?)
-                .unwrap_or_default();
-            pending_fills.apply(&mut state, &self.emitter, order, fills)?;
+            if order.replaced_by.is_some() {
+                predecessors.insert(id, order);
+            } else {
+                let fills = fills_by_order
+                    .remove(&order.venue_id()?)
+                    .unwrap_or_default();
+                pending_fills.apply(&mut state, &self.emitter, order, fills)?;
+            }
         }
         for fill in fills_by_order.into_values().flatten() {
             state.remember_fill(&fill);
             self.emitter.send_fill_report(fill);
         }
+        pending_fills.set_predecessors(predecessors);
 
         self.accounts.publish(ticket, account, &self.emitter)?;
         Ok(true)
@@ -1847,38 +1823,13 @@ fn retryable_recovery_error(error: &anyhow::Error) -> bool {
         .is_some_and(|e| matches!(e.status, 408 | 429 | 500..=599))
 }
 
-async fn query_order_fills(
-    http: &AlpacaHttpClient,
-    report: &OrderStatusReport,
-    filled_qty: Quantity,
-    seen: HashSet<TradeId>,
-) -> anyhow::Result<(Vec<FillReport>, bool)> {
-    let mut fills = order_fills(http, report).await?;
-    let covered =
-        reconnect_fills::accounted_qty(report, filled_qty.as_decimal(), &seen, &mut fills);
-    let complete = covered >= report.filled_qty.as_decimal();
-    if !complete {
-        log::warn!(
-            "Alpaca order {} reports {} filled but only {covered} is accounted for",
-            report.venue_order_id,
-            report.filled_qty
-        );
-    }
-    Ok((fills, complete))
-}
-
 async fn order_fills(
     http: &AlpacaHttpClient,
     report: &OrderStatusReport,
+    venue: VenueOrderId,
 ) -> anyhow::Result<Vec<FillReport>> {
-    let activities = matching_fills(
-        http,
-        Some(report.instrument_id),
-        Some(report.venue_order_id),
-        None,
-        None,
-    )
-    .await?;
+    let activities =
+        matching_fills(http, Some(report.instrument_id), Some(venue), None, None).await?;
     activities
         .into_iter()
         .map(|activity| {

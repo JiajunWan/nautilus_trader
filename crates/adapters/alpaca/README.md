@@ -298,6 +298,11 @@ After confirmation, a delayed REST snapshot of the previous ID cannot change
 the working order or its command target. Fills on a previous ID retain that
 ID and reconcile against the same strategy order.
 
+A LiveNode with an Alpaca execution client requires the default
+`submission_recovery_policy = RetainUnresolved`. The builder rejects
+`ResolveLocally` because a timed-out modification can leave a working broker
+order under a new UUID. The execution policy applies to every client on the node.
+
 | Working order | Editable fields |
 |---------------|-----------------|
 | Market, including MOO and MOC | Total quantity |
@@ -483,12 +488,14 @@ The execution client reauthenticates the private stream and catches up on order
 updates and fills after a reconnect. If a fill references an order not yet visible
 in REST, or a recovery read encounters a transient HTTP or transport error,
 the client retries with capped exponential backoff from the original lookback.
-If a tracked standalone order with an unchanged broker ID reports more filled
-quantity than its confirmed executions, recovery publishes available fills and
-waits to apply the order status. It retries the fill query by broker order ID
-within a 30-second budget. A matching stream fill can also complete coverage.
-If evidence is still missing at the deadline, the session reports a recovery
-failure with the outstanding order and quantity.
+If a tracked standalone order or confirmed replacement reports more filled
+quantity than its known executions, recovery publishes available fills and
+waits to apply the order status. It uses the cumulative filled quantities on
+successive replacement rows to determine how much executed under each UUID.
+Only UUIDs with missing fills are queried. It retries within a 30-second
+budget, and a matching stream fill can also complete coverage. If evidence
+is still missing at the deadline, the session reports the outstanding order
+IDs and quantities.
 It processes private-stream updates between attempts and permits new submissions
 and modifications once reconciliation completes on the current connection.
 WebSocket and REST fills share a trade
@@ -510,10 +517,9 @@ If a known group's child cannot be identified, the child query returns an error.
 The account snapshot returns confirmed orders and fills and marks its coverage incomplete.
 
 An ambiguous cancel response leaves the order outcome to venue evidence. When an
-in-flight order query finds a higher filled quantity on a known standalone order,
-the adapter reads fills for that broker order ID and reports them with the status.
-If the fill history is still incomplete, it reports the available fills and leaves
-the order status for a subsequent update or query.
+in-flight order query finds a fill gap on a tracked order, it uses the same
+quantity check as reconnect recovery. It publishes available fills and leaves
+an incomplete status for a subsequent update or query.
 
 During bounded startup reconciliation, the adapter checks newly submitted, standalone
 equity and single-leg option orders against the distinct fills returned for each broker

@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 
 use anyhow::{Context, ensure};
 use jiff::Timestamp;
@@ -360,7 +360,9 @@ impl BrokerOrder {
     }
 
     pub(super) fn supports_fill_recovery(&self) -> bool {
-        self.is_simple() && self.replaces.is_none() && self.replaced_by.is_none()
+        self.is_simple()
+            && self.replaced_by.is_none()
+            && (self.replaces.is_none() || self.confirmed_predecessor().is_some())
     }
 
     pub(super) fn supported(&self) -> bool {
@@ -873,10 +875,12 @@ pub(super) async fn order(
     else {
         return Ok(None);
     };
+    let mut seen = HashSet::new();
     while let Some(replacement) = &order.replaced_by {
         ensure!(
-            replacement != &order.id,
-            "Alpaca order replacement points to itself"
+            seen.insert(order.venue_id()?),
+            "Cycle in Alpaca order replacements for {}",
+            order.id
         );
         order = exact_order(http, VenueOrderId::new_checked(replacement)?).await?;
     }

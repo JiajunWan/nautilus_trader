@@ -128,6 +128,10 @@ impl ExecutionClientFactory for AlpacaExecutionClientFactory {
         Ok(Box::new(AlpacaExecutionClient::new(core, config)?))
     }
 
+    fn requires_order_retention_on_command_timeout(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         ALPACA_NAME
     }

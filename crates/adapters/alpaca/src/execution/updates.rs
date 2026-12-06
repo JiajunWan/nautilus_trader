@@ -121,6 +121,13 @@ struct TrackedOrder {
     last_update: UnixNanos,
     fills: HashSet<TradeId>,
     filled_qty: Decimal,
+    filled_by_venue: HashMap<VenueOrderId, Decimal>,
+}
+
+pub(super) struct FillEvidence<'a> {
+    pub(super) total: Decimal,
+    pub(super) seen: &'a HashSet<TradeId>,
+    pub(super) by_venue: &'a HashMap<VenueOrderId, Decimal>,
 }
 
 #[derive(Debug, Default)]
@@ -164,8 +171,10 @@ impl TrackedOrder {
         if !self.fills.insert(trade_id) {
             return false;
         }
+        let quantity = quantity.as_decimal();
+        self.filled_qty += quantity;
+        *self.filled_by_venue.entry(venue_id).or_default() += quantity;
         if self.active_venue_id.is_none_or(|active| active == venue_id) {
-            self.filled_qty += quantity.as_decimal();
             self.last_update = self.last_update.max(ts_event);
         }
         true
@@ -280,15 +289,15 @@ impl OrderState {
         let Some(venue_id) = order.venue_order_id() else {
             return;
         };
-        if event.venue_order_id() != Some(venue_id)
-            || self.client_for(venue_id) != Some(id)
-            || !can_compact(order)
-        {
+        if self.client_for(venue_id) != Some(id) || !can_compact(order) {
             return;
         }
 
         // Runtime reconciliation binds the UUID before applying acceptance to the cache
-        if matches!(event, OrderEventAny::Accepted(_)) && order.is_open() {
+        if matches!(event, OrderEventAny::Accepted(_))
+            && event.venue_order_id() == Some(venue_id)
+            && order.is_open()
+        {
             self.register(order);
             return;
         }
@@ -298,7 +307,14 @@ impl OrderState {
             && tracked.active_venue_id == Some(venue_id)
         {
             if let OrderEventAny::Filled(fill) = event {
-                tracked.record_fill(fill.trade_id, venue_id, fill.last_qty, fill.ts_event);
+                tracked.record_fill(
+                    fill.trade_id,
+                    fill.venue_order_id,
+                    fill.last_qty,
+                    fill.ts_event,
+                );
+            } else if event.venue_order_id() != Some(venue_id) {
+                return;
             }
             if !tracked.status.is_closed() {
                 tracked.set_status(order.status(), &mut self.active);
@@ -348,6 +364,20 @@ impl OrderState {
             if option_spread::is_spread(order.instrument_id()) {
                 self.combos.insert(client_id);
             }
+            let mut filled_by_venue = HashMap::new();
+            for event in order.events() {
+                match event {
+                    OrderEventAny::Filled(fill) => {
+                        *filled_by_venue.entry(fill.venue_order_id).or_default() +=
+                            fill.last_qty.as_decimal();
+                    }
+                    OrderEventAny::FillVoided(voided) => {
+                        *filled_by_venue.entry(voided.venue_order_id).or_default() -=
+                            voided.voided_qty.as_decimal();
+                    }
+                    _ => {}
+                }
+            }
             entry.insert(TrackedOrder {
                 status: order.status(),
                 accepted: order.ts_accepted().is_some(),
@@ -355,6 +385,7 @@ impl OrderState {
                 last_update: order.ts_last(),
                 fills,
                 filled_qty: order.filled_qty().as_decimal(),
+                filled_by_venue,
                 order: order.clone(),
             });
         }
@@ -535,6 +566,16 @@ impl OrderState {
         let Some(predecessor) = order.confirmed_predecessor() else {
             return Ok(());
         };
+        self.bind_replacement(order, predecessor, emitter, stream_time)
+    }
+
+    pub(super) fn bind_replacement(
+        &mut self,
+        order: &BrokerOrder,
+        predecessor: &str,
+        emitter: &ExecutionEventEmitter,
+        stream_time: Option<UnixNanos>,
+    ) -> anyhow::Result<()> {
         if !(order.supported() || order.is_combo()) {
             return Ok(());
         }
@@ -559,6 +600,11 @@ impl OrderState {
             super::now(),
             combo.map(Into::into),
         )?;
+        ensure!(
+            report.instrument_id == tracked.order.instrument_id()
+                && report.order_side == Some(tracked.order.order_side()),
+            "Alpaca replacement {venue_id} does not match order {client_id}",
+        );
         tracked.set_venue_id(venue_id, &mut self.active);
         self.venue_client_ids.insert(venue_id, client_id);
         emitter.emit_order_updated(
@@ -794,6 +840,18 @@ impl OrderState {
         }
     }
 
+    pub(super) fn has_fill(&self, fill: &FillReport) -> bool {
+        fill.client_order_id.is_some_and(|id| {
+            self.tracked
+                .get(&id)
+                .is_some_and(|order| order.fills.contains(&fill.trade_id))
+                || self
+                    .terminal
+                    .get(&id)
+                    .is_some_and(|order| order.fills.contains(&fill.trade_id))
+        })
+    }
+
     pub(super) fn remember_fill(&mut self, fill: &FillReport) {
         if let Some(client_id) = fill.client_order_id {
             if let Some(tracked) = self.tracked.get_mut(&client_id) {
@@ -804,16 +862,18 @@ impl OrderState {
         }
     }
 
-    pub(super) fn fill_evidence(
-        &self,
-        report: &OrderStatusReport,
-    ) -> Option<(Decimal, &HashSet<TradeId>)> {
+    pub(super) fn fill_evidence(&self, report: &OrderStatusReport) -> Option<FillEvidence<'_>> {
         let tracked = self.tracked.get(&report.client_order_id?)?;
         (!tracked.status.is_closed()
-            && tracked.active_venue_id == Some(report.venue_order_id)
+            && tracked.active_venue_id.is_some()
             && tracked.order.instrument_id() == report.instrument_id
+            && tracked.order.order_side() == report.order_side?
             && can_compact(&tracked.order))
-        .then_some((tracked.filled_qty, &tracked.fills))
+        .then_some(FillEvidence {
+            total: tracked.filled_qty,
+            seen: &tracked.fills,
+            by_venue: &tracked.filled_by_venue,
+        })
     }
 
     pub(super) fn begin_group(
@@ -1092,7 +1152,8 @@ impl OrderState {
             .is_some_and(|active| active != venue_id)
         {
             if let Some(fill) = fill
-                && tracked.fills.insert(fill.trade_id)
+                && self.active.superseded.contains(&venue_id)
+                && tracked.remember_fill(&fill)
             {
                 emitter.send_fill_report(fill);
             }
@@ -1113,6 +1174,9 @@ impl OrderState {
             tracked.set_venue_id(venue_id, &mut self.active);
         }
 
+        let fills_complete = |tracked: &TrackedOrder| {
+            update.order.replaces.is_none() || tracked.filled_qty >= update.order.filled_qty
+        };
         match update.event.as_str() {
             "fill" | "partial_fill" => {
                 let fill = fill.context("Missing Alpaca fill report")?;
@@ -1129,7 +1193,7 @@ impl OrderState {
                         LiquiditySide::NoLiquiditySide,
                         ts_event,
                     );
-                    let status = if update.event == "fill" {
+                    let status = if update.event == "fill" && fills_complete(tracked) {
                         OrderStatus::Filled
                     } else {
                         OrderStatus::PartiallyFilled
@@ -1137,11 +1201,11 @@ impl OrderState {
                     tracked.set_status(status, &mut self.active);
                 }
             }
-            "canceled" if update.order.replaced_by.is_none() => {
+            "canceled" if update.order.replaced_by.is_none() && fills_complete(tracked) => {
                 emitter.emit_order_canceled(&tracked.order, Some(venue_id), ts_event);
                 tracked.set_status(OrderStatus::Canceled, &mut self.active);
             }
-            "expired" => {
+            "expired" if fills_complete(tracked) => {
                 emitter.emit_order_expired(&tracked.order, Some(venue_id), ts_event);
                 tracked.set_status(OrderStatus::Expired, &mut self.active);
             }
