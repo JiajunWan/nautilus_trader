@@ -51,6 +51,7 @@ use nautilus_common::{
             ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
         },
     },
+    msgbus::{self, TypedHandler},
 };
 use nautilus_core::{
     DurationNanos, Params, UUID4, UnixNanos, string::secret::SecretString,
@@ -63,6 +64,7 @@ use nautilus_model::{
     accounts::AccountAny,
     data::{CustomData, ensure_custom_data_json_registered},
     enums::{AccountType, AssetClass, OmsType},
+    events::OrderEventAny,
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
     },
@@ -112,6 +114,15 @@ use crate::{
 };
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const ORDER_EVENTS_PATTERN: &str = "events.order.*";
+
+struct OrderEventSubscription(TypedHandler<OrderEventAny>);
+
+impl Drop for OrderEventSubscription {
+    fn drop(&mut self) {
+        msgbus::unsubscribe_order_events(ORDER_EVENTS_PATTERN.into(), &self.0);
+    }
+}
 
 /// Native Alpaca execution client.
 pub struct AlpacaExecutionClient {
@@ -124,6 +135,7 @@ pub struct AlpacaExecutionClient {
     emitter: ExecutionEventEmitter,
     session: Option<Arc<Session>>,
     orders: Arc<Mutex<OrderState>>,
+    order_event_subscription: Option<OrderEventSubscription>,
     cancel_wait: Duration,
     accounts: Arc<AccountSnapshots>,
     tasks: TaskGroup,
@@ -181,11 +193,56 @@ impl AlpacaExecutionClient {
             emitter,
             session: None,
             orders: Arc::new(Mutex::new(OrderState::default())),
+            order_event_subscription: None,
             cancel_wait: Duration::from_secs(config.http_timeout_secs),
             accounts: Arc::new(AccountSnapshots::default()),
             tasks: TaskGroup::new(),
             fee_sync: config.fee_sync.clone(),
         })
+    }
+
+    fn subscribe_reconciled_orders(&mut self) {
+        if self.order_event_subscription.is_some() {
+            return;
+        }
+
+        let core = self.core.clone();
+        let state = Arc::clone(&self.orders);
+        let handler = TypedHandler::from(move |event: &OrderEventAny| {
+            let reconciled = match event {
+                OrderEventAny::Accepted(event) => event.reconciliation,
+                OrderEventAny::Filled(event) => event.reconciliation,
+                OrderEventAny::Canceled(event) => event.reconciliation,
+                OrderEventAny::Expired(event) => event.reconciliation,
+                OrderEventAny::Rejected(event) => event.reconciliation,
+                _ => return,
+            };
+            if !reconciled || event.account_id() != Some(core.account_id) {
+                return;
+            }
+
+            let id = event.client_order_id();
+            let cache = core.cache();
+            if cache.client_id(&id) != Some(&core.client_id) {
+                return;
+            }
+            let Some(order) = cache.order_ref(&id) else {
+                return;
+            };
+            if !matches!(
+                order.events_ref().first(),
+                Some(OrderEventAny::Initialized(init)) if init.reconciliation
+            ) {
+                return;
+            }
+
+            match lock_state(&state) {
+                Ok(mut state) => state.observe_reconciled_order(&order, event),
+                Err(e) => log::error!("Tracking reconciled Alpaca order {id}: {e:#}"),
+            }
+        });
+        msgbus::subscribe_order_events(ORDER_EVENTS_PATTERN.into(), handler.clone(), Some(10));
+        self.order_event_subscription = Some(OrderEventSubscription(handler));
     }
 
     fn register_recovered_order(
@@ -459,6 +516,7 @@ impl AlpacaExecutionClient {
     fn begin_shutdown(&mut self) -> anyhow::Result<()> {
         self.core.set_disconnected();
         self.session = None;
+        self.order_event_subscription.take();
         if self.tasks.is_open() {
             self.tasks.begin_shutdown();
             self.accounts.invalidate();
@@ -617,6 +675,7 @@ impl ExecutionClient for AlpacaExecutionClient {
             accounts: Arc::clone(&self.accounts),
         });
         let (settlement_tx, settlement_rx) = watch::channel(epoch);
+        self.subscribe_reconciled_orders();
         if let Err(error) = self.tasks.spawn_named(
             "trade_updates",
             Arc::clone(&task).run(
@@ -626,6 +685,7 @@ impl ExecutionClient for AlpacaExecutionClient {
                 self.tasks.cancellation_token(),
             ),
         ) {
+            self.order_event_subscription.take();
             session.socket.disconnect().await;
             return Err(error.into());
         }

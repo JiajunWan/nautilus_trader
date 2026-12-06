@@ -1338,15 +1338,23 @@ async fn configured_fee_sync_publishes_upserts_and_empty_polls_on_the_node_bus()
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkingOrderImport {
+    Startup,
+    PendingCancel,
+    PendingCancelWithFill,
+}
+
 #[rstest]
-#[case::external_stock("AAPL", "us_equity", StrategyId::external(), OrderStatus::Canceled, &[], true)]
+#[case::external_stock("AAPL", "us_equity", StrategyId::external(), OrderStatus::Canceled, &[], true, WorkingOrderImport::Startup)]
 #[case::claimed_option(
     "SPY261218C00650000",
     "us_option",
     StrategyId::from("CLAIM-001"),
     OrderStatus::Expired,
     &[],
-    true
+    true,
+    WorkingOrderImport::Startup
 )]
 #[case::claimed_option_transient_definition_failure(
     "SPY261218C00650000",
@@ -1354,7 +1362,8 @@ async fn configured_fee_sync_publishes_upserts_and_empty_polls_on_the_node_bus()
     StrategyId::from("CLAIM-001"),
     OrderStatus::Expired,
     &[StatusCode::SERVICE_UNAVAILABLE],
-    true
+    true,
+    WorkingOrderImport::Startup
 )]
 #[case::claimed_option_persistent_definition_failure(
     "SPY261218C00650000",
@@ -1362,7 +1371,8 @@ async fn configured_fee_sync_publishes_upserts_and_empty_polls_on_the_node_bus()
     StrategyId::from("CLAIM-001"),
     OrderStatus::Expired,
     &[StatusCode::SERVICE_UNAVAILABLE; 2],
-    false
+    false,
+    WorkingOrderImport::Startup
 )]
 #[case::claimed_option_unknown_definition(
     "SPY261218C00650000",
@@ -1370,7 +1380,26 @@ async fn configured_fee_sync_publishes_upserts_and_empty_polls_on_the_node_bus()
     StrategyId::from("CLAIM-001"),
     OrderStatus::Expired,
     &[StatusCode::NOT_FOUND],
-    false
+    false,
+    WorkingOrderImport::Startup
+)]
+#[case::external_stock_pending_cancel(
+    "AAPL",
+    "us_equity",
+    StrategyId::external(),
+    OrderStatus::Canceled,
+    &[],
+    true,
+    WorkingOrderImport::PendingCancel
+)]
+#[case::claimed_option_pending_cancel_with_fill(
+    "SPY261218C00650000",
+    "us_option",
+    StrategyId::from("CLAIM-001"),
+    OrderStatus::Canceled,
+    &[],
+    true,
+    WorkingOrderImport::PendingCancelWithFill
 )]
 #[tokio::test]
 async fn reconnect_recovers_imported_working_order(
@@ -1380,6 +1409,7 @@ async fn reconnect_recovers_imported_working_order(
     #[case] terminal: OrderStatus,
     #[case] definition_failures: &'static [StatusCode],
     #[case] should_recover: bool,
+    #[case] import: WorkingOrderImport,
 ) {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1401,13 +1431,17 @@ async fn reconnect_recovers_imported_working_order(
     let submitted = get_atomic_clock_realtime()
         .get_time_ns()
         .saturating_sub(DurationNanos::from_secs(600));
+    let from_stream = import != WorkingOrderImport::Startup;
+    let with_fill = import == WorkingOrderImport::PendingCancelWithFill;
+    let filled_qty = Quantity::from(u32::from(with_fill));
     let row = json!({
         "id":uuid.as_str(), "client_order_id":id.as_str(), "symbol":symbol,
         "asset_class":asset_class, "type":"limit",
-        "side":"buy", "time_in_force":"gtc", "qty":"1", "limit_price":"1.00",
+        "side":"buy", "time_in_force":"gtc", "qty":if with_fill { "2" } else { "1" }, "limit_price":"1.00",
         "status":"new", "filled_qty":"0", "created_at":submitted.to_rfc3339()
     });
     let working = row.clone();
+    let stream_order = row.clone();
     let app = Router::new()
         .route("/v2/account", get(move || {
             let cash = 10_000 + account_generation.load(Ordering::SeqCst);
@@ -1438,7 +1472,7 @@ async fn reconnect_recovers_imported_working_order(
         }))
         .route("/v2/orders", get(move |Query(q): Query<HashMap<String, String>>| {
             let rows = match q["status"].as_str() {
-                "open" if list_generation.load(Ordering::SeqCst) == 0 => json!([working]),
+                "open" if !from_stream && list_generation.load(Ordering::SeqCst) == 0 => json!([working]),
                 "open" => json!([]),
                 "all" if q.contains_key("after") => json!([]),
                 _ => panic!("Unexpected unbounded order history query: {q:?}"),
@@ -1450,6 +1484,10 @@ async fn reconnect_recovers_imported_working_order(
             let mut row = row.clone();
             row["status"] = json!(terminal.to_string().to_lowercase());
             row["updated_at"] = json!(get_atomic_clock_realtime().get_time_ns().to_rfc3339());
+            if with_fill {
+                row["filled_qty"] = json!("1");
+                row["filled_avg_price"] = json!("1.00");
+            }
             async move { Json(row) }
         }));
     let server = tokio::spawn(axum::serve(http, app).into_future());
@@ -1474,6 +1512,20 @@ async fn reconnect_recovers_imported_working_order(
     }
     let handle = node.handle();
     let cache = node.kernel().cache();
+    if from_stream {
+        let definition = if asset_class == "us_option" {
+            let mut option = nautilus_model::instruments::stubs::option_contract_appl();
+            option.id = instrument;
+            option.raw_symbol = instrument.symbol;
+            InstrumentAny::OptionContract(option)
+        } else {
+            InstrumentAny::Equity(nautilus_model::instruments::Equity {
+                id: instrument,
+                ..equity_aapl()
+            })
+        };
+        cache.borrow_mut().add_instrument(definition).unwrap();
+    }
     assert!(cache.borrow().order(&id).is_none());
     let broker = async {
         let mut socket = accept_private(&ws).await;
@@ -1483,12 +1535,61 @@ async fn reconnect_recovers_imported_working_order(
         while !handle.is_running() {
             tokio::task::yield_now().await;
         }
+        if from_stream {
+            assert!(cache.borrow().order(&id).is_none());
+            let timestamp = get_atomic_clock_realtime().get_time_ns().to_rfc3339();
+            let mut order = stream_order;
+            order["status"] = json!("pending_cancel");
+            order["updated_at"] = json!(timestamp);
+            let pending = json!({"stream":"trade_updates","data":{
+                "event":"pending_cancel", "timestamp":timestamp, "order":order
+            }});
+            socket
+                .send(Message::text(pending.to_string()))
+                .await
+                .unwrap();
+            socket
+                .send(Message::text(pending.to_string()))
+                .await
+                .unwrap();
+            if with_fill {
+                order["status"] = json!("partially_filled");
+                order["filled_qty"] = json!("1");
+                let fill = json!({"stream":"trade_updates","data":{
+                    "event":"partial_fill", "timestamp":timestamp, "order":order,
+                    "qty":"1", "price":"1.00"
+                }});
+                socket.send(Message::text(fill.to_string())).await.unwrap();
+                socket.send(Message::text(fill.to_string())).await.unwrap();
+            }
+        }
+        let working_status = if with_fill {
+            OrderStatus::PartiallyFilled
+        } else {
+            OrderStatus::Accepted
+        };
+        while !cache
+            .borrow()
+            .order(&id)
+            .is_some_and(|order| order.status() == working_status)
+        {
+            tokio::task::yield_now().await;
+        }
         {
             let cache = cache.borrow();
             let order = cache.order(&id).unwrap();
-            assert_eq!(order.status(), OrderStatus::Accepted);
+            assert_eq!(order.account_id(), Some(account));
             assert_eq!(order.strategy_id(), owner);
             assert_eq!(order.venue_order_id(), Some(uuid));
+            assert_eq!(order.filled_qty(), filled_qty);
+            assert_eq!(
+                order
+                    .events()
+                    .iter()
+                    .filter(|event| matches!(event, OrderEventAny::Accepted(_)))
+                    .count(),
+                1
+            );
         }
         assert!(probed.try_recv().is_err());
         for round in 1..=2 {
@@ -1510,8 +1611,8 @@ async fn reconnect_recovers_imported_working_order(
             assert_eq!(order.status(), terminal);
             assert_eq!(order.venue_order_id(), Some(uuid));
             assert_eq!(order.strategy_id(), owner);
-            assert!(order.trade_ids().is_empty());
-            assert!(order.filled_qty().is_zero());
+            assert_eq!(order.trade_ids().len(), usize::from(with_fill));
+            assert_eq!(order.filled_qty(), filled_qty);
             if round == 1 {
                 assert_eq!(probed.try_recv().unwrap(), uuid.as_str());
             }
@@ -1534,7 +1635,7 @@ async fn reconnect_recovers_imported_working_order(
         assert!(cache.borrow().order(&id).is_none());
         assert!(probed.try_recv().is_err());
     }
-    if asset_class == "us_option" {
+    if asset_class == "us_option" && !from_stream {
         assert_eq!(
             definition_reads.load(Ordering::SeqCst),
             definition_failures.len() + usize::from(should_recover)

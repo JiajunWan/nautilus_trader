@@ -490,7 +490,10 @@ external order. To claim external orders at startup, configure
 the list from the `Strategy::external_order_instrument_ids` hook. Set
 `filter_unclaimed_external_orders` to omit orders without a strategy claim.
 After import, a working equity or single-leg option order is tracked under its
-assigned owner and current broker UUID. On private-stream reconnect, the adapter
+assigned owner and current broker UUID. This includes standalone orders first
+seen on the private stream as `pending_cancel`. The engine accepts the external
+order for tracking and waits for confirmed executions and the cancellation outcome.
+On private-stream reconnect, the adapter
 queries that UUID when the recent order list misses it. This recovers zero-fill
 cancellations and expiries of orders submitted before the reconnect window.
 A confirmed terminal order drops out of subsequent probes.

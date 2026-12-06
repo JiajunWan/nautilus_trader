@@ -28,7 +28,7 @@ use nautilus_model::{
     identifiers::{AccountId, ClientOrderId, InstrumentId, OrderListId, TradeId, VenueOrderId},
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport},
-    types::{Currency, Money, Price},
+    types::{Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -146,14 +146,20 @@ fn can_compact(order: &OrderAny) -> bool {
 
 impl TrackedOrder {
     fn remember_fill(&mut self, fill: &FillReport) -> bool {
-        if !self.fills.insert(fill.trade_id) {
+        self.record_fill(fill.trade_id, fill.venue_order_id, fill.last_qty)
+    }
+
+    fn record_fill(
+        &mut self,
+        trade_id: TradeId,
+        venue_id: VenueOrderId,
+        quantity: Quantity,
+    ) -> bool {
+        if !self.fills.insert(trade_id) {
             return false;
         }
-        if self
-            .active_venue_id
-            .is_none_or(|venue| venue == fill.venue_order_id)
-        {
-            self.filled_qty += fill.last_qty.as_decimal();
+        if self.active_venue_id.is_none_or(|active| active == venue_id) {
+            self.filled_qty += quantity.as_decimal();
         }
         true
     }
@@ -242,6 +248,42 @@ impl OrderState {
 
     pub(super) fn register(&mut self, order: &OrderAny) {
         self.register_cached(order, can_compact(order));
+    }
+
+    pub(super) fn observe_reconciled_order(&mut self, order: &OrderAny, event: &OrderEventAny) {
+        let id = order.client_order_id();
+        let Some(venue_id) = order.venue_order_id() else {
+            return;
+        };
+        if event.venue_order_id() != Some(venue_id)
+            || self.client_for(venue_id) != Some(id)
+            || !can_compact(order)
+        {
+            return;
+        }
+
+        // Runtime reconciliation binds the UUID before applying acceptance to the cache
+        if matches!(event, OrderEventAny::Accepted(_)) && order.is_open() {
+            self.register(order);
+            return;
+        }
+
+        // Reports queued before registration can still apply fills or close the order
+        if let Some(tracked) = self.tracked.get_mut(&id)
+            && tracked.active_venue_id == Some(venue_id)
+        {
+            if let OrderEventAny::Filled(fill) = event {
+                tracked.record_fill(fill.trade_id, venue_id, fill.last_qty);
+            }
+            if !tracked.status.is_closed() {
+                tracked.set_status(order.status(), &mut self.active);
+            }
+            self.compact_terminal(id);
+        } else if let OrderEventAny::Filled(fill) = event
+            && let Some(terminal) = self.terminal.get_mut(&id)
+        {
+            terminal.fills.insert(fill.trade_id);
+        }
     }
 
     fn register_cached(&mut self, order: &OrderAny, compact_closed: bool) {
@@ -988,8 +1030,9 @@ impl OrderState {
             }
             if matches!(
                 update.event.as_str(),
-                "pending_new" | "pending_cancel" | "pending_replace" | "replaced"
-            ) {
+                "pending_new" | "pending_replace" | "replaced"
+            ) || (update.event == "pending_cancel" && !update.order.supports_fill_recovery())
+            {
                 return Ok(());
             }
             let report = update.order.to_report(
