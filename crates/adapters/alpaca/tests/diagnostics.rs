@@ -73,6 +73,12 @@ async fn private_diagnostics_and_strategy_rejections() {
     let output = LOGS.0.lock().unwrap().join("\n");
     assert!(output.contains("Unexpected Alpaca private WebSocket control message"));
     assert!(output.contains("Invalid Alpaca private WebSocket frame"));
+    assert!(output.contains(
+        "Alpaca submit_order failed: Alpaca HTTP 403: insufficient buying power (<redacted> <redacted>)"
+    ));
+    assert!(output.contains(
+        "Alpaca submit_order failed: Alpaca HTTP 422: invalid limit price (<redacted> <redacted>)"
+    ));
     assert!(!output.contains("canary"), "{output}");
 }
 
@@ -120,6 +126,16 @@ async fn exercise_private_client() {
                         StatusCode::UNPROCESSABLE_ENTITY,
                         42_210_000,
                         "invalid limit price",
+                    ),
+                    "POWER-REFLECTED" => (
+                        StatusCode::FORBIDDEN,
+                        40_310_000,
+                        "insufficient buying power (canary-key canary-secret)",
+                    ),
+                    "PRICE-REFLECTED" => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        42_210_000,
+                        "invalid limit price (canary-key canary-secret)",
                     ),
                     _ => unreachable!(),
                 };
@@ -205,6 +221,14 @@ async fn exercise_private_client() {
         ("POWER", "insufficient buying power"),
         ("QTY", "insufficient qty available"),
         ("PRICE", "invalid limit price"),
+        (
+            "POWER-REFLECTED",
+            "insufficient buying power (<redacted> <redacted>)",
+        ),
+        (
+            "PRICE-REFLECTED",
+            "invalid limit price (<redacted> <redacted>)",
+        ),
     ] {
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(InstrumentId::from("SPY.ALPACA"))

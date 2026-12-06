@@ -14,13 +14,14 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     fmt,
+    sync::Arc,
 };
 
-use anyhow::Context;
 use jiff::Timestamp;
-use nautilus_core::string::secret::SecretString;
+use nautilus_core::string::secret::{REDACTED, SecretString};
 use nautilus_network::http::{HttpClient, HttpRedirectPolicy, HttpResponse, Method};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -91,6 +92,7 @@ struct ErrorResponse {
 pub(crate) struct AlpacaHttpClient {
     client: HttpClient,
     base_url: String,
+    credentials: Arc<AlpacaCredentials>,
 }
 
 impl fmt::Debug for AlpacaHttpClient {
@@ -153,6 +155,7 @@ impl AlpacaHttpClient {
         Ok(Self {
             client,
             base_url: base_url.trim_end_matches('/').to_owned(),
+            credentials: Arc::new(credentials.clone()),
         })
     }
 
@@ -173,7 +176,7 @@ impl AlpacaHttpClient {
                 None,
             )
             .await?;
-        Self::decode(response, &Method::GET)
+        self.decode(response, &Method::GET)
     }
 
     pub(crate) async fn post<T: DeserializeOwned, B: Serialize>(
@@ -197,7 +200,7 @@ impl AlpacaHttpClient {
             .client
             .delete(self.url(path), None, None, None, None)
             .await?;
-        Self::check_status(response, &Method::DELETE)?;
+        self.check_status(response, &Method::DELETE)?;
         Ok(())
     }
 
@@ -220,14 +223,18 @@ impl AlpacaHttpClient {
                 None,
             )
             .await?;
-        Self::decode(response, method)
+        self.decode(response, method)
     }
 
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
     }
 
-    fn check_status(response: HttpResponse, method: &Method) -> anyhow::Result<HttpResponse> {
+    fn check_status(
+        &self,
+        response: HttpResponse,
+        method: &Method,
+    ) -> anyhow::Result<HttpResponse> {
         if response.status.is_success() {
             return Ok(response);
         }
@@ -245,13 +252,23 @@ impl AlpacaHttpClient {
         let code = details.as_ref().and_then(|error| error.code);
         // Alpaca also uses 403 for order risk checks (e.g. buying power and available quantity).
         let order_refusal = method != Method::GET && code == Some(40_310_000);
-        let message = match status {
+        let mut message = match status {
             401 | 407 => with_broker_code("authentication rejected", code),
             403 if !order_refusal => with_broker_code("access forbidden", code),
             _ => details
                 .and_then(|error| error.message)
                 .unwrap_or_else(|| with_broker_code(&format!("HTTP {status}"), code)),
         };
+
+        // Prefer the longer value when one credential contains the other.
+        let mut values = [self.credentials.key(), self.credentials.secret()];
+        values.sort_unstable_by_key(|value| Reverse(value.len()));
+        for value in values {
+            if message.contains(value) {
+                message = message.replace(value, REDACTED);
+            }
+        }
+
         Err(AlpacaApiError {
             status,
             code,
@@ -261,9 +278,22 @@ impl AlpacaHttpClient {
         .into())
     }
 
-    fn decode<T: DeserializeOwned>(response: HttpResponse, method: &Method) -> anyhow::Result<T> {
-        let response = Self::check_status(response, method)?;
-        serde_json::from_slice(&response.body).context("Invalid Alpaca response")
+    fn decode<T: DeserializeOwned>(
+        &self,
+        response: HttpResponse,
+        method: &Method,
+    ) -> anyhow::Result<T> {
+        let response = self.check_status(response, method)?;
+        serde_json::from_slice(&response.body).map_err(|e| {
+            // A data error may include the original value in its formatted text.
+            anyhow::anyhow!(
+                "Invalid Alpaca response (HTTP {}, JSON {:?} error at line {} column {})",
+                response.status.as_u16(),
+                e.classify(),
+                e.line(),
+                e.column(),
+            )
+        })
     }
 }
 
@@ -274,6 +304,14 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    fn http_client() -> AlpacaHttpClient {
+        let config = AlpacaDataClientConfig::builder()
+            .api_key("credential-canary".into())
+            .api_secret("credential-canary-private-suffix".into())
+            .build();
+        AlpacaHttpClient::for_trading_data(&config).unwrap()
+    }
 
     #[rstest]
     #[case(429, Some("1795450391"), Some(1_795_450_391))]
@@ -294,7 +332,8 @@ mod tests {
                 .collect(),
             body: r#"{"code":42910000,"message":"broker message"}"#.into(),
         };
-        let error = AlpacaHttpClient::check_status(response, &Method::GET)
+        let error = http_client()
+            .check_status(response, &Method::GET)
             .unwrap_err()
             .downcast::<AlpacaApiError>()
             .unwrap();
@@ -349,9 +388,65 @@ mod tests {
                 .to_string()
                 .into(),
         };
-        let err = AlpacaHttpClient::check_status(response, &method).unwrap_err();
+        let err = http_client().check_status(response, &method).unwrap_err();
         assert_eq!(err.to_string(), format!("Alpaca HTTP {status}: {expected}"));
         assert!(!format!("{err:?}").contains("credential-canary"));
+    }
+
+    #[rstest]
+    #[case(429, "quota exceeded")]
+    #[case(503, "venue unavailable")]
+    fn error_message_redacts_credentials_and_keeps_diagnostics(
+        #[case] status: u16,
+        #[case] reason: &str,
+    ) {
+        let response = HttpResponse {
+            status: status.try_into().unwrap(),
+            headers: HashMap::from([(RATE_LIMIT_RESET.to_owned(), "1795450391".to_owned())]),
+            body: serde_json::json!({
+                "code":42_910_000,
+                "message":format!(
+                    "{reason} (credential-canary credential-canary-private-suffix credential-canary)",
+                ),
+            })
+            .to_string()
+            .into(),
+        };
+        let error = http_client()
+            .check_status(response, &Method::GET)
+            .unwrap_err();
+        let typed = error.downcast_ref::<AlpacaApiError>().unwrap();
+        assert_eq!(typed.status, status);
+        assert_eq!(typed.code, Some(42_910_000));
+        assert_eq!(
+            typed.rate_limit_reset.map(|t| t.as_second()),
+            (status == 429).then_some(1_795_450_391),
+        );
+        assert_eq!(
+            typed.message,
+            format!("{reason} ({REDACTED} {REDACTED} {REDACTED})"),
+        );
+        let diagnostic = format!("{error:#} {error:?}");
+        assert!(!diagnostic.contains("credential-canary"));
+        assert!(!diagnostic.contains("private-suffix"));
+    }
+
+    #[rstest]
+    fn malformed_success_omits_values_from_error_chain() {
+        let response = HttpResponse {
+            status: 200.try_into().unwrap(),
+            headers: HashMap::new(),
+            body: r#""credential-canary-private-suffix""#.into(),
+        };
+        let client = http_client();
+        let value = client
+            .decode::<String>(response.clone(), &Method::GET)
+            .unwrap();
+        assert_eq!(value, "credential-canary-private-suffix");
+        let error = client.decode::<u64>(response, &Method::GET).unwrap_err();
+        let diagnostic = format!("{error:#} {error:?}");
+        assert!(diagnostic.contains("HTTP 200, JSON Data error at line 1 column"));
+        assert!(!diagnostic.contains("credential-canary"));
     }
 
     #[tokio::test]

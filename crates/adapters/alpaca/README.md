@@ -21,7 +21,9 @@ on its CONNECT request.
 Diagnostic output omits API credentials and custom HTTP, WebSocket and proxy URLs.
 Connection and authentication errors report the failing operation and the available
 status or broker code. Order rejections retain the broker's business reason, including
-invalid prices, insufficient quantity and buying power.
+invalid prices, insufficient quantity and buying power. The HTTP client masks any
+matching configured API key or secret in the broker's error message. Invalid
+response payloads report the JSON error category and location.
 
 A successful `connect()` means every configured market feed has authenticated its
 current WebSocket connection. The execution client also waits for the broker to
