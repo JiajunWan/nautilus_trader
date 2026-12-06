@@ -27,8 +27,12 @@ Released on TBD (UTC).
 - Changed Lighter `DAY` orders to expire at UTC midnight. Submit at least five minutes and one second
   before midnight and use matching expiries across nonzero-expiry legs in native order groups
 - Changed price-derived and Kraken L3 order IDs in non-AES builds. Use Kraken L3 snapshots and deltas from one version
+- Changed built-in Redis ingress to reject `AccountState`. Use custom ingress with account authorization
 
 ### Security
+
+- Fixed Redis ingress accepting account updates from writers without authority over the target account
+- Fixed Architect AX exposing session tokens in authentication errors and logs
 
 ### Fixes
 
@@ -36,6 +40,7 @@ Released on TBD (UTC).
 - Fixed backtest reset carrying order ID counters and runtime state across runs (#5806), thanks @costajohnt and @sronix
 - Fixed simulated order liquidity reporting to match recorded fills, including sandbox orders restored on startup
 - Fixed `LiveNode` disposal hanging when Redis cache writes stall (#5737)
+- Fixed continuous order reconciliation stalling live dispatch and shutdown under sustained execution traffic
 - Fixed PostgreSQL cache failing to persist trailing stop orders (#5808), thanks for reporting @ramzitannous
 - Fixed Redis message-bus workers staying active after asynchronous close
 - Fixed replay when the snapshot covers a legacy flip fill and Redis already holds the replacement
@@ -53,10 +58,12 @@ Released on TBD (UTC).
 - Fixed blockchain HyperSync DEX event feed not starting after its initial height request fails
 - Fixed blockchain HyperSync live feeds starting at genesis when the height response omits the height
 - Fixed blockchain live pool events waiting indefinitely for skipped or missed HyperSync blocks
+- Fixed missing DEX, chain, and block context in blockchain pool-creation parser errors
 - Fixed blockchain pool snapshot height failures stopping live data
 - Fixed missing HyperSync fallback after blockchain RPC subscription failures for `SubscribeBlocks`
 - Fixed Bybit duplicate `OrderAccepted` for reconciled orders that are later canceled or filled
 - Fixed Bybit portfolio margin account state missing USD margin and WebSocket Spot order locks
+- Fixed Bybit re-tracking closed orders after reconciliation or fast fills and missing newer WebSocket amendments
 - Fixed Deribit data and execution repeated connect reporting ready while the WebSocket is reconnecting
 - Fixed Deribit execution startup reporting ready before the engine has the account
 - Fixed Deribit startup reconciliation missing instrument definitions for open orders and positions
@@ -68,8 +75,11 @@ Released on TBD (UTC).
 - Fixed ExecTester one-shot limit repricing to use the instrument tick scheme
 - Fixed Derive fallback cancels affecting orders on other instruments that share the same label
 - Fixed Hyperliquid order queries inferring fills without fees when a matching fill's fee is outside the `Money` range
+- Fixed Hyperliquid open-order checks inferring fills without recovering available venue trades and fees
 - Fixed Kalshi market data stalls during periodic metadata refresh (#5726), thanks for reporting @wangschien
 - Fixed Kalshi order submissions denied during account recovery (#5811), thanks for reporting @wangschien
+- Fixed Kalshi cold startup accepting cash updated in an earlier second than a fill during startup
+- Fixed OKX REST order amendments retrying after ambiguous HTTP failures
 - Fixed Polymarket stale tick sizes after Gamma refreshes, reconnects, and resets (#5776), thanks @SoYuCry
 - Fixed Polymarket market orders using stale ticks and market BUY sizing that understated taker fees
 
