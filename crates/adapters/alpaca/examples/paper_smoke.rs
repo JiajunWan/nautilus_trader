@@ -389,7 +389,7 @@ impl PaperSmoke {
         time_in_force: TimeInForce,
         client_order_id: Option<ClientOrderId>,
     ) -> OrderAny {
-        let reduce_only = self.short_option && side == OrderSide::Buy;
+        let reduce_only = self.option && self.round_trip_entry_filled;
         self.order().limit(
             self.instrument_id,
             side,
@@ -442,18 +442,7 @@ impl PaperSmoke {
             (OrderSide::Buy, price)
         };
         let order = self.limit_order(side, Price::from_decimal_dp(price, 2)?, time_in_force, None);
-        let params = if self.short_option && side == OrderSide::Sell {
-            Params::new(
-                [
-                    ("extended_hours".into(), extended_hours.into()),
-                    ("position_intent".into(), "sell_to_open".into()),
-                ]
-                .into(),
-            )
-        } else {
-            extended_hours_params(extended_hours)
-        };
-        self.submit(order, Some(params))
+        self.submit(order, Some(extended_hours_params(extended_hours)))
     }
 
     fn submit_advanced_check(&mut self, quote: &QuoteTick) -> Result<()> {

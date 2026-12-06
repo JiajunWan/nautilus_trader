@@ -102,29 +102,32 @@ pub(super) fn option_order_request(
         "Alpaca option stops use the venue's default trigger",
     );
 
-    let default_intent = match (order.order_side(), order.is_reduce_only()) {
-        (OrderSide::Buy, false) => "buy_to_open",
-        (OrderSide::Buy, true) => "buy_to_close",
-        // Preserve the existing broker-side long-close guard for sells.
-        (OrderSide::Sell, _) => "sell_to_close",
-    };
+    let side = order.order_side();
+    let reduce_only = order.is_reduce_only();
+    let is_limit = order_type == OrderType::Limit;
     let intent = match params.and_then(|params| params.get("position_intent")) {
         Some(value) => Some(
             value
                 .as_str()
                 .context("Alpaca position_intent must be a string")?,
         ),
-        None if !extended && order_type == OrderType::Limit && !order.is_reduce_only() => None,
-        None => Some(default_intent),
+        None => match (side, reduce_only) {
+            (_, false) if is_limit => None,
+            (OrderSide::Buy, false) => Some("buy_to_open"),
+            (OrderSide::Buy, true) => Some("buy_to_close"),
+            (OrderSide::Sell, _) => Some("sell_to_close"),
+        },
     };
-    match (order.order_side(), order.is_reduce_only(), intent) {
+    match (side, reduce_only, intent) {
         (OrderSide::Buy, false, None | Some("buy_to_open"))
         | (OrderSide::Buy, true, Some("buy_to_close"))
-        | (OrderSide::Sell, _, Some("sell_to_close"))
+        | (OrderSide::Sell, true, Some("sell_to_close"))
         | (OrderSide::Sell, false, None | Some("sell_to_open")) => {}
+        // Preserve the existing closing-sell behavior for market and stop orders
+        (OrderSide::Sell, false, Some("sell_to_close")) if !is_limit => {}
         _ => bail!(
             "Alpaca position_intent {} conflicts with the option order side or reduce-only flag",
-            intent.unwrap_or(default_intent)
+            intent.unwrap_or("omitted")
         ),
     }
     let mut request = single_order_request(order, extended)?;
@@ -874,12 +877,12 @@ mod tests {
         "buy_to_open"
     )]
     #[case(
-        OrderType::Limit,
+        OrderType::Market,
         OrderSide::Sell,
         false,
-        true,
+        false,
         None,
-        "limit",
+        "market",
         "sell_to_close"
     )]
     #[case(
@@ -944,81 +947,36 @@ mod tests {
     }
 
     #[rstest]
-    #[case(OrderType::Limit, OrderSide::Buy, false, false, None, None)]
-    #[case(OrderType::Limit, OrderSide::Sell, false, false, None, None)]
-    #[case(
-        OrderType::Limit,
-        OrderSide::Buy,
-        true,
-        false,
-        None,
-        Some("buy_to_close")
-    )]
-    #[case(
-        OrderType::Limit,
-        OrderSide::Sell,
-        true,
-        false,
-        None,
-        Some("sell_to_close")
-    )]
-    #[case(
-        OrderType::Limit,
-        OrderSide::Sell,
-        false,
-        true,
-        None,
-        Some("sell_to_close")
-    )]
-    #[case(
-        OrderType::Market,
-        OrderSide::Buy,
-        false,
-        false,
-        None,
-        Some("buy_to_open")
-    )]
-    #[case(
-        OrderType::Limit,
-        OrderSide::Sell,
-        false,
-        false,
-        Some("sell_to_open"),
-        Some("sell_to_open")
-    )]
-    fn infers_intent_only_for_ordinary_regular_option_limits(
-        #[case] order_type: OrderType,
+    #[case::buy(OrderSide::Buy, false, None)]
+    #[case::sell(OrderSide::Sell, false, None)]
+    #[case::buy_to_close(OrderSide::Buy, true, Some("buy_to_close"))]
+    #[case::sell_to_close(OrderSide::Sell, true, Some("sell_to_close"))]
+    fn maps_option_limit_intent_the_same_in_both_sessions(
         #[case] side: OrderSide,
         #[case] reduce_only: bool,
-        #[case] extended: bool,
-        #[case] explicit: Option<&str>,
         #[case] expected: Option<&str>,
+        #[values(false, true)] extended: bool,
     ) {
-        let order = order_builder(order_type, "OPT-INFER")
+        let order = order_builder(OrderType::Limit, "OPT-INFER")
             .instrument_id(InstrumentId::from("AAL261204C00013000.ALPACA"))
             .side(side)
             .reduce_only(reduce_only)
             .price(Price::from("0.25"))
             .build();
-        let mut params = vec![("extended_hours".to_owned(), json!(extended))];
-        if let Some(explicit) = explicit {
-            params.push(("position_intent".to_owned(), json!(explicit)));
-        }
-        let params = Params::new(params.into_iter().collect());
+        let params = Params::new([("extended_hours".to_owned(), json!(extended))].into());
         let wire = option_order_request(&order, Some(&params), AssetClass::Equity).unwrap();
         assert_eq!(
-            wire.get("position_intent").and_then(Value::as_str),
-            expected
+            wire.get("position_intent"),
+            expected.map(|s| json!(s)).as_ref()
         );
-        if expected.is_none() {
-            assert!(!wire.as_object().unwrap().contains_key("position_intent"));
-        }
+        assert_eq!(wire["extended_hours"], extended);
     }
 
     #[rstest]
     #[case(OrderSide::Sell, true, json!("sell_to_open"))]
     #[case(OrderSide::Buy, false, json!("sell_to_open"))]
     #[case(OrderSide::Buy, false, json!("buy_to_close"))]
+    #[case(OrderSide::Sell, false, json!("sell_to_close"))]
     #[case(OrderSide::Buy, true, json!("buy_to_open"))]
     #[case(OrderSide::Sell, false, json!("buy_to_open"))]
     #[case(OrderSide::Sell, false, json!("open"))]

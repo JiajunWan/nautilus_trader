@@ -349,14 +349,16 @@ time in force for a loaded equity, ETF, or supported index option instrument.
 Index option orders execute during regular hours. Option stops use the broker's
 default trigger. Quantity counts whole contracts.
 
-For ordinary regular-hours Limit orders, the adapter omits
-`position_intent` so Alpaca can determine opening or closing from the account's
-positions. A sell while flat may open a short subject to the account's options
-permissions and collateral.
+For ordinary Limit orders in regular or extended hours, the adapter omits
+`position_intent` by default so Alpaca can determine opening or closing from the
+account's positions. A sell while flat may open a short subject to the account's
+options permissions and collateral. Existing explicit opening intents are
+supported when they match the order side.
 
 Set `reduce_only=true` for a close-only order. The adapter sends
-`buy_to_close` or `sell_to_close` for the corresponding side. Market, stop,
-and extended-hours orders default to `buy_to_open` for buys and `sell_to_close`
+`buy_to_close` or `sell_to_close` for the corresponding side. An explicit closing
+intent on a Limit order requires `reduce_only=true`. Market and stop orders
+default to `buy_to_open` for buys and `sell_to_close`
 for sells. An opening sell on these paths uses
 `params={"position_intent": "sell_to_open"}`.
 
@@ -385,7 +387,8 @@ position or working order at the end. The eligible morning session can use
 receipts and the final position in Paper after each round trip. For a
 cash-secured put, use `--short-limit-round-trip` or
 `--extended-short-round-trip` with `--option OCC_SYMBOL`. The smoke test caps
-strike collateral at $2,000 and sends the closing buy with reduce-only set.
+strike collateral at $2,000. The limit round trips let Alpaca infer the entry
+intent and set reduce-only on the option exit.
 
 ### Multi-leg option orders
 
