@@ -118,7 +118,7 @@ struct TrackedOrder {
     active_venue_id: Option<VenueOrderId>,
     status: OrderStatus,
     accepted: bool,
-    last_combo_update: UnixNanos,
+    last_update: UnixNanos,
     fills: HashSet<TradeId>,
     filled_qty: Decimal,
 }
@@ -146,7 +146,12 @@ fn can_compact(order: &OrderAny) -> bool {
 
 impl TrackedOrder {
     fn remember_fill(&mut self, fill: &FillReport) -> bool {
-        self.record_fill(fill.trade_id, fill.venue_order_id, fill.last_qty)
+        self.record_fill(
+            fill.trade_id,
+            fill.venue_order_id,
+            fill.last_qty,
+            fill.ts_event,
+        )
     }
 
     fn record_fill(
@@ -154,12 +159,14 @@ impl TrackedOrder {
         trade_id: TradeId,
         venue_id: VenueOrderId,
         quantity: Quantity,
+        ts_event: UnixNanos,
     ) -> bool {
         if !self.fills.insert(trade_id) {
             return false;
         }
         if self.active_venue_id.is_none_or(|active| active == venue_id) {
             self.filled_qty += quantity.as_decimal();
+            self.last_update = self.last_update.max(ts_event);
         }
         true
     }
@@ -182,6 +189,24 @@ impl TrackedOrder {
             active.current.remove(&self.order.client_order_id());
         }
         self.status = status;
+    }
+
+    fn accepts_snapshot(&self, order: &BrokerOrder, report: &OrderStatusReport) -> bool {
+        if self.status.is_closed() || report.ts_last < self.last_update {
+            return false;
+        }
+
+        // Break timestamp ties with confirmed fills for the same standalone order
+        if report.ts_last == self.last_update
+            && self.status == OrderStatus::PartiallyFilled
+            && !report.order_status.is_closed()
+            && self.active_venue_id == Some(report.venue_order_id)
+            && order.supports_fill_recovery()
+        {
+            return order.filled_qty >= self.filled_qty;
+        }
+
+        true
     }
 
     fn set_venue_id(&mut self, venue_id: VenueOrderId, active: &mut ActiveOrders) {
@@ -273,7 +298,7 @@ impl OrderState {
             && tracked.active_venue_id == Some(venue_id)
         {
             if let OrderEventAny::Filled(fill) = event {
-                tracked.record_fill(fill.trade_id, venue_id, fill.last_qty);
+                tracked.record_fill(fill.trade_id, venue_id, fill.last_qty, fill.ts_event);
             }
             if !tracked.status.is_closed() {
                 tracked.set_status(order.status(), &mut self.active);
@@ -327,7 +352,7 @@ impl OrderState {
                 status: order.status(),
                 accepted: order.ts_accepted().is_some(),
                 active_venue_id: venue_id,
-                last_combo_update: order.ts_last(),
+                last_update: order.ts_last(),
                 fills,
                 filled_qty: order.filled_qty().as_decimal(),
                 order: order.clone(),
@@ -572,9 +597,8 @@ impl OrderState {
                 let id = tracked.order.instrument_id();
                 (instrument.is_none_or(|instrument| instrument == id)
                     && venue_id.is_none_or(|venue_id| tracked.active_venue_id == Some(venue_id))
-                    && start.is_none_or(|ts| {
-                        tracked.last_combo_update >= ts || !tracked.status.is_closed()
-                    }))
+                    && start
+                        .is_none_or(|ts| tracked.last_update >= ts || !tracked.status.is_closed()))
                 .then_some((*client_id, tracked.active_venue_id))
             })
             .collect()
@@ -680,7 +704,7 @@ impl OrderState {
             tracked.accept(venue_id, ts_accepted, emitter);
         }
         let order = &tracked.order;
-        tracked.last_combo_update = tracked.last_combo_update.max(ts_event);
+        tracked.last_update = tracked.last_update.max(ts_event);
         match status {
             OrderStatus::Filled => {
                 let (parent, legs) = filled.context("Missing Alpaca combo fill")?;
@@ -739,8 +763,7 @@ impl OrderState {
         if let Some(client_id) = report.client_order_id {
             self.bind_venue_id(report.venue_order_id, client_id);
             if let Some(tracked) = self.tracked.get_mut(&client_id)
-                && !tracked.status.is_closed()
-                && report.ts_last >= tracked.last_combo_update
+                && tracked.accepts_snapshot(order, report)
             {
                 if let Some(previous) = order.confirmed_predecessor() {
                     let previous = VenueOrderId::new_checked(previous)?;
@@ -748,7 +771,7 @@ impl OrderState {
                     self.venue_client_ids.insert(previous, client_id);
                 }
                 tracked.set_venue_id(report.venue_order_id, &mut self.active);
-                tracked.last_combo_update = report.ts_last;
+                tracked.last_update = report.ts_last;
                 tracked.set_status(report.order_status, &mut self.active);
                 if report.order_status.is_closed() {
                     self.compact_terminal(client_id);
@@ -1699,6 +1722,79 @@ mod tests {
             state.client_for(row.venue_id().unwrap()),
             Some(row.client_id().unwrap())
         );
+    }
+
+    #[rstest]
+    #[case::older("2026-11-18T15:30:00Z", Decimal::new(25, 2))]
+    #[case::same_time_with_fewer_fills("2026-11-18T15:30:02Z", Decimal::ZERO)]
+    fn reconnect_snapshot_preserves_partial_fill(
+        #[case] snapshot_time: &str,
+        #[case] snapshot_filled_qty: Decimal,
+    ) {
+        let (mut state, emitter, mut rx) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        let accepted = update("new", "new", "venue-a", id.as_str());
+        let mut partial = update("partial_fill", "partially_filled", "venue-a", id.as_str());
+        let quarter = Decimal::new(25, 2);
+        partial.timestamp = Some("2026-11-18T15:30:02Z".into());
+        partial.order.filled_qty = quarter + quarter;
+        partial.qty = Some(quarter);
+        state.handle(&accepted, &emitter).unwrap();
+        state.handle(&partial, &emitter).unwrap();
+        let partial_fill = partial
+            .fill(&emitter, Some(id), partial.ts_event().unwrap())
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Filled(fill)) if fill.trade_id == partial_fill.trade_id
+        ));
+
+        let mut old = accepted.order;
+        old.updated_at = Some(snapshot_time.into());
+        old.filled_qty = snapshot_filled_qty;
+
+        // Recovery can carry a valid late fill alongside an older order status.
+        let mut late = partial.clone();
+        late.timestamp = Some("2026-11-18T15:30:01Z".into());
+        late.order.filled_qty = quarter;
+        let late_fill = late
+            .fill(&emitter, Some(id), late.ts_event().unwrap())
+            .unwrap();
+        let mut pending = super::super::reconnect_fills::PendingFills::default();
+        pending
+            .apply(
+                &mut state,
+                &emitter,
+                old.clone(),
+                vec![partial_fill, late_fill.clone(), late_fill.clone()],
+            )
+            .unwrap();
+        assert_eq!(state.tracked[&id].status, OrderStatus::PartiallyFilled);
+        assert_eq!(state.tracked[&id].filled_qty, quarter + quarter);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills))
+                if fills.len() == 1 && fills[0].trade_id == late_fill.trade_id
+        ));
+
+        state.handle(&late, &emitter).unwrap();
+        state.handle(&partial, &emitter).unwrap();
+        assert!(rx.try_recv().is_err());
+
+        old.status = "canceled".into();
+        old.updated_at = Some("2026-11-18T15:30:03Z".into());
+        old.filled_qty = quarter + quarter;
+        pending.apply(&mut state, &emitter, old, vec![]).unwrap();
+        assert!(state.active_orders().is_empty());
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills))
+                if report.order_status == OrderStatus::Canceled && fills.is_empty()
+        ));
     }
 
     #[rstest]
