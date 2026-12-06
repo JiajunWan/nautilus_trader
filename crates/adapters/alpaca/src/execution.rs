@@ -63,7 +63,7 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::AccountAny,
     data::{CustomData, ensure_custom_data_json_registered},
-    enums::{AccountType, AssetClass, OmsType},
+    enums::{AccountType, AssetClass, OmsType, OrderStatus},
     events::OrderEventAny,
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
@@ -1315,7 +1315,7 @@ async fn lookup_order(
     client_id: Option<ClientOrderId>,
     venue_id: Option<VenueOrderId>,
 ) -> anyhow::Result<Option<BrokerOrder>> {
-    let (group, known_venue) = {
+    let (group, known_venue, pending_replace) = {
         let state = lock_state(state)?;
         if let Some(member) = client_id
             && let Some(root) = state.pending_group_root(member)
@@ -1324,15 +1324,24 @@ async fn lookup_order(
             let venue = state
                 .venue_for(root)
                 .or(venue_id.filter(|_| member == root));
-            (Some((root, member)), venue)
+            (Some((root, member)), venue, None)
         } else {
+            let tracked_id = client_id.or_else(|| venue_id.and_then(|id| state.client_for(id)));
+            let pending_replace = tracked_id.and_then(|id| {
+                let (predecessor, alias) = state.pending_replacement(id)?;
+                Some((id, predecessor, alias.to_owned()))
+            });
             (
                 None,
                 client_id.and_then(|id| state.venue_for(id)).or(venue_id),
+                pending_replace,
             )
         }
     };
     let Some((root, member)) = group else {
+        if let Some((id, predecessor, alias)) = pending_replace {
+            return lookup_replacement(http, state, emitter, id, predecessor, &alias).await;
+        }
         return reports::order(http, client_id, known_venue).await;
     };
     let Some(order) = reports::order(http, Some(root), known_venue).await? else {
@@ -1358,6 +1367,58 @@ async fn lookup_order(
         .find(|leg| leg.id == venue.as_str())
         .with_context(|| format!("Alpaca group {root} did not return child {venue}"))?;
     Ok(Some(leg))
+}
+
+async fn lookup_replacement(
+    http: &AlpacaHttpClient,
+    state: &Mutex<OrderState>,
+    emitter: &ExecutionEventEmitter,
+    id: ClientOrderId,
+    predecessor: VenueOrderId,
+    alias: &str,
+) -> anyhow::Result<Option<BrokerOrder>> {
+    let original = reports::find_order(http, None, Some(predecessor)).await?;
+    let mut linked = None;
+    let mut report_predecessor = false;
+    if let Some(row) = &original {
+        let status = orders::parse_order_status(&row.status)?;
+        if row.replaced_by.is_none() && row.status != "replaced" && status.is_closed() {
+            return Ok(original);
+        }
+        report_predecessor = !status.is_closed() || status == OrderStatus::Filled;
+        if let Some(link) = &row.replaced_by {
+            ensure!(link != &row.id, "Alpaca order replacement points to itself");
+            linked =
+                reports::find_order(http, None, Some(VenueOrderId::new_checked(link)?)).await?;
+        }
+    }
+
+    let matches_request = |row: &BrokerOrder| {
+        row.client_order_id == alias
+            && row.replaces.as_deref() == Some(predecessor.as_str())
+            && row.id != predecessor.as_str()
+    };
+    let successor = match linked.filter(matches_request) {
+        Some(row) => Some(row),
+        None => reports::find_order(http, Some(alias), None)
+            .await?
+            .filter(matches_request),
+    };
+    if let Some(row) = successor {
+        if row.confirmed_predecessor().is_some() {
+            return Ok(Some(row));
+        }
+        if row.status == "rejected" {
+            lock_state(state)?.reject_replacement(
+                id,
+                alias,
+                "Alpaca order query found a rejected replacement",
+                row.last_update_time()?,
+                emitter,
+            );
+        }
+    }
+    Ok(original.filter(|_| report_predecessor))
 }
 
 async fn apply_combo(

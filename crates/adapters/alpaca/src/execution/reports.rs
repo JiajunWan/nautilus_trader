@@ -864,30 +864,14 @@ pub(super) async fn order(
     client_order_id: Option<ClientOrderId>,
     venue_id: Option<VenueOrderId>,
 ) -> anyhow::Result<Option<BrokerOrder>> {
-    let response = if let Some(venue_id) = venue_id {
-        exact_order(http, venue_id).await
-    } else if let Some(client_order_id) = client_order_id {
-        http.get(
-            "/v2/orders:by_client_order_id",
-            &[
-                ("client_order_id", client_order_id.to_string()),
-                ("nested", "true".to_owned()),
-            ],
-        )
-        .await
-    } else {
-        anyhow::bail!("Alpaca order query requires a venue order ID or client order ID");
-    };
-    let mut order = match response {
-        Ok(order) => order,
-        Err(error)
-            if error
-                .downcast_ref::<crate::http::AlpacaApiError>()
-                .is_some_and(|e| e.status == 404) =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
+    let Some(mut order) = find_order(
+        http,
+        client_order_id.as_ref().map(ClientOrderId::as_str),
+        venue_id,
+    )
+    .await?
+    else {
+        return Ok(None);
     };
     while let Some(replacement) = &order.replaced_by {
         ensure!(
@@ -897,6 +881,38 @@ pub(super) async fn order(
         order = exact_order(http, VenueOrderId::new_checked(replacement)?).await?;
     }
     Ok(Some(order))
+}
+
+pub(super) async fn find_order(
+    http: &AlpacaHttpClient,
+    client_order_id: Option<&str>,
+    venue_id: Option<VenueOrderId>,
+) -> anyhow::Result<Option<BrokerOrder>> {
+    let response = if let Some(venue_id) = venue_id {
+        exact_order(http, venue_id).await
+    } else if let Some(client_order_id) = client_order_id {
+        http.get(
+            "/v2/orders:by_client_order_id",
+            &[
+                ("client_order_id", client_order_id.to_owned()),
+                ("nested", "true".to_owned()),
+            ],
+        )
+        .await
+    } else {
+        anyhow::bail!("Alpaca order query requires a venue order ID or client order ID");
+    };
+    match response {
+        Ok(order) => Ok(Some(order)),
+        Err(error)
+            if error
+                .downcast_ref::<crate::http::AlpacaApiError>()
+                .is_some_and(|e| e.status == 404) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

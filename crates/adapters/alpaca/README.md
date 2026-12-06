@@ -337,6 +337,13 @@ REST and private-stream rejections settle only the matching replacement request.
 A private-stream rejection that identifies only the predecessor leaves the
 replacement pending until an attributable response or order update resolves it.
 
+Single-order queries retain a still-working predecessor report while the
+successor is unconfirmed. If the current UUID and its replacement link do not
+identify the successor, the query checks the `client_order_id` assigned to the
+PATCH. A matching confirmed successor switches the UUID. A matching rejected
+successor settles the modify as rejected and leaves the predecessor bound.
+A missing successor leaves the modify unresolved.
+
 If the wait ends without a safe target, the strategy receives
 `OrderCancelDenied` for the unsent command. An ambiguous result after sending
 the DELETE is resolved by order updates or reconciliation. An HTTP 204

@@ -205,6 +205,16 @@ impl OrderState {
         Some((pending.predecessor, pending.command_id))
     }
 
+    pub(in crate::execution) fn pending_replacement(
+        &self,
+        id: ClientOrderId,
+    ) -> Option<(VenueOrderId, &str)> {
+        self.cancels
+            .replacing
+            .get(&id)
+            .map(|pending| (pending.predecessor, pending.alias.as_str()))
+    }
+
     pub(in crate::execution) fn reject_replacement(
         &mut self,
         id: ClientOrderId,

@@ -15,7 +15,7 @@
 
 use nautilus_common::{
     actor::DataActor,
-    messages::execution::{BatchCancelOrders, CancelOrder, ModifyOrder},
+    messages::execution::{BatchCancelOrders, CancelOrder, GenerateOrderStatusReport, ModifyOrder},
 };
 use nautilus_live::{
     builder::LiveNodeBuilder,
@@ -38,6 +38,12 @@ use super::*;
 #[case::replace_refused("replace-refused", Some("ORIGINAL"))]
 #[case::replace_rest_then_stream_rejection("replace-rest-first", Some("SUCCESSOR"))]
 #[case::replace_stream_then_rest_rejection("replace-stream-first", Some("SUCCESSOR"))]
+#[case::replace_query_confirmed("replace-query-confirmed", Some("SUCCESSOR"))]
+#[case::replace_query_rejected("replace-query-rejected", Some("ORIGINAL"))]
+#[case::replace_query_missing("replace-query-missing", Some("SUCCESSOR"))]
+#[case::replace_query_unrelated("replace-query-unrelated", Some("SUCCESSOR"))]
+#[case::replace_query_pending("replace-query-pending", Some("SUCCESSOR"))]
+#[case::replace_query_replaced("replace-query-replaced", Some("SUCCESSOR"))]
 #[case::replace_fill_first("replace-fill-first", None)]
 #[case::replace_deadline("replace-deadline", None)]
 #[tokio::test]
@@ -114,6 +120,8 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
     let (posts, mut post) = mpsc::unbounded_channel::<oneshot::Sender<Value>>();
     let (patches, mut patch) = mpsc::unbounded_channel();
     let (deletes, mut deleted) = mpsc::unbounded_channel();
+    let (queries, mut queried) = mpsc::unbounded_channel::<(String, oneshot::Sender<_>)>();
+    let queries_by_id = queries.clone();
     let app = Router::new()
         .route(
             "/v2/account",
@@ -132,7 +140,14 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
         )
         .route(
             "/v2/orders/{id}",
-            axum::routing::patch(
+            get(
+                async move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    let (send, receive) = oneshot::channel();
+                    queries.send((id, send)).unwrap();
+                    receive.await.unwrap()
+                },
+            )
+            .patch(
                 async move |axum::extract::Path(id): axum::extract::Path<String>,
                             Json(body): Json<Value>| {
                     assert_eq!(id, "ORIGINAL");
@@ -146,6 +161,20 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
                 async move |axum::extract::Path(id): axum::extract::Path<String>| {
                     deletes.send(id).unwrap();
                     StatusCode::NO_CONTENT
+                },
+            ),
+        )
+        .route(
+            "/v2/orders:by_client_order_id",
+            get(
+                async move |axum::extract::Query(params): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| {
+                    let (send, receive) = oneshot::channel();
+                    queries_by_id
+                        .send((params["client_order_id"].clone(), send))
+                        .unwrap();
+                    receive.await.unwrap()
                 },
             ),
         );
@@ -306,7 +335,120 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
         successor["client_order_id"] = json!(alias);
         successor["replaces"] = json!("ORIGINAL");
         successor["limit_price"] = json!(price);
-        if scenario == "replace-refused" {
+        if scenario.starts_with("replace-query-") {
+            reply
+                .send((StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))))
+                .unwrap();
+            let linked = matches!(scenario, "replace-query-pending" | "replace-query-replaced");
+            let mut predecessor = original.clone();
+            if linked {
+                predecessor["replaced_by"] = json!("SUCCESSOR");
+                predecessor["status"] = json!(if scenario == "replace-query-replaced" {
+                    "replaced"
+                } else {
+                    "pending_replace"
+                });
+            }
+            let mut candidate = successor.clone();
+            if linked {
+                candidate["status"] = json!("pending_new");
+            } else if matches!(
+                scenario,
+                "replace-query-rejected" | "replace-query-unrelated"
+            ) {
+                candidate["status"] = json!("rejected");
+                if scenario == "replace-query-unrelated" {
+                    candidate["replaces"] = json!("UNRELATED");
+                }
+            }
+            let respond = async {
+                let (key, send) = queried.recv().await.unwrap();
+                assert_eq!(key, "ORIGINAL");
+                send.send((StatusCode::OK, Json(predecessor))).unwrap();
+                let (key, send) = queried.recv().await.unwrap();
+                assert_eq!(key, if linked { "SUCCESSOR" } else { alias.as_str() });
+                let status = if scenario == "replace-query-missing" {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::OK
+                };
+                send.send((status, Json(candidate))).unwrap();
+            };
+            if scenario == "replace-query-confirmed" {
+                client
+                    .query_order(QueryOrder::new(
+                        trader,
+                        Some(client_id),
+                        strategy,
+                        instrument,
+                        id,
+                        Some(original_id),
+                        UUID4::new(),
+                        0.into(),
+                        None,
+                        None,
+                    ))
+                    .unwrap();
+                respond.await;
+                assert!(matches!(
+                    events.recv().await,
+                    Some(ExecutionEvent::Order(OrderEventAny::Updated(event))) if event.venue_order_id == Some(VenueOrderId::from("SUCCESSOR"))
+                ));
+                assert!(matches!(
+                    events.recv().await,
+                    Some(ExecutionEvent::Report(ExecutionReport::Order(report))) if report.venue_order_id.as_str() == "SUCCESSOR"
+                ));
+            } else {
+                let command = GenerateOrderStatusReport::new(
+                    UUID4::new(),
+                    0.into(),
+                    Some(instrument),
+                    Some(id),
+                    Some(original_id),
+                    None,
+                    None,
+                );
+                let (report, ()) =
+                    tokio::join!(client.generate_order_status_report(&command), respond);
+                let report = report.unwrap();
+                if scenario == "replace-query-replaced" {
+                    assert!(report.is_none());
+                } else {
+                    let report = report.unwrap();
+                    assert_eq!(report.venue_order_id, original_id);
+                    assert_eq!(
+                        report.order_status,
+                        if linked {
+                            OrderStatus::PendingUpdate
+                        } else {
+                            OrderStatus::Accepted
+                        }
+                    );
+                }
+                if scenario == "replace-query-rejected" {
+                    assert!(matches!(
+                        events.recv().await,
+                        Some(ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)))
+                            if event.causation_id == Some(modify_id) && event.venue_order_id == Some(original_id)
+                    ));
+                    let mut rejected = successor.clone();
+                    rejected["status"] = json!("rejected");
+                    update(&mut socket, "rejected", &rejected).await;
+                } else {
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(60), deleted.recv())
+                            .await
+                            .is_err()
+                    );
+                    update(&mut socket, "new", &successor).await;
+                    assert!(matches!(
+                        events.recv().await,
+                        Some(ExecutionEvent::Order(OrderEventAny::Updated(event))) if event.venue_order_id == Some(VenueOrderId::from("SUCCESSOR"))
+                    ));
+                }
+            }
+            assert!(queried.try_recv().is_err());
+        } else if scenario == "replace-refused" {
             reply.send(refusal()).unwrap();
         } else {
             let mut unconfirmed = successor.clone();
