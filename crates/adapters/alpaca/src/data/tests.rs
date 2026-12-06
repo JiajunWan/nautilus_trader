@@ -657,6 +657,83 @@ async fn historical_quotes_skip_withdrawals_before_the_global_limit() {
     assert!(requests.try_recv().is_err());
 }
 
+#[rstest]
+#[case::dual_source(None)]
+#[case::explicit_boats(Some("boats"))]
+#[tokio::test]
+async fn historical_stock_bars_select_feeds_before_counting_the_limit(
+    #[case] explicit_feed: Option<&str>,
+) {
+    let (mut cfg, mut requests, mut events) = fixture().await;
+    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
+    cfg.overnight_feed = Some(crate::common::enums::AlpacaOvernightFeed::Boats);
+    let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    let bar_type = nautilus_model::data::BarType::from("SPY.ALPACA-1-MINUTE-LAST-EXTERNAL");
+    let params = explicit_feed.map(|feed| Params::new([("feed".to_owned(), json!(feed))].into()));
+    client
+        .request_bars(RequestBars::new(
+            bar_type,
+            None,
+            None,
+            NonZeroUsize::new(2),
+            None,
+            UUID4::new(),
+            0.into(),
+            params,
+        ))
+        .unwrap();
+
+    let ats_minute = "2026-12-06T20:59:00-05:00";
+    let overlap_minute = "2026-12-06T21:00:00-05:00";
+    let bar = |time, price| json!({"o":price,"h":price,"l":price,"c":price,"v":1,"t":time});
+    for _ in 0..if explicit_feed.is_some() { 1 } else { 3 } {
+        let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(uri.path(), "/v2/stocks/SPY/bars");
+        let query: std::collections::HashMap<_, _> =
+            url::form_urlencoded::parse(uri.query().unwrap().as_bytes()).collect();
+        let expected_limit = if query.contains_key("page_token") {
+            "10000"
+        } else {
+            "2"
+        };
+        assert_eq!(query["limit"], expected_limit);
+        let body = match (
+            query["feed"].as_ref(),
+            query.get("page_token").map(AsRef::as_ref),
+        ) {
+            ("sip", None) => json!({"bars":[bar(ats_minute, 99)],"next_page_token":"overlap"}),
+            ("sip", Some("overlap")) => json!({"bars":[bar(overlap_minute, 100)]}),
+            ("boats", None) => json!({"bars":[bar(ats_minute, 101),bar(overlap_minute, 102)]}),
+            pair => panic!("Unexpected feed and cursor {pair:?}"),
+        };
+        reply.send((StatusCode::OK, Json(body))).unwrap();
+    }
+
+    let Some(DataEvent::Response(DataResponse::Bars(response))) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("Expected historical SPY bars");
+    };
+    let [ats, overlap] = response.data.as_ref() else {
+        panic!("Expected one bar per minute");
+    };
+    assert_eq!(ats.ts_event, iso8601_to_unix_nanos(ats_minute).unwrap());
+    assert_eq!(
+        overlap.ts_event,
+        iso8601_to_unix_nanos(overlap_minute).unwrap()
+    );
+    assert_eq!(ats.close.to_string(), "101.0000");
+    assert_eq!(
+        overlap.close.to_string(),
+        if explicit_feed.is_some() {
+            "102.0000"
+        } else {
+            "100.0000"
+        }
+    );
+    assert!(requests.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn merges_paginated_option_and_stock_trades_through_the_data_client() {
     let (mut cfg, mut requests, mut events) = fixture().await;

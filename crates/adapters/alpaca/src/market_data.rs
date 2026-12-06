@@ -18,10 +18,15 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap, binary_heap::PeekMut},
+    sync::LazyLock,
 };
 
 use anyhow::{Context, ensure};
-use nautilus_core::{UnixNanos, datetime::iso8601_to_unix_nanos};
+use jiff::{civil, tz::TimeZone};
+use nautilus_core::{
+    UnixNanos,
+    datetime::{get_timezone, iso8601_to_unix_nanos},
+};
 use nautilus_model::{
     data::{Bar, BarType, InstrumentStatus, QuoteTick, TradeTick, bar::get_bar_interval_ns},
     enums::{AggressorSide, BarAggregation, MarketStatusAction, PriceType},
@@ -39,6 +44,45 @@ use crate::{
 };
 
 const MAX_PAGE: usize = 10_000;
+const SIP_OVERNIGHT_LAUNCH: civil::DateTime = civil::datetime(2026, 12, 6, 20, 0, 0, 0);
+static NEW_YORK: LazyLock<TimeZone> =
+    LazyLock::new(|| get_timezone("America/New_York").expect("Bundled New York time zone"));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StockFeedRoute {
+    All,
+    Sip,
+    Overnight,
+}
+
+impl StockFeedRoute {
+    pub(super) fn for_feed(feed: &str, sip_with_overnight: bool) -> Self {
+        match (sip_with_overnight, feed) {
+            (true, "sip") => Self::Sip,
+            (true, "boats" | "overnight") => Self::Overnight,
+            _ => Self::All,
+        }
+    }
+
+    pub(super) fn accepts(self, ts_event: UnixNanos) -> bool {
+        if self == Self::All {
+            return true;
+        }
+
+        let event_time = NEW_YORK.to_datetime(ts_event.into());
+
+        // Preserve historical coverage before the first 23/5 session.
+        if event_time < SIP_OVERNIGHT_LAUNCH {
+            return true;
+        }
+        let selected = if event_time.hour() == 20 {
+            Self::Overnight
+        } else {
+            Self::Sip
+        };
+        self == selected
+    }
+}
 
 fn decimal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
     let raw = <&RawValue>::deserialize(deserializer)?;
@@ -56,6 +100,10 @@ macro_rules! stock_payload {
         }
 
         impl $payload {
+            pub(super) fn event_time(&self) -> anyhow::Result<UnixNanos> {
+                iso8601_to_unix_nanos(&self.time)
+            }
+
             pub(super) fn from_stream(
                 raw: &str,
                 known_id: Option<InstrumentId>,
@@ -115,7 +163,7 @@ impl StockStatus {
             "3" | "T" => (MarketStatusAction::Trading, true, None),
             _ => return Ok(None),
         };
-        let ts_event = iso8601_to_unix_nanos(&self.time)?;
+        let ts_event = self.event_time()?;
         Ok(Some(InstrumentStatus::new(
             id,
             action,
@@ -171,7 +219,7 @@ impl StockQuote {
     ) -> anyhow::Result<QuoteTick> {
         let price_precision = self.bid.scale().max(self.ask.scale()).max(4) as u8;
         let size_precision = self.bid_size.scale().max(self.ask_size.scale()) as u8;
-        let ts_event = iso8601_to_unix_nanos(&self.time)?;
+        let ts_event = self.event_time()?;
         QuoteTick::new_checked(
             id,
             Price::from_decimal_dp(self.bid, price_precision)?,
@@ -205,7 +253,7 @@ impl StockTrade {
         id: InstrumentId,
         ts_init: Option<UnixNanos>,
     ) -> anyhow::Result<TradeTick> {
-        let ts_event = iso8601_to_unix_nanos(&self.time)?;
+        let ts_event = self.event_time()?;
         let trade_id = TradeId::new_checked(format!(
             "{:x}:{:x}:{}",
             ts_event.as_u64(),
@@ -308,7 +356,7 @@ impl StockBar {
             .max(self.low.scale())
             .max(self.close.scale())
             .max(4) as u8;
-        let ts_event = iso8601_to_unix_nanos(&self.time)?;
+        let ts_event = self.event_time()?;
         let ts_init = match ts_init {
             Some(received) => received,
             None => historical_bar_close(ts_event, bar_type)?,
@@ -408,7 +456,10 @@ pub(crate) async fn historical<T: DeserializeOwned>(
     kind: HistoryKind,
     spec: &HistoryRequest,
     feed: &'static str,
+    event_time: impl Fn(&T) -> anyhow::Result<UnixNanos>,
 ) -> anyhow::Result<Vec<T>> {
+    let sip_with_overnight = spec.feeds.contains(&"sip") && spec.feeds.contains(&"boats");
+    let route = StockFeedRoute::for_feed(feed, sip_with_overnight);
     let symbol: String =
         url::form_urlencoded::byte_serialize(id.symbol.as_str().as_bytes()).collect();
     let path = format!("/v2/stocks/{symbol}/{}", kind.path());
@@ -419,7 +470,21 @@ pub(crate) async fn historical<T: DeserializeOwned>(
         spec,
         &path,
         &[("feed", feed)],
-        |rows: Vec<T>| rows,
+        |rows: Vec<T>| {
+            if route == StockFeedRoute::All {
+                return Ok((rows, false));
+            }
+
+            let count = rows.len();
+            let mut selected = Vec::with_capacity(count);
+            for row in rows {
+                if route.accepts(event_time(&row)?) {
+                    selected.push(row);
+                }
+            }
+            let filtered = selected.len() != count;
+            Ok((selected, filtered))
+        },
     )
     .await
 }
@@ -439,7 +504,7 @@ pub(crate) async fn option_history<T: DeserializeOwned>(
         spec,
         &path,
         &[("symbols", symbol)],
-        |mut rows: BTreeMap<String, Vec<T>>| rows.remove(symbol).unwrap_or_default(),
+        |mut rows: BTreeMap<String, Vec<T>>| Ok((rows.remove(symbol).unwrap_or_default(), false)),
     )
     .await
 }
@@ -451,20 +516,25 @@ async fn history_pages<T, Page: DeserializeOwned>(
     spec: &HistoryRequest,
     path: &str,
     selectors: &[(&str, &str)],
-    rows_for_symbol: impl Fn(Page) -> Vec<T>,
+    rows_for_symbol: impl Fn(Page) -> anyhow::Result<(Vec<T>, bool)>,
 ) -> anyhow::Result<Vec<T>> {
     let mut data = Vec::new();
     let mut token: Option<String> = None;
     let mut seen = PageTokens::default();
+    let mut filtered = false;
 
     loop {
-        let limit = spec.limit.map_or(MAX_PAGE, |limit| {
-            limit.saturating_sub(data.len()).min(MAX_PAGE)
-        });
-        if limit == 0 {
+        let remaining = spec.limit.unwrap_or(usize::MAX).saturating_sub(data.len());
+        if remaining == 0 {
             break;
         }
 
+        // Read full pages after a feed mismatch to avoid small requests across inactive hours.
+        let limit = if filtered {
+            MAX_PAGE
+        } else {
+            remaining.min(MAX_PAGE)
+        };
         let limit_string = limit.to_string();
         let mut query = selectors.to_vec();
         query.extend([("limit", limit_string.as_str()), ("sort", "asc")]);
@@ -488,7 +558,9 @@ async fn history_pages<T, Page: DeserializeOwned>(
             .with_context(|| format!("Fetching Alpaca history for {id} at {path}"))?;
         let (rows, next_token) = kind.rows(page);
         if let Some(rows) = rows {
-            data.extend(rows_for_symbol(rows));
+            let (selected, dropped) = rows_for_symbol(rows)?;
+            filtered |= dropped;
+            data.extend(selected.into_iter().take(remaining));
         }
         let Some(next_token) = next_token else {
             break;
@@ -552,6 +624,24 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::sip_before_launch("sip", true, "2026-12-04T03:00:00Z")]
+    #[case::boats_before_launch("boats", true, "2026-12-04T03:00:00Z")]
+    #[case::sip_only_during_ats_hour("sip", false, "2026-12-07T01:00:00Z")]
+    #[case::iex_with_overnight("iex", false, "2026-12-07T02:00:00Z")]
+    #[case::boats_with_iex("boats", false, "2026-12-07T02:00:00Z")]
+    #[case::derived_overnight("overnight", true, "2026-12-07T01:00:00Z")]
+    fn accepts_events_in_legacy_and_selected_sessions(
+        #[case] feed: &str,
+        #[case] sip_with_overnight: bool,
+        #[case] time: &str,
+    ) {
+        assert!(
+            StockFeedRoute::for_feed(feed, sip_with_overnight)
+                .accepts(iso8601_to_unix_nanos(time).unwrap())
+        );
+    }
 
     #[rstest]
     #[case(None)]

@@ -47,7 +47,9 @@ use crate::{
         session::{Handshake, RetryHandshake, Session, StreamReceiver, handshake_frame},
         with_broker_code,
     },
-    market_data::{StockBar, StockQuote, StockStatus, StockTrade, quote_has_two_sides},
+    market_data::{
+        StockBar, StockFeedRoute, StockQuote, StockStatus, StockTrade, quote_has_two_sides,
+    },
     provider::instrument_id,
 };
 
@@ -393,9 +395,11 @@ impl StockStream {
         sender: EventSender<DataEvent>,
         cancel: CancellationToken,
         refresh: Arc<Notify>,
+        sip_with_overnight: bool,
     ) {
+        let route = StockFeedRoute::for_feed(self.feed, sip_with_overnight);
         let result = self
-            .run_session(&mut subscriptions, &sender, cancel, refresh)
+            .run_session(&mut subscriptions, &sender, cancel, refresh, route)
             .await;
         if let Err(ref error) = result {
             log::error!("Alpaca {} stream stopped: {error:#}", self.feed);
@@ -409,6 +413,7 @@ impl StockStream {
         sender: &EventSender<DataEvent>,
         cancel: CancellationToken,
         refresh: Arc<Notify>,
+        route: StockFeedRoute,
     ) -> anyhow::Result<()> {
         let mut state = FeedSubscriptions {
             desired: subscriptions.borrow_and_update().for_feed(self.feed),
@@ -462,7 +467,7 @@ impl StockStream {
                         synchronize = true;
                     } else if message_epoch == self.authenticated_epoch {
                         let response = match self.format {
-                            WireFormat::Json => dispatch(payload, sender)?,
+                            WireFormat::Json => dispatch(payload, sender, route)?,
                             WireFormat::MsgPack => dispatch_options(payload, sender)?,
                         };
                         if let Some(response) = response
@@ -556,6 +561,7 @@ impl Handshake for MarketHandshake<'_> {
 fn dispatch(
     body: &[u8],
     sender: &EventSender<DataEvent>,
+    route: StockFeedRoute,
 ) -> anyhow::Result<Option<SubscriptionResponse>> {
     let mut response = None;
     for message in serde_json::from_slice::<Vec<&RawValue>>(body)? {
@@ -618,6 +624,17 @@ fn dispatch(
                 Data::Bar(bar.bar(bar_type, ts_init)?)
             }
         };
+        if route != StockFeedRoute::All {
+            let event_time = match &data {
+                Data::Quote(quote) => Some(quote.ts_event),
+                Data::Trade(trade) => Some(trade.ts_event),
+                Data::Bar(bar) => Some(bar.ts_event),
+                _ => None,
+            };
+            if event_time.is_some_and(|ts_event| !route.accepts(ts_event)) {
+                continue;
+            }
+        }
         publish_market_data(sender, data)?;
     }
     Ok(response)
@@ -697,7 +714,7 @@ mod tests {
     #[rstest]
     fn dispatch_preserves_mixed_stock_order_and_precision() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        dispatch(MIXED.as_bytes(), &tx.into()).unwrap();
+        dispatch(MIXED.as_bytes(), &tx.into(), StockFeedRoute::All).unwrap();
 
         let DataEvent::Data(Data::Quote(quote)) = rx.try_recv().unwrap() else {
             panic!("expected quote first");
@@ -731,6 +748,69 @@ mod tests {
     }
 
     #[rstest]
+    #[case::before_maintenance("2026-12-07T19:59:00-05:00", "sip")]
+    #[case::ats_start("2026-12-06T20:00:00-05:00", "boats")]
+    #[case::ats_last_bar("2026-12-06T20:59:00-05:00", "boats")]
+    #[case::sip_overnight_start("2026-12-06T21:00:00-05:00", "sip")]
+    #[case::sip_last_overnight_bar("2026-12-07T03:59:00-05:00", "sip")]
+    #[case::sip_pre_market_start("2026-12-07T04:00:00-05:00", "sip")]
+    #[case::summer_ats_start("2027-06-06T20:00:00-04:00", "boats")]
+    #[case::summer_sip_start("2027-06-06T21:00:00-04:00", "sip")]
+    fn dual_feeds_publish_only_the_selected_quotes_trades_and_bars(
+        #[case] time: &str,
+        #[case] expected_feed: &str,
+    ) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sender = tx.into();
+        for (feed, price) in [("sip", 100), ("boats", 101)] {
+            let rows = json!([
+                {"T":"q", "S":"SPY", "t":time, "bp":price, "ap":price+1, "bs":1, "as":2},
+                {"T":"t", "S":"SPY", "t":time, "p":price, "s":1, "i":1, "x":"D"},
+                {"T":"b", "S":"SPY", "t":time, "o":price, "h":price, "l":price, "c":price, "v":1}
+            ]);
+            dispatch(
+                &serde_json::to_vec(&rows).unwrap(),
+                &sender,
+                StockFeedRoute::for_feed(feed, true),
+            )
+            .unwrap();
+        }
+
+        let ts_event = iso8601_to_unix_nanos(time).unwrap();
+        let price = if expected_feed == "sip" {
+            "100.0000"
+        } else {
+            "101.0000"
+        };
+        let spy = instrument_id("SPY").unwrap();
+        let DataEvent::Data(Data::Quote(quote)) = rx.try_recv().unwrap() else {
+            panic!("Expected SPY quote");
+        };
+        let DataEvent::Data(Data::Trade(trade)) = rx.try_recv().unwrap() else {
+            panic!("Expected SPY trade");
+        };
+        let DataEvent::Data(Data::Bar(bar)) = rx.try_recv().unwrap() else {
+            panic!("Expected SPY minute bar");
+        };
+        assert_eq!(quote.instrument_id, spy);
+        assert_eq!(trade.instrument_id, spy);
+        assert_eq!(bar.bar_type.instrument_id(), spy);
+        assert_eq!(
+            [quote.ts_event, trade.ts_event, bar.ts_event],
+            [ts_event; 3]
+        );
+        assert_eq!(
+            [
+                quote.bid_price.to_string(),
+                trade.price.to_string(),
+                bar.close.to_string()
+            ],
+            [price.to_owned(), price.to_owned(), price.to_owned()]
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
     #[case::sip(WireFormat::Json, "AAPL")]
     #[case::opra(WireFormat::MsgPack, "AAPL261218C00250000")]
     fn publishes_only_two_sided_live_quotes(#[case] format: WireFormat, #[case] symbol: &str) {
@@ -753,7 +833,11 @@ mod tests {
         .collect();
         let (tx, mut rx) = mpsc::unbounded_channel();
         match format {
-            WireFormat::Json => dispatch(&serde_json::to_vec(&quotes).unwrap(), &tx.into()),
+            WireFormat::Json => dispatch(
+                &serde_json::to_vec(&quotes).unwrap(),
+                &tx.into(),
+                StockFeedRoute::All,
+            ),
             WireFormat::MsgPack => {
                 dispatch_options(&rmp_serde::to_vec_named(&quotes).unwrap(), &tx.into())
             }
@@ -780,7 +864,7 @@ mod tests {
         let batch = format!("[{quote},{row},{quote}]");
         let (tx, mut rx) = mpsc::unbounded_channel();
 
-        let error = dispatch(batch.as_bytes(), &tx.into()).unwrap_err();
+        let error = dispatch(batch.as_bytes(), &tx.into(), StockFeedRoute::All).unwrap_err();
 
         assert!(error.to_string().contains(reason), "{error:#}");
         assert!(matches!(rx.try_recv(), Ok(DataEvent::Data(Data::Quote(_)))));
@@ -806,6 +890,7 @@ mod tests {
         dispatch(
             &serde_json::to_vec(&json!([status, quote[0]])).unwrap(),
             &tx.into(),
+            StockFeedRoute::All,
         )
         .unwrap();
         if let Some(action) = action {
@@ -1091,6 +1176,7 @@ mod tests {
                 data_tx.into(),
                 cancel.clone(),
                 Arc::default(),
+                false,
             ));
             (
                 Self {

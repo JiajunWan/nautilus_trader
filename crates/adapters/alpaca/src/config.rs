@@ -60,7 +60,7 @@ pub struct AlpacaDataClientConfig {
     /// Minutes between instrument definition refreshes. Zero disables periodic polling.
     #[builder(default = 60)]
     pub update_instruments_interval_mins: u64,
-    /// Daytime market data feed.
+    /// Primary stock market data feed.
     #[builder(default)]
     pub stock_feed: AlpacaStockFeed,
     /// Optional overnight market data feed.

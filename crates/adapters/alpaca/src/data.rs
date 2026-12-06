@@ -46,7 +46,7 @@ use nautilus_common::{
     },
 };
 use nautilus_core::{
-    Params, UUID4, datetime::datetime_to_unix_nanos, string::secret::SecretString,
+    Params, UUID4, UnixNanos, datetime::datetime_to_unix_nanos, string::secret::SecretString,
     time::get_atomic_clock_realtime,
 };
 use nautilus_live::task::TaskGroup;
@@ -61,6 +61,7 @@ use tokio::sync::{Notify, watch};
 use crate::{
     common::{
         ALPACA,
+        enums::AlpacaStockFeed,
         session::{Session, wait_ready},
     },
     config::AlpacaDataClientConfig,
@@ -339,7 +340,7 @@ impl DataClient for AlpacaDataClient {
             proxy_url,
         )
         .await
-        .inspect_err(|error| log::error!("Connecting Alpaca daytime data: {error:#}"))?;
+        .inspect_err(|error| log::error!("Connecting Alpaca primary stock data: {error:#}"))?;
         let overnight = if let Some(feed) = self.config.overnight_feed {
             match StockStream::connect(
                 format!("{ws_origin}{}", feed.ws_path()),
@@ -382,6 +383,7 @@ impl DataClient for AlpacaDataClient {
             None
         };
 
+        let sip_with_overnight = feed == AlpacaStockFeed::Sip && overnight.is_some();
         let reconnect = Arc::new(Notify::new());
         for (stream, subscriptions) in [
             (Some(main), &self.subscriptions),
@@ -395,6 +397,7 @@ impl DataClient for AlpacaDataClient {
                 self.sender.clone(),
                 self.tasks.cancellation_token(),
                 reconnect.clone(),
+                sip_with_overnight,
             ))?;
         }
         let period = Duration::from_secs(
@@ -604,6 +607,7 @@ impl DataClient for AlpacaDataClient {
                 &request.instrument_ids,
                 HistoryKind::Quotes,
                 &spec,
+                StockQuote::event_time,
                 |row: &StockQuote, id| {
                     let quote = row.tick(id, None)?;
                     Ok(quote_has_two_sides(&quote).then_some(quote))
@@ -679,6 +683,7 @@ impl DataClient for AlpacaDataClient {
                     &[id],
                     HistoryKind::Bars,
                     &spec,
+                    StockBar::event_time,
                     |row: &StockBar, _| row.bar(bar_type, None).map(Some),
                     |bar| bar.ts_event,
                 )
@@ -733,6 +738,7 @@ async fn stock_history<W: DeserializeOwned, T, K: Ord>(
     ids: &[InstrumentId],
     kind: HistoryKind,
     spec: &HistoryRequest,
+    event_time: impl Fn(&W) -> anyhow::Result<UnixNanos> + Copy,
     parse: impl Fn(&W, InstrumentId) -> anyhow::Result<Option<T>> + Copy,
     key: impl Fn(&T) -> K,
 ) -> anyhow::Result<Vec<T>> {
@@ -746,7 +752,7 @@ async fn stock_history<W: DeserializeOwned, T, K: Ord>(
     }
     let runs = stream::iter(requests)
         .map(|Source { id, feed }| async move {
-            historical::<W>(http, id, kind, spec, feed)
+            historical::<W>(http, id, kind, spec, feed, event_time)
                 .await?
                 .iter()
                 .filter_map(|row| parse(row, id).transpose())
@@ -778,13 +784,18 @@ async fn trade_history(
     let runs = stream::iter(sources)
         .map(|source| async move {
             match source {
-                Source::Stock(id, feed) => {
-                    historical::<StockTrade>(http, id, HistoryKind::Trades, spec, feed)
-                        .await?
-                        .iter()
-                        .map(|row| row.tick(id, None))
-                        .collect::<anyhow::Result<Vec<_>>>()
-                }
+                Source::Stock(id, feed) => historical::<StockTrade>(
+                    http,
+                    id,
+                    HistoryKind::Trades,
+                    spec,
+                    feed,
+                    StockTrade::event_time,
+                )
+                .await?
+                .iter()
+                .map(|row| row.tick(id, None))
+                .collect::<anyhow::Result<Vec<_>>>(),
                 Source::Option(id) => {
                     option_history::<HistoricalOptionTrade>(http, id, HistoryKind::Trades, spec)
                         .await?

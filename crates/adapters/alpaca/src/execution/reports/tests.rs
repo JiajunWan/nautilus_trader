@@ -471,6 +471,7 @@ async fn history_checks_only_cursors_needed_to_serve_the_request(#[case] limit: 
         HistoryKind::Quotes,
         &spec,
         "sip",
+        |_| unreachable!("Single-feed history does not inspect timestamps"),
     )
     .await;
     if limit.is_some() {

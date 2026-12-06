@@ -35,11 +35,32 @@ authentication rejection is reported to the caller waiting for readiness.
 
 ## Market data
 
-Choose `AlpacaStockFeed::Sip` (default) or `Iex`. SIP covers pre-market,
-regular and post-market trading. Enable `AlpacaOvernightFeed::Boats` for
-overnight quotes, trades and minute bars. Historical quotes, trades and minute
-bars include both configured sessions when BOATS is enabled. Historical
-requests can set `params["feed"]` to `"sip"`, `"iex"` or `"boats"`.
+Choose `AlpacaStockFeed::Sip` (default) or `Iex`. Alpaca extended SIP coverage
+to the overnight session beginning [December 6, 2026][alpaca-overnight-launch].
+When SIP and an overnight feed are both configured, the adapter selects the source for equity quotes,
+trades and one-minute bars by event time in `America/New_York`.
+
+| Eastern time | Source |
+| --- | --- |
+| 04:00–20:00 | SIP |
+| 20:00–21:00 | Configured overnight feed |
+| 21:00–04:00 | SIP |
+
+Boundaries include the start and exclude the end. Bars use the opening timestamp,
+so the 20:59 bar belongs to the overnight feed even if it arrives after 21:00.
+Missing data from the selected source leaves a gap. The overnight source is
+`AlpacaOvernightFeed::Boats` for direct Blue Ocean data or
+`AlpacaOvernightFeed::Overnight` for Alpaca's derived live feed.
+
+Default historical equity quotes, trades and one-minute bars use the same
+selection, with BOATS providing the overnight history. Before the first 23/5
+session, historical requests retain coverage from both configured feeds.
+A single configured feed and IEX configurations keep their existing behavior.
+To query an individual historical source directly, set `params["feed"]` to
+`"sip"`, `"iex"` or `"boats"`.
+
+[alpaca-overnight-launch]: https://docs.alpaca.markets/us/docs/nms-exchanges-235-overnight-dec-6-2026
+
 External live bars use one-minute LAST aggregation. Historical bars retain the
 Alpaca opening timestamp as `ts_event` and use the bar-window close for
 `ts_init`. Historical quotes and trades use the event timestamp for both fields.
