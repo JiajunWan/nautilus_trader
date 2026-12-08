@@ -347,7 +347,10 @@ successor is unconfirmed. If the current UUID and its replacement link do not
 identify the successor, the query checks the `client_order_id` assigned to the
 PATCH. A matching confirmed successor switches the UUID. A matching rejected
 successor settles the modify as rejected and leaves the predecessor bound.
-A missing successor leaves the modify unresolved.
+A missing successor leaves the modify unresolved. If neither order provides a
+reliable status, the single-order probe returns an error so reconciliation
+defers the decision. Only a lookup that finds no matching order and has no
+pending replacement returns `Ok(None)`.
 
 If the wait ends without a safe target, the strategy receives
 `OrderCancelDenied` for the unsent command. An ambiguous result after sending

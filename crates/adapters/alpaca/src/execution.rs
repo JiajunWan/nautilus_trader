@@ -996,6 +996,12 @@ impl ExecutionClient for AlpacaExecutionClient {
         else {
             return Ok(None);
         };
+        // A replaced UUID alone cannot establish the logical order's terminal status.
+        ensure!(
+            order.status != "replaced",
+            "Alpaca order {} was replaced without a confirmed successor",
+            order.id,
+        );
         let mut state = self.order_state()?;
         if let Some(report) =
             state.order_report(&order, self.core.account_id, cmd.client_order_id, now())?
@@ -1005,7 +1011,14 @@ impl ExecutionClient for AlpacaExecutionClient {
             state.observe_cancel(&order)?;
             return Ok(Some(report));
         }
-        external_combo_report(&self.core, &state, &order, cmd.instrument_id, now())
+        external_combo_report(&self.core, &state, &order, cmd.instrument_id, now())?
+            .with_context(|| {
+                format!(
+                    "Cannot confirm Alpaca order {} (status {})",
+                    order.id, order.status
+                )
+            })
+            .map(Some)
     }
 
     fn generate_order_status_reports_task(
@@ -1294,7 +1307,9 @@ async fn lookup_order(
     };
     let Some((root, member)) = group else {
         if let Some((id, predecessor, alias)) = pending_replace {
-            return lookup_replacement(http, state, emitter, id, predecessor, &alias).await;
+            return lookup_replacement(http, state, emitter, id, predecessor, &alias)
+                .await
+                .map(Some);
         }
         return reports::order(http, client_id, known_venue).await;
     };
@@ -1330,20 +1345,21 @@ async fn lookup_replacement(
     id: ClientOrderId,
     predecessor: VenueOrderId,
     alias: &str,
-) -> anyhow::Result<Option<BrokerOrder>> {
-    let original = reports::find_order(http, None, Some(predecessor)).await?;
+) -> anyhow::Result<BrokerOrder> {
     let mut linked = None;
-    let mut report_predecessor = false;
-    if let Some(row) = &original {
+    let mut reportable = None;
+    if let Some(row) = reports::find_order(http, None, Some(predecessor)).await? {
         let status = orders::parse_order_status(&row.status)?;
         if row.replaced_by.is_none() && row.status != "replaced" && status.is_closed() {
-            return Ok(original);
+            return Ok(row);
         }
-        report_predecessor = !status.is_closed() || status == OrderStatus::Filled;
         if let Some(link) = &row.replaced_by {
             ensure!(link != &row.id, "Alpaca order replacement points to itself");
             linked =
                 reports::find_order(http, None, Some(VenueOrderId::new_checked(link)?)).await?;
+        }
+        if !status.is_closed() || status == OrderStatus::Filled {
+            reportable = Some(row);
         }
     }
 
@@ -1360,7 +1376,7 @@ async fn lookup_replacement(
     };
     if let Some(row) = successor {
         if row.confirmed_predecessor().is_some() {
-            return Ok(Some(row));
+            return Ok(row);
         }
         if row.status == "rejected" {
             lock_state(state)?.reject_replacement(
@@ -1372,7 +1388,9 @@ async fn lookup_replacement(
             );
         }
     }
-    Ok(original.filter(|_| report_predecessor))
+    reportable.with_context(|| {
+        format!("Cannot confirm Alpaca replacement for {id} (predecessor {predecessor})")
+    })
 }
 
 async fn apply_combo(

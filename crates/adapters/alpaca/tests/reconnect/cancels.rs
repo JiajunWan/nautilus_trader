@@ -44,6 +44,7 @@ use super::*;
 #[case::replace_query_unrelated("replace-query-unrelated", Some("SUCCESSOR"))]
 #[case::replace_query_pending("replace-query-pending", Some("SUCCESSOR"))]
 #[case::replace_query_replaced("replace-query-replaced", Some("SUCCESSOR"))]
+#[case::replace_query_absent("replace-query-absent", Some("SUCCESSOR"))]
 #[case::replace_fill_first("replace-fill-first", None)]
 #[case::replace_deadline("replace-deadline", None)]
 #[tokio::test]
@@ -364,10 +365,16 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
             let respond = async {
                 let (key, send) = queried.recv().await.unwrap();
                 assert_eq!(key, "ORIGINAL");
-                send.send((StatusCode::OK, Json(predecessor))).unwrap();
+                let absent = scenario == "replace-query-absent";
+                let status = if absent {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::OK
+                };
+                send.send((status, Json(predecessor))).unwrap();
                 let (key, send) = queried.recv().await.unwrap();
                 assert_eq!(key, if linked { "SUCCESSOR" } else { alias.as_str() });
-                let status = if scenario == "replace-query-missing" {
+                let status = if absent || scenario == "replace-query-missing" {
                     StatusCode::NOT_FOUND
                 } else {
                     StatusCode::OK
@@ -410,11 +417,11 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
                 );
                 let (report, ()) =
                     tokio::join!(client.generate_order_status_report(&command), respond);
-                let report = report.unwrap();
-                if scenario == "replace-query-replaced" {
-                    assert!(report.is_none());
+                if matches!(scenario, "replace-query-replaced" | "replace-query-absent") {
+                    let error = report.unwrap_err().to_string();
+                    assert!(error.contains("ORIGINAL") && error.contains(id.as_str()));
                 } else {
-                    let report = report.unwrap();
+                    let report = report.unwrap().unwrap();
                     assert_eq!(report.venue_order_id, original_id);
                     assert_eq!(
                         report.order_status,

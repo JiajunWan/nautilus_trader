@@ -37,8 +37,8 @@ use nautilus_common::{
     messages::{
         ExecutionEvent, ExecutionReport,
         execution::{
-            GenerateFillReports, GenerateOrderStatusReports, GeneratePositionStatusReports,
-            QueryOrder,
+            GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
+            GeneratePositionStatusReports, QueryOrder,
         },
     },
 };
@@ -498,6 +498,53 @@ fn order_row(id: &str) -> serde_json::Value {
     json!({"id":id, "client_order_id":id, "symbol":"SPY", "asset_class":"us_equity",
         "type":"limit", "side":"buy", "time_in_force":"day", "status":"new", "qty":"1",
         "filled_qty":"0", "limit_price":"600.00", "created_at":"2026-11-27T15:30:00Z"})
+}
+
+#[rstest]
+#[case::missing_link(false, "original")]
+#[case::pending_successor(true, "successor")]
+#[tokio::test]
+async fn replaced_order_without_current_status_is_inconclusive(
+    #[case] linked: bool,
+    #[case] unresolved: &str,
+) {
+    let mut original = order_row("original");
+    original["status"] = json!("replaced");
+    if linked {
+        original["replaced_by"] = json!("successor");
+    }
+    let mut successor = order_row("successor");
+    successor["replaces"] = json!("original");
+    successor["status"] = json!("pending_new");
+    let app = Router::new()
+        .route("/v2/orders/original", get(|| async move { Json(original) }))
+        .route(
+            "/v2/orders/successor",
+            get(|| async move { Json(successor) }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (client, cache) = execution_client(origin);
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    let venue = VenueOrderId::from("original");
+    let local = ClientOrderId::from("LOCAL");
+    bind_order(&client, &cache, instrument, venue, local);
+    let query = GenerateOrderStatusReport::new(
+        UUID4::new(),
+        0.into(),
+        Some(instrument),
+        Some(local),
+        Some(venue),
+        None,
+        None,
+    );
+    let error = client
+        .generate_order_status_report(&query)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(unresolved));
+    server.abort();
 }
 
 #[tokio::test]
