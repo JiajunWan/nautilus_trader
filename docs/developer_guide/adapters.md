@@ -583,7 +583,7 @@ The HTTP URL policy controls the URL context added by `HttpClient`. Diagnostic m
 lower layers are unchanged. For example, TLS certificate verification can include the hostname
 in its errors and dependency logs, even when `redact_url(true)` is set.
 
-:::warning Disable redirects for authenticated requests
+:::warning[Disable redirects for authenticated requests]
 
 Clients that send credentials or signed payloads must set `HttpRedirectPolicy::Reject`. Use an
 equivalent no-redirect policy with other HTTP transports so redirects cannot forward credentials
@@ -925,6 +925,18 @@ definitions in the producing client's parser caches before emitting
 `DataEvent::Data(Data::Instrument(_))`. For a parser in another task, use a shared cache snapshot or
 confirm that it applied the update.
 
+**Periodic refresh.** Skip unchanged definitions only if every cache can still reject stale
+updates and subscribers can recover missed changes. Keep refresh timestamps needed to reject stale replies.
+`InstrumentAny::same_definition` ignores `ts_event` and `ts_init`. Equality compares IDs only.
+
+**Large instrument caches.**
+
+- Merge each batch with one `AtomicMap::rcu` call per cache to avoid a map copy per insert.
+  Reset collected results if a concurrent write triggers a retry. Publish after `rcu` returns.
+- Use `store` for a full replacement when one writer owns the cache.
+- For large, read-heavy caches that need individual updates, use `Arc<InstrumentAny>` if
+  definitions are costly to clone. Map copies share the definitions. Borrow with `load().get()`.
+
 **Apply in execution.** Execution clients with local instrument state own their subscriptions to
 accepted definitions on the message bus. Use `get_instruments_pattern(venue)` for a single venue.
 Multi-venue clients filter updates using their configured routes. Capture the adapter caches or
@@ -948,6 +960,8 @@ Cover these cases in regression tests.
 
 - **Live changes.** Test a new listing and a precision change without restarting. Verify that
   parsers use each definition and execution receives it.
+- **Filtered refresh.** Verify that caches reject stale replies and restarted execution clients
+  recover missed changes.
 - **Late REST result.** Queue a newer stream update before the REST result and verify that every cache
   keeps the newer definition.
 - **Reset during a fetch.** Verify that the result leaves the caches and event stream untouched.
@@ -1253,6 +1267,13 @@ If a periodic check request fails, the engine marks that client failed for the c
 absence for the orders and positions that the client covers. Returning an error is therefore safer than
 returning an empty set.
 
+The default `generate_position_status_reports` returns `Ok(Vec::new())`, and
+`provides_bulk_position_coverage` defaults to `true`. Return `false` for instruments whose positions
+the adapter does not report or whose bulk endpoint can omit open positions. When every responsible
+client reports successfully and declares coverage for the instrument, the runtime check can treat an
+omitted position as flat for that account.
+See [Missing position reports](../concepts/execution/reconciliation_runtime.md#missing-position-reports).
+
 #### Single-order probes
 
 `generate_order_status_report` resolves a single order. After the missing-order retry budget, the engine
@@ -1265,10 +1286,12 @@ Distinguish absence from failure in that probe:
 
 - `Ok(Some(report))` provides status and filled quantity to reconcile, in either mode. Companion fill reports
   supply the executions. The engine also applies reports the adapter infers from absence.
-- `Ok(None)` states that the venue answered and has no such order. Only full-history checks use that answer
-  to resolve an accepted, submitted, or partially filled order to a terminal state. Pending cancel and update
-  states stay unresolved. Open-only checks keep the order open.
-- An error states that the lookup did not answer, so the engine defers resolution to a later check.
+- Return `Ok(None)` only when the lookup succeeds and finds no matching order. Open-only checks keep
+  the order open. In full-history mode, a negative lookup from every responsible client can close an
+  eligible order locally. The venue outcome remains unknown. Retained submissions and pending cancels
+  or updates stay unresolved. See [Order status outcomes](../concepts/execution/reconciliation_runtime.md#order-status-outcomes).
+- Return an error when the lookup fails or its response cannot establish whether a matching order was
+  found. Incomplete coverage defers missing-order resolution to a later check.
 
 A failed lookup returned as `Ok(None)` can reject or cancel an order that is live at the venue in full-history
 mode. The trait default returns `Ok(None)` after logging that the handler is not implemented. Implement this

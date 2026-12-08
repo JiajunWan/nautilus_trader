@@ -28,7 +28,7 @@ use nautilus_common::config::ConfigError;
 use nautilus_core::{string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_network::{
     http::{
-        HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method,
+        HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method, StatusCode,
         create_standard_nautilus_headers,
     },
     retry::{RetryConfig, RetryError, RetryManager},
@@ -595,15 +595,35 @@ impl KalshiHttpClient {
         &self,
         request: &CreateOrderRequest,
     ) -> Result<CreateOrderResponse, KalshiHttpError> {
+        self.create_order_with_operation(request, Operation::Write)
+            .await
+    }
+
+    pub(crate) async fn submit_order(
+        &self,
+        request: &CreateOrderRequest,
+    ) -> Result<CreateOrderResponse, KalshiHttpError> {
+        self.create_order_with_operation(request, Operation::SubmitOrder)
+            .await
+    }
+
+    async fn create_order_with_operation(
+        &self,
+        request: &CreateOrderRequest,
+        operation: Operation,
+    ) -> Result<CreateOrderResponse, KalshiHttpError> {
         validate_create(request)?;
-        self.send(
-            Method::POST,
-            &["portfolio", "events", "orders"],
-            &(),
-            Some(request),
-            true,
-        )
-        .await
+        let response = self
+            .send_raw(
+                Method::POST,
+                &["portfolio", "events", "orders"],
+                &(),
+                Some(request),
+                true,
+                operation,
+            )
+            .await?;
+        decode_response(response)
     }
 
     /// Sends independent V2 order requests once in one batch.
@@ -648,6 +668,16 @@ impl KalshiHttpClient {
             }
         }
 
+        // The execution path dispatches through `SubmitBatch` so a definitive
+        // 429 rejects every child as soon as the headers arrive, while the
+        // per-order quota charge is preserved. The public API keeps `Write`
+        // and reads the full response.
+        let operation = if complete {
+            Operation::Write
+        } else {
+            Operation::SubmitBatch
+        };
+
         let raw = self
             .send_raw(
                 Method::POST,
@@ -655,7 +685,7 @@ impl KalshiHttpClient {
                 &(),
                 Some(request),
                 true,
-                Operation::Write,
+                operation,
             )
             .await?;
         let response: BatchCreateResponse = decode_response(raw.clone())?;
@@ -1382,7 +1412,7 @@ impl KalshiHttpClient {
         }
 
         if self.cancellation.is_cancelled()
-            || request.operation == Operation::Write
+            || request.operation != Operation::Read
                 && self.dispatch_check.as_ref().is_some_and(|check| !check())
         {
             return Err(KalshiHttpError::Canceled {
@@ -1391,6 +1421,24 @@ impl KalshiHttpClient {
         }
 
         dispatched.store(true, Ordering::Release);
+
+        if matches!(
+            request.operation,
+            Operation::SubmitOrder | Operation::SubmitBatch
+        ) {
+            // The order outcome is known as soon as the final 429 headers arrive
+            return self
+                .client
+                .post_skipping_body_on_status(
+                    request.url.as_str(),
+                    headers,
+                    request.body.clone(),
+                    StatusCode::TOO_MANY_REQUESTS,
+                )
+                .await
+                .map_err(KalshiHttpError::Transport);
+        }
+
         self.client
             .request(
                 request.method.clone(),
@@ -1491,6 +1539,11 @@ type QuotaOwners = HashMap<(String, Vec<u8>), Arc<KalshiQuota>>;
 enum Operation {
     Read,
     Write,
+    SubmitOrder,
+    /// A batch order submission dispatched by the execution client. It keeps
+    /// the per-order write quota charge of `Write` while skipping the response
+    /// body on a definitive 429, like `SubmitOrder`.
+    SubmitBatch,
 }
 
 struct PreparedRequest {
@@ -1510,8 +1563,8 @@ fn request_charge(
     body: Option<&serde_json::Value>,
     operation: Operation,
 ) -> Result<Charge, KalshiHttpError> {
-    let batch =
-        operation == Operation::Write && path == ["portfolio", "events", "orders", "batched"];
+    let batch = matches!(operation, Operation::Write | Operation::SubmitBatch)
+        && path == ["portfolio", "events", "orders", "batched"];
 
     let items = if batch {
         u32::try_from(
@@ -1536,8 +1589,8 @@ fn request_charge(
     let bucket = match operation {
         Operation::Read if path == ["portfolio", "balance"] => Bucket::Balance,
         Operation::Read => Bucket::Read,
-        Operation::Write if batch => Bucket::Write(0),
-        Operation::Write => match shard {
+        Operation::Write | Operation::SubmitBatch if batch => Bucket::Write(0),
+        Operation::Write | Operation::SubmitOrder | Operation::SubmitBatch => match shard {
             Some(shard) => Bucket::Write(
                 u32::try_from(shard)
                     .map_err(|_| KalshiHttpError::Quota("invalid exchange shard"))?,
@@ -1717,6 +1770,16 @@ mod tests {
         .unwrap();
         assert_eq!(batch.bucket, Bucket::Write(0));
         assert_eq!(batch.items, 2);
+        let submit_batch = request_charge(
+            &Method::POST,
+            &["portfolio", "events", "orders", "batched"],
+            "",
+            Some(&requests["batch_create"]),
+            Operation::SubmitBatch,
+        )
+        .unwrap();
+        assert_eq!(submit_batch.bucket, Bucket::Write(0));
+        assert_eq!(submit_batch.items, 2);
         let cancel = request_charge(
             &Method::DELETE,
             &["portfolio", "events", "orders", "id"],

@@ -98,7 +98,7 @@ impl Submission {
             Some(self.epoch),
             session,
         );
-        let result = self.http.create_order(&self.request).await;
+        let result = self.http.submit_order(&self.request).await;
 
         self.resolve(result);
     }
@@ -120,6 +120,7 @@ impl Submission {
         anyhow::ensure!(
             !self.order.is_reduce_only()
                 || self.ready.load(Ordering::Acquire)
+                    && state.batches_blocking_admission.is_empty()
                     && state.session == self.session
                     && state.epoch == Some(self.epoch),
             "Kalshi submission requires current-session readiness"
@@ -132,6 +133,15 @@ impl Submission {
     }
 
     pub(super) fn resolve(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
+        if result.as_ref().is_err_and(is_rate_limited) {
+            self.reject(RATE_LIMITED_REASON, false);
+            return true;
+        }
+
+        self.apply_outcome(result)
+    }
+
+    fn apply_outcome(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
         let reason = result.as_ref().err().map(rejection_reason);
 
         let (outcome, due_post_only) = match result {
@@ -458,6 +468,15 @@ fn flags(params: Option<&Params>) -> anyhow::Result<(SelfTradePrevention, bool)>
     Ok((stp, cancel_on_pause))
 }
 
+pub(super) fn is_rate_limited(error: &KalshiHttpError) -> bool {
+    matches!(
+        error,
+        KalshiHttpError::Venue { status: 429, .. }
+            | KalshiHttpError::Http { status: 429, .. }
+            | KalshiHttpError::Status(429)
+    )
+}
+
 pub(super) fn classify_failure(error: &KalshiHttpError) -> CommandFailure {
     let reason = error.to_string();
     if error.is_definitely_not_sent() {
@@ -487,6 +506,7 @@ fn venue_code(error: &KalshiHttpError) -> Option<(u16, &str)> {
 
 // Recovery uses this reason to distinguish proven unsent submissions from venue rejections
 pub(super) const NOT_SENT_REASON: &str = "Order was not sent";
+pub(super) const RATE_LIMITED_REASON: &str = "rate limited (HTTP 429)";
 
 fn post_only_rejection(error: &KalshiHttpError) -> bool {
     let KalshiHttpError::Venue {
@@ -565,6 +585,17 @@ pub(super) mod tests {
     pub(in crate::execution) fn pending() -> (
         Submission,
         tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
+    ) {
+        pending_with_id("drop-before-send")
+    }
+
+    pub(in crate::execution) fn pending_with_id(
+        client_order_id: &str,
+    ) -> (
+        Submission,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
     ) {
         let fixtures: serde_json::Value =
             serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
@@ -576,7 +607,7 @@ pub(super) mod tests {
             crate::http::parse::parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(definition.id)
-            .client_order_id("drop-before-send".into())
+            .client_order_id(client_order_id.into())
             .quantity(Quantity::from("1.25"))
             .price(Price::from("0.600000"))
             .time_in_force(TimeInForce::Gtc)
@@ -604,7 +635,7 @@ pub(super) mod tests {
         emitter.set_sender(sender);
         let state = Arc::new(Mutex::new(PrivateState::new()));
         let session = state.lock().unwrap().session.clone();
-        let (refresh, _) = tokio::sync::mpsc::unbounded_channel();
+        let (refresh, refresh_rx) = tokio::sync::mpsc::unbounded_channel();
 
         (
             Submission {
@@ -623,12 +654,13 @@ pub(super) mod tests {
                 cancellation: CancellationToken::new(),
             },
             output,
+            refresh_rx,
         )
     }
 
     #[rstest]
     fn ambiguous_submission_invalidates_readiness_until_account_recovery() {
-        let (submission, mut output) = pending();
+        let (submission, mut output, _) = pending();
         submission.ready.store(true, Ordering::Release);
 
         submission.state.lock().unwrap().epoch = Some((3, 4));
@@ -642,6 +674,48 @@ pub(super) mod tests {
     }
 
     #[rstest]
+    fn status_only_429_rejects_submission_and_releases_reservation() {
+        let (mut submission, mut output, mut refresh_rx) = pending();
+        let id = submission.order.client_order_id();
+        {
+            let mut state = submission.state.lock().unwrap();
+            state.ledger.refresh(Decimal::ONE, HashMap::new()).unwrap();
+            state
+                .submit(
+                    &mut submission.order,
+                    Decimal::new(75, 2),
+                    None,
+                    &submission.emitter,
+                )
+                .unwrap();
+            state.epoch = Some(submission.epoch);
+        }
+        submission.ready.store(true, Ordering::Release);
+
+        assert!(submission.resolve(Err(KalshiHttpError::Status(429))));
+        // A definitive 429 rejection skips the immediate recovery refresh.
+        assert!(refresh_rx.try_recv().is_err());
+        assert!(submission.ready.load(Ordering::Acquire));
+        let state = submission.state.lock().unwrap();
+        assert_eq!(state.epoch, Some(submission.epoch));
+        assert_eq!(state.orders[&id].order.status(), OrderStatus::Rejected);
+        assert_eq!(
+            state.ledger.balance().unwrap().locked.as_decimal(),
+            Decimal::ZERO
+        );
+        let rejected: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Rejected(event)) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].client_order_id, id);
+        assert_eq!(rejected[0].reason.as_str(), "rate limited (HTTP 429)");
+        assert!(!rejected[0].due_post_only);
+    }
+
+    #[rstest]
     #[case::unfilled(0, 125, false)]
     #[case::partially_filled(25, 100, true)]
     #[case::short_remaining(0, 100, false)]
@@ -650,7 +724,7 @@ pub(super) mod tests {
         #[case] remaining: i64,
         #[case] invalidated: bool,
     ) {
-        let (mut submission, mut output) = pending();
+        let (mut submission, mut output, _) = pending();
         let id = submission.order.client_order_id();
 
         {
@@ -701,7 +775,7 @@ pub(super) mod tests {
     #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
     async fn pending_command_drop_delivers_one_denial(#[values(false, true)] forced: bool) {
-        let (submission, mut output) = pending();
+        let (submission, mut output, _) = pending();
         let id = submission.order.client_order_id();
         let state = Arc::clone(&submission.state);
         let tasks = TaskGroup::new();
@@ -752,7 +826,7 @@ pub(super) mod tests {
     #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
     async fn canceled_submission_is_denied_without_a_hold() {
-        let (submission, mut output) = pending();
+        let (submission, mut output, _) = pending();
         let id = submission.order.client_order_id();
         let state = Arc::clone(&submission.state);
         state
@@ -792,6 +866,7 @@ pub(super) mod tests {
     #[case(400, "duplicate_client_order_id", false)]
     #[case(409, "duplicate_client_order_id", false)]
     #[case(400, "unrecognized_outcome", false)]
+    #[case(429, "too_many_requests", false)]
     #[case(503, "invalid_order", false)]
     fn failure_classification_requires_definitive_rejection(
         #[case] status: u16,

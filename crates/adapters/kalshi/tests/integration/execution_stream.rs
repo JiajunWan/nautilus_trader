@@ -14,7 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
     future::Future,
     rc::Rc,
@@ -28,9 +28,10 @@ use std::{
 
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use nautilus_common::{
-    cache::Cache,
+    cache::{Cache, external_netting_position_id},
     clients::{DataClient, ExecutionClient},
     clock::VirtualClock,
+    enums::Environment,
     live::runner::{replace_data_event_sender, replace_exec_event_sender, set_exec_event_sender},
     messages::{
         DataEvent, ExecutionEvent,
@@ -41,7 +42,10 @@ use nautilus_common::{
             QueryOrder, SubmitOrder, TradingCommand,
         },
     },
-    msgbus::{publish_instrument, switchboard::get_instrument_topic},
+    msgbus::{
+        self, TypedIntoHandler, publish_instrument,
+        switchboard::{MessagingSwitchboard, get_instrument_topic},
+    },
     testing::wait_until_async,
 };
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
@@ -54,6 +58,7 @@ use nautilus_kalshi::{
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
     data::KalshiDataClient,
     execution::KalshiExecutionClient,
+    factories::KalshiExecutionClientFactory,
     http::{
         client::KalshiHttpClient,
         models::{Event, Field, Market},
@@ -63,7 +68,13 @@ use nautilus_kalshi::{
 use nautilus_live::{
     ExecutionClientCore,
     book::conformance::BookStreamChecker,
-    execution::manager::{ExecutionManager, ExecutionManagerConfig},
+    builder::LiveNodeBuilder,
+    config::{LiveExecutionEngineConfig, LiveNodeConfig},
+    execution::{
+        manager::{ExecutionManager, ExecutionManagerConfig},
+        submission::SubmissionRecoveryPolicy,
+    },
+    node::{NodeRunMode, NodeState},
     runner::AsyncRunner,
     testing::ExecutionHarness,
 };
@@ -213,6 +224,7 @@ impl Peer {
             written: tokio::sync::Notify::new(),
             outcome: Mutex::new(String::from("resting")),
             ack_gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            body_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         });
 
         let changes = Arc::new(MutationPeer {
@@ -228,6 +240,7 @@ impl Peer {
             mode: Mutex::new("success".into()),
             written: tokio::sync::Notify::new(),
             ack_gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            body_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         });
 
         let batches_http = Arc::clone(&batches);
@@ -3649,9 +3662,19 @@ fn bootstrap_opening_position(
     side: OrderSide,
     position_id: PositionId,
 ) -> Position {
+    bootstrap_strategy_position(harness, instrument, side, position_id, "OWNER-001".into())
+}
+
+fn bootstrap_strategy_position(
+    harness: &ExecutionHarness,
+    instrument: &BinaryOption,
+    side: OrderSide,
+    position_id: PositionId,
+    strategy_id: StrategyId,
+) -> Position {
     let fill = OrderFilled::new(
         harness.trader_id(),
-        StrategyId::from("OWNER-001"),
+        strategy_id,
         instrument.id,
         ClientOrderId::from("opening-order"),
         VenueOrderId::from("opening-venue"),
@@ -3935,6 +3958,7 @@ struct SubmissionPeer {
     written: tokio::sync::Notify,
     outcome: Mutex<String>,
     ack_gate: Arc<tokio::sync::Semaphore>,
+    body_gate: Arc<tokio::sync::Semaphore>,
 }
 
 impl SubmissionPeer {
@@ -3974,6 +3998,13 @@ impl SubmissionPeer {
 
         let (status, body) = match mode.as_str() {
             "unknown" => (503, fixtures["error"].to_string()),
+            "rate-limited-json" => (
+                429,
+                json!({"error": {"code": "too_many_requests"}}).to_string(),
+            ),
+            "rate-limited-empty" => (429, String::new()),
+            "rate-limited-truncated" | "rate-limited-bad-gzip" => (429, "x".to_owned()),
+            "rate-limited-delayed" => (429, "{}".to_owned()),
             "post_only" => (400, fixtures["reject_post_only"].to_string()),
             "reject" => (400, fixtures["reject_balance"].to_string()),
             "duplicate" => (409, fixtures["reject_duplicate"].to_string()),
@@ -3981,13 +4012,35 @@ impl SubmissionPeer {
         };
 
         let gate = Arc::clone(&self.ack_gate);
+        let body_gate = Arc::clone(&self.body_gate);
+
         tokio::spawn(async move {
             let permit = gate.acquire().await.unwrap();
             permit.forget();
-            let response = format!(
-                "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+
+            if mode == "disconnect" {
+                return;
+            }
+
+            let (length, encoding) = match mode.as_str() {
+                "rate-limited-truncated" => (5, ""),
+                "rate-limited-bad-gzip" => (body.len(), "Content-Encoding: gzip\r\n"),
+                _ => (body.len(), ""),
+            };
+            let headers = format!(
+                "HTTP/1.1 {status} Response\r\nContent-Length: {length}\r\n{encoding}Connection: close\r\n\r\n"
             );
+
+            if mode == "rate-limited-delayed" {
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                // Keep the body withheld until the test releases it: the
+                // rejection must come from the 429 headers alone.
+                let _body_permit = body_gate.acquire().await.unwrap();
+                let _ = stream.write_all(body.as_bytes()).await;
+                return;
+            }
+
+            let response = headers + &body;
             let _ = stream.write_all(response.as_bytes()).await;
         });
     }
@@ -4299,6 +4352,179 @@ async fn native_gtc_reserves_exact_funds_and_reconnects_without_replay(
 
 fn dec(value: &str) -> Decimal {
     value.parse().unwrap()
+}
+
+#[rstest]
+#[case::structured("rate-limited-json")]
+#[case::empty("rate-limited-empty")]
+#[case::truncated("rate-limited-truncated")]
+#[case::bad_gzip("rate-limited-bad-gzip")]
+#[case::delayed("rate-limited-delayed")]
+#[case::lost_response("disconnect")]
+#[tokio::test]
+async fn single_submit_429_and_lost_response_recovery_at_shutdown(#[case] mode: &str) {
+    // A LiveNode owns process-wide runtime state
+    static NODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _node = NODE.lock().await;
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::new(None).await;
+        {
+            let mut market = peer.market.lock().unwrap();
+            market["open_time"] = "2020-01-01T00:00:00Z".into();
+            market["close_time"] = "2100-01-01T00:00:00Z".into();
+        }
+        *peer.submissions.outcome.lock().unwrap() = mode.into();
+        let account_id = peer.config.account_id;
+        let trader_id = "TEST-001".into();
+        let config = LiveNodeConfig {
+            environment: Environment::Live,
+            trader_id,
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: false,
+                inflight_check_interval_ms: 200,
+                inflight_check_threshold_ms: 500,
+                inflight_check_retries: 5,
+                submission_recovery_policy: SubmissionRecoveryPolicy::RetainUnresolved,
+                ..Default::default()
+            },
+            delay_post_stop: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .add_exec_client(
+                None,
+                Box::new(KalshiExecutionClientFactory::new()),
+                Box::new(peer.config.clone()),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let cache = node.kernel().cache.clone();
+        let engine = Rc::downgrade(&node.kernel().exec_engine);
+        let handle = node.handle();
+        let instrument = bootstrap_instrument();
+        let id = ClientOrderId::from(mode);
+        let client = *KALSHI_CLIENT_ID;
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id)
+            .strategy_id(StrategyId::from("NATIVE-001"))
+            .instrument_id(instrument.id)
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.25"))
+            .price(Price::from("0.600000"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        cache.borrow_mut().add_instrument(instrument.into()).unwrap();
+        let queries = Rc::new(Cell::new(0));
+        let status = || cache.borrow().order(&id).unwrap().status();
+        let locked = || {
+            let cache = cache.borrow();
+            let account = cache.account(&account_id).unwrap();
+            account.last_event().unwrap().balances[0].locked.as_decimal()
+        };
+        let driver = async {
+            wait_until_async(|| async { handle.is_running() }, Duration::from_secs(8)).await;
+            msgbus::register_trading_command_endpoint(
+                MessagingSwitchboard::exec_engine_execute(),
+                TypedIntoHandler::from({
+                    let queries = queries.clone();
+                    move |command: TradingCommand| {
+                        if matches!(&command, TradingCommand::QueryOrder(q) if q.client_order_id == id) {
+                            queries.set(queries.get() + 1);
+                        }
+                        engine.upgrade().unwrap().borrow().execute(command);
+                    }
+                }),
+            );
+            msgbus::send_trading_command(
+                MessagingSwitchboard::exec_engine_queue_execute(),
+                TradingCommand::SubmitOrder(SubmitOrder::from_order(
+                    &order,
+                    trader_id,
+                    Some(client),
+                    None,
+                    UUID4::new(),
+                    get_atomic_clock_realtime().get_time_ns(),
+                )),
+            );
+            peer.submissions.written.notified().await;
+            wait_until_async(
+                || async { status() == OrderStatus::Submitted && locked() == dec("0.75") },
+                Duration::from_secs(2),
+            )
+            .await;
+            peer.submissions.ack_gate.add_permits(1);
+
+            if mode == "rate-limited-delayed" {
+                // The body stays withheld until the order is Rejected and the
+                // locked cash is zero: the rejection must come from the 429
+                // headers alone, before any body arrives.
+                wait_until_async(
+                    || async { status() == OrderStatus::Rejected && locked() == Decimal::ZERO },
+                    Duration::from_secs(5),
+                )
+                .await;
+                peer.submissions.body_gate.add_permits(1);
+            }
+
+            if mode == "disconnect" {
+                wait_until_async(|| async { queries.get() > 0 }, Duration::from_secs(3)).await;
+                assert_eq!(status(), OrderStatus::Submitted);
+                let fixtures = serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+                let request = peer.submissions.writes.lock().unwrap()[0].clone();
+                SubmissionPeer::create(&request, &fixtures, &peer.orders, "resting", "late-order");
+                wait_until_async(|| async { status() == OrderStatus::Accepted }, Duration::from_secs(7)).await;
+            } else {
+                // Allow the node to run all five inflight checks and exhaust the original budget
+                tokio::time::sleep(Duration::from_millis(3_500)).await;
+            }
+
+            handle.stop();
+        };
+
+        let (shutdown, ()) = tokio::join!(node.run_with_mode(NodeRunMode::Hosted), driver);
+        assert_eq!(node.state(), NodeState::Stopped);
+        let writes = peer.submissions.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["client_order_id"], id.as_str());
+        let cache = cache.borrow();
+        let order = cache.order(&id).unwrap();
+        let inflight = cache.orders_inflight_count(None, None, None, None, None);
+        eprintln!(
+            "id={id} posts={} status={:?} queries={} inflight={inflight} locked={} shutdown={shutdown:?}",
+            writes.len(),
+            order.status(),
+            queries.get(),
+            locked()
+        );
+        let mut events = order.events().into_iter().skip(1);
+        assert!(matches!(events.next(), Some(OrderEventAny::Submitted(_))));
+        if mode == "disconnect" {
+            assert!(queries.get() > 0);
+            assert_eq!(order.venue_order_id(), Some("late-order".into()));
+            assert!(matches!(events.next(), Some(OrderEventAny::Accepted(_))));
+        } else {
+            assert_eq!(order.status(), OrderStatus::Rejected);
+            assert_eq!(queries.get(), 0);
+            assert_eq!(inflight, 0);
+            assert_eq!(cache.orders_open_count(None, None, None, None, None), 0);
+            assert_eq!(cache.orders_active_local_count(None, None, None, None, None), 0);
+            let Some(OrderEventAny::Rejected(rejection)) = events.next() else {
+                panic!("expected OrderRejected for {id}");
+            };
+            assert_eq!(rejection.client_order_id, id);
+            assert_eq!(rejection.reason.as_str(), "rate limited (HTTP 429)");
+            assert!(!rejection.due_post_only);
+            assert_eq!(locked(), Decimal::ZERO);
+        }
+        assert!(events.next().is_none());
+        shutdown.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[rstest]
@@ -7309,6 +7535,82 @@ async fn native_reduce_only_ioc_uses_account_net_across_strategies(
     .unwrap();
 }
 
+#[rstest]
+#[case::unbound(false)]
+#[case::explicit(true)]
+#[tokio::test]
+async fn native_reduce_only_accepts_scoped_external_netting_position(#[case] explicit: bool) {
+    tokio::time::timeout(Duration::from_secs(18), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.market.lock().unwrap()["open_time"] = "2020-01-01T00:00:00Z".into();
+        peer.market.lock().unwrap()["close_time"] = "2100-01-01T00:00:00Z".into();
+        *peer.submissions.outcome.lock().unwrap() = "immediate".into();
+        let instrument = bootstrap_instrument();
+        let (harness, mut client, mut output, _data) =
+            bootstrap_consumer(&peer, &instrument, false);
+        let strategy_id = StrategyId::external();
+        let position_id = external_netting_position_id(instrument.id, harness.account_id());
+        bootstrap_strategy_position(
+            &harness,
+            &instrument,
+            OrderSide::Buy,
+            position_id,
+            strategy_id,
+        );
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut position = fixtures["positions"]["market_positions"][0].clone();
+        position["ticker"] = instrument.id.symbol.as_str().into();
+        position["position_fp"] = "0.25".into();
+        *peer.positions.lock().unwrap() =
+            json!({"market_positions":[position],"event_positions":[],"cursor":""});
+
+        client.start().unwrap();
+        replay_bootstrap(&connect_consuming_accounts(&mut client, &mut output).await);
+        harness.register_client(Box::new(client)).unwrap();
+        peer.submissions.ack_gate.add_permits(1);
+
+        let order = native_order_builder(&harness, "reduce-external-scoped", OrderSide::Sell)
+            .strategy_id(strategy_id)
+            .quantity(Quantity::from("0.10"))
+            .time_in_force(TimeInForce::Ioc)
+            .reduce_only(true)
+            .build();
+        let cmd = SubmitOrder::from_order(
+            &order,
+            harness.trader_id(),
+            Some(harness.client_id()),
+            explicit.then_some(position_id),
+            UUID4::new(),
+            UnixNanos::default(),
+        );
+        harness
+            .exec_engine()
+            .borrow_mut()
+            .execute(TradingCommand::SubmitOrder(cmd));
+        let id = order.client_order_id();
+        native_wait(&mut output, || native_status(&harness, id).is_closed()).await;
+        assert_eq!(native_status(&harness, id), OrderStatus::Canceled);
+
+        {
+            let writes = peer.submissions.writes.lock().unwrap();
+
+            let [request] = writes.as_slice() else {
+                panic!("Expected one Kalshi submission");
+            };
+
+            assert_eq!(request["client_order_id"], id.as_str());
+            assert_eq!(request["side"], "ask");
+            assert_eq!(request["count"], "0.1");
+            assert_eq!(request["reduce_only"], true);
+        }
+
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn native_reduce_only_requires_recovery_readiness() {
     tokio::time::timeout(Duration::from_secs(18), async {
@@ -10282,6 +10584,7 @@ struct BatchPeer {
     mode: Mutex<String>,
     written: tokio::sync::Notify,
     ack_gate: Arc<tokio::sync::Semaphore>,
+    body_gate: Arc<tokio::sync::Semaphore>,
 }
 
 impl BatchPeer {
@@ -10347,6 +10650,8 @@ impl BatchPeer {
 
         let (status, body) = if mode == "whole-reject" {
             (400, fixtures["reject_batch"].to_string())
+        } else if mode == "rate-limited-delayed" {
+            (429, "{}".to_string())
         } else if matches!(mode.as_str(), "lost" | "unknown" | "partial-unknown") {
             (503, fixtures["error"].to_string())
         } else {
@@ -10355,13 +10660,27 @@ impl BatchPeer {
 
         self.written.notify_one();
         let gate = Arc::clone(&self.ack_gate);
+        let body_gate = Arc::clone(&self.body_gate);
+        let delayed = mode == "rate-limited-delayed";
+
         tokio::spawn(async move {
             let permit = gate.acquire().await.unwrap();
             permit.forget();
-            let response = format!(
-                "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            let headers = format!(
+                "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
+
+            if delayed {
+                // Send the 429 headers, then hold the body back until the test
+                // releases it: both rejections must come from the headers alone.
+                let _ = stream.write_all(headers.as_bytes()).await;
+                let _body_permit = body_gate.acquire().await.unwrap();
+                let _ = stream.write_all(body.as_bytes()).await;
+                return;
+            }
+
+            let response = headers + &body;
             let _ = stream.write_all(response.as_bytes()).await;
         });
     }
@@ -10415,7 +10734,8 @@ impl BatchPeer {
             child,
             fixtures,
             orders,
-            if matches!(mode, "unknown" | "whole-reject") || mode == "partial-unknown" && index > 0
+            if matches!(mode, "unknown" | "whole-reject" | "rate-limited-delayed")
+                || mode == "partial-unknown" && index > 0
             {
                 "unknown"
             } else {
@@ -10705,6 +11025,98 @@ async fn native_batch_list_correlates_each_child_and_recovers(
             }
         }
 
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn batch_submit_429_rejects_both_children_on_headers_and_releases_locked_cash() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::with_scope(None, 2, 0).await;
+        peer.balance.lock().unwrap()["balance_dollars"] = "10.0001".into();
+        *peer.batches.mode.lock().unwrap() = "rate-limited-delayed".into();
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+
+        let connected = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+
+        assert!(connected());
+
+        let orders: Vec<_> = (0..2)
+            .map(|i| {
+                native_order_builder(&harness, &format!("batch-429-{i}"), OrderSide::Buy)
+                    .quantity(Quantity::from(format!("0.{}", i + 1).as_str()))
+                    .post_only(true)
+                    .build()
+            })
+            .collect();
+
+        // Withhold recovery balances so they cannot restore readiness for the batch
+        peer.balance_gate
+            .forget_permits(peer.balance_gate.available_permits());
+        native_list(&harness, &orders);
+        peer.batches.written.notified().await;
+        assert!(!connected());
+        native_wait(&mut output, || {
+            orders.iter().all(|order| {
+                native_status(&harness, order.client_order_id()) == OrderStatus::Submitted
+            }) && native_balance(&harness).locked.as_decimal() == dec("0.18")
+        })
+        .await;
+
+        peer.batches.ack_gate.add_permits(1);
+
+        let events = native_wait(&mut output, || {
+            orders.iter().all(|order| {
+                native_status(&harness, order.client_order_id()) == OrderStatus::Rejected
+            }) && native_balance(&harness).locked.as_decimal() == Decimal::ZERO
+        })
+        .await;
+
+        wait_until_async(|| async { connected() }, Duration::from_secs(2)).await;
+
+        peer.batches.body_gate.add_permits(1);
+
+        let writes = peer.batches.writes.lock().unwrap().clone();
+        assert_eq!(writes.len(), 1);
+        assert!(
+            writes[0]
+                .0
+                .starts_with("POST /portfolio/events/orders/batched ")
+        );
+        assert_eq!(writes[0].1["orders"].as_array().unwrap().len(), 2);
+        assert_eq!(peer.orders.lock().unwrap()["orders"], json!([]));
+
+        let rejections: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Rejected(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(rejections.len(), 2);
+
+        for order in &orders {
+            let rejection = rejections
+                .iter()
+                .find(|event| event.client_order_id == order.client_order_id())
+                .unwrap_or_else(|| panic!("expected rejection for {}", order.client_order_id()));
+            assert_eq!(rejection.reason.as_str(), "rate limited (HTTP 429)");
+            assert!(!rejection.due_post_only);
+        }
+
+        assert_eq!(native_balance(&harness).locked.as_decimal(), Decimal::ZERO);
+        peer.balance_gate
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
         native_disconnect(&harness).await;
     })
     .await
