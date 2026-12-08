@@ -200,11 +200,7 @@ pub(super) async fn snapshot(
         orders.insert(order.id.clone(), order);
     }
 
-    let nested: HashSet<_> = orders
-        .values()
-        .filter(|order| order.is_combo())
-        .flat_map(|order| order.legs.iter().flatten().map(|leg| leg.id.as_str()))
-        .collect();
+    let nested = nested_combo_leg_ids(&orders);
     let missing: HashSet<_> = activities
         .iter()
         .map(|activity| activity.order_id.as_str())
@@ -238,6 +234,14 @@ pub(super) async fn snapshot(
         activities,
         complete,
     })
+}
+
+fn nested_combo_leg_ids(orders: &BTreeMap<String, BrokerOrder>) -> HashSet<&str> {
+    orders
+        .values()
+        .filter(|order| order.is_combo())
+        .flat_map(|order| order.legs.iter().flatten().map(|leg| leg.id.as_str()))
+        .collect()
 }
 
 impl Snapshot {
@@ -312,10 +316,16 @@ impl Snapshot {
         Ok(())
     }
 
+    fn fill_orders(&self) -> impl Iterator<Item = (&FillActivity, Option<&BrokerOrder>)> {
+        self.activities
+            .iter()
+            .map(|activity| (activity, self.orders.get(&activity.order_id)))
+    }
+
     pub(super) fn simple_fills(&self) -> impl Iterator<Item = (&FillActivity, &BrokerOrder)> {
-        self.activities.iter().filter_map(|activity| {
-            let order = self.orders.get(&activity.order_id)?;
-            order.supported().then_some((activity, order))
+        self.fill_orders().filter_map(|(activity, order)| {
+            let order = order.filter(|row| row.supported())?;
+            Some((activity, order))
         })
     }
 
@@ -359,7 +369,20 @@ impl Snapshot {
             }
         }
         let mut seen = HashSet::new();
-        for (activity, order) in self.simple_fills() {
+        let mut omitted_combo_fills = 0;
+        let mut nested_legs = None;
+        for (activity, order) in self.fill_orders() {
+            let Some(order) = order.filter(|row| row.supported()) else {
+                if start.is_some()
+                    && (order.is_some_and(BrokerOrder::is_combo_leg)
+                        || nested_legs
+                            .get_or_insert_with(|| nested_combo_leg_ids(&self.orders))
+                            .contains(activity.order_id.as_str()))
+                {
+                    omitted_combo_fills += 1;
+                }
+                continue;
+            };
             let id = order.report_client_id(state.broker_order_client_id(order)?)?;
             let fill = activity.to_report(account_id, Some(id), ts_init)?;
             if let Some(missing) = missing_qty.get_mut(&fill.venue_order_id)
@@ -368,6 +391,12 @@ impl Snapshot {
                 *missing -= fill.last_qty.as_decimal();
             }
             fills.push(fill);
+        }
+        if omitted_combo_fills > 0 {
+            log::warn!(
+                "Alpaca bounded startup history omits {omitted_combo_fills} combo leg fill activities"
+            );
+            self.complete = false;
         }
         for (venue_id, missing) in missing_qty {
             if missing > rust_decimal::Decimal::ZERO {

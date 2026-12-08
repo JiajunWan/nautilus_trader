@@ -197,9 +197,7 @@ impl<'de> Deserialize<'de> for BrokerOrder {
 
         // Only the parent specifies an mleg order's execution type,
         // individual legs carry the mleg class and their own symbol.
-        if order.order_type.is_empty()
-            && (order.order_class.as_deref() != Some("mleg") || order.symbol.is_empty())
-        {
+        if order.order_type.is_empty() && !order.is_combo_leg() {
             return Err(serde::de::Error::missing_field("type"));
         }
         Ok(order)
@@ -209,6 +207,10 @@ impl<'de> Deserialize<'de> for BrokerOrder {
 impl BrokerOrder {
     pub(super) fn is_combo(&self) -> bool {
         self.order_class.as_deref() == Some("mleg") && self.symbol.is_empty()
+    }
+
+    pub(super) fn is_combo_leg(&self) -> bool {
+        self.order_class.as_deref() == Some("mleg") && !self.symbol.is_empty()
     }
 
     pub(super) fn is_working_combo(&self) -> bool {

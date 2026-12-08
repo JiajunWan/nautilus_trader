@@ -26,7 +26,11 @@ use std::{
     time::Duration,
 };
 
-use axum::{Json, Router, extract::Query, routing::get};
+use axum::{
+    Json, Router,
+    extract::{Path, Query},
+    routing::get,
+};
 use nautilus_alpaca::{
     common::ALPACA_VENUE, config::AlpacaExecutionClientConfig, execution::AlpacaExecutionClient,
 };
@@ -498,6 +502,86 @@ fn order_row(id: &str) -> serde_json::Value {
     json!({"id":id, "client_order_id":id, "symbol":"SPY", "asset_class":"us_equity",
         "type":"limit", "side":"buy", "time_in_force":"day", "status":"new", "qty":"1",
         "filled_qty":"0", "limit_price":"600.00", "created_at":"2026-11-27T15:30:00Z"})
+}
+
+#[rstest]
+#[case::flat("flat", true)]
+#[case::nested("nested", true)]
+#[case::order_detail("detail", true)]
+#[case::outside_window("flat", false)]
+#[tokio::test]
+async fn startup_marks_omitted_combo_leg_fills_incomplete(
+    #[case] shape: &'static str,
+    #[case] in_window: bool,
+) {
+    let now = jiff::Timestamp::now();
+    let timestamp = now.to_string();
+    let combo_time = if in_window {
+        timestamp.clone()
+    } else {
+        now.checked_sub(jiff::SignedDuration::from_secs(120))
+            .unwrap()
+            .to_string()
+    };
+    let leg = json!({
+        "id":"leg","client_order_id":"external-leg","symbol":"SPY261218C00650000",
+        "asset_class":"us_option","order_class":"mleg","side":"buy","time_in_force":"day",
+        "status":"filled","qty":"1","filled_qty":"1","created_at":combo_time
+    });
+    let parent = json!({
+        "id":"combo","client_order_id":"external-combo","order_class":"mleg",
+        "type":"limit","time_in_force":"day","status":"filled","qty":"1","filled_qty":"1",
+        "created_at":combo_time,"legs":(shape == "nested").then(|| vec![leg.clone()])
+    });
+    let mut filled = order_row("filled");
+    filled["status"] = json!("filled");
+    filled["filled_qty"] = json!("1");
+    filled["created_at"] = json!(timestamp);
+
+    let detail = leg.clone();
+    let app = Router::new()
+        .route("/v2/orders", get(move |Query(query): Query<HashMap<String, String>>| {
+            let rows = if query["status"] == "open" {
+                vec![order_row("working")]
+            } else {
+                vec![filled.clone(), if shape == "flat" { leg.clone() } else { parent.clone() }]
+            };
+            async move { Json(rows) }
+        }))
+        .route("/v2/orders/{id}", get(move |Path(id): Path<String>| {
+            assert_eq!(id, "leg");
+            assert_eq!(shape, "detail");
+            let row = detail.clone();
+            async move { Json(row) }
+        }))
+        .route("/v2/account/activities/FILL", get(move || {
+            let rows = json!([
+                {"id":"stock-fill","order_id":"filled","symbol":"SPY","qty":"1","side":"buy",
+                 "cum_qty":"1","price":"600.00","transaction_time":timestamp},
+                {"id":"combo-fill","order_id":"leg","symbol":"SPY261218C00650000","qty":"1",
+                 "side":"buy","cum_qty":"1","price":"1.00","transaction_time":combo_time}
+            ]);
+            async move { Json(rows) }
+        }))
+        .route("/v2/positions", get(|| async {
+            Json(json!([{"symbol":"SPY","asset_class":"us_equity","qty":"1","side":"long","avg_entry_price":"600.00"}]))
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (client, _) = execution_client(origin);
+    let mass = client.generate_mass_status(Some(1)).await.unwrap().unwrap();
+    assert_eq!(mass.reports_complete(), !in_window);
+    assert_eq!(mass.order_reports().len(), 2);
+    assert_eq!(
+        mass.order_reports()[&VenueOrderId::from("working")].order_status,
+        OrderStatus::Accepted
+    );
+    assert_eq!(mass.fill_reports().len(), 1);
+    assert_eq!(mass.fill_reports()[&VenueOrderId::from("filled")].len(), 1);
+    let positions = &mass.position_reports()[&InstrumentId::from("SPY.ALPACA")];
+    assert_eq!(positions[0].quantity, Quantity::from(1));
+    server.abort();
 }
 
 #[rstest]

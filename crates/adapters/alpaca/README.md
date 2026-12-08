@@ -529,6 +529,9 @@ equity and single-leg option orders against the distinct fills returned for each
 order ID. If these fills account for less than the order's cumulative filled quantity,
 it returns the available reports and marks the window incomplete. Replacement chains
 and orders submitted before the window are excluded from this quantity check.
+If a bounded snapshot omits broker-reported combo leg fill activities, it also
+marks the window incomplete and preserves the available orders, fills, and
+positions.
 
 An order placed outside Nautilus is imported by the execution engine as an
 external order. To claim external orders at startup, configure
