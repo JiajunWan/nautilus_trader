@@ -345,6 +345,13 @@ impl BrokerOrder {
         Ok(report)
     }
 
+    pub(super) fn report_client_id(
+        &self,
+        known: Option<ClientOrderId>,
+    ) -> anyhow::Result<ClientOrderId> {
+        known.map_or_else(|| self.client_id(), Ok)
+    }
+
     pub(super) fn client_id(&self) -> anyhow::Result<ClientOrderId> {
         Ok(ClientOrderId::new_checked(&self.client_order_id)?)
     }

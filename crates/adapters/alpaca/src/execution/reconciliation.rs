@@ -360,10 +360,8 @@ impl Snapshot {
         }
         let mut seen = HashSet::new();
         for (activity, order) in self.simple_fills() {
-            let id = state
-                .broker_order_client_id(order)?
-                .or(Some(order.client_id()?));
-            let fill = activity.to_report(account_id, id, ts_init)?;
+            let id = order.report_client_id(state.broker_order_client_id(order)?)?;
+            let fill = activity.to_report(account_id, Some(id), ts_init)?;
             if let Some(missing) = missing_qty.get_mut(&fill.venue_order_id)
                 && seen.insert(fill.trade_id)
             {

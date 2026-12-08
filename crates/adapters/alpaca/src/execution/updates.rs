@@ -683,10 +683,9 @@ impl OrderState {
         {
             return Ok(None);
         }
-        let client_id = client_id.or(Some(order.client_id()?));
         Ok(Some(order.to_report_for(
             account_id,
-            client_id,
+            Some(order.report_client_id(client_id)?),
             ts_init,
             combo.map(Into::into),
         )?))
@@ -1120,7 +1119,7 @@ impl OrderState {
             }
             let report = update.order.to_report(
                 emitter.account_id(),
-                client_id.or(Some(update.order.client_id()?)),
+                Some(update.order.report_client_id(client_id)?),
                 get_atomic_clock_realtime().get_time_ns(),
             )?;
             if update.is_fill() {
@@ -1347,6 +1346,42 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::blank("   ")]
+    #[case::non_ascii("ordre-é")]
+    #[case::different("broker-alias")]
+    fn stream_reports_keep_bound_identity(#[case] echo: &str) {
+        let (mut state, emitter, mut rx) = execution_rig();
+        let local = ClientOrderId::from("recovered");
+        let venue = VenueOrderId::from("venue-a");
+        state.bind_venue_id(venue, local);
+        let fill = update("fill", "filled", venue.as_str(), echo);
+        state.handle(&fill, &emitter).unwrap();
+
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) =
+            rx.try_recv().unwrap()
+        else {
+            panic!("Expected an order report with its fill");
+        };
+        assert_eq!(report.client_order_id, Some(local));
+        assert_eq!(report.venue_order_id, venue);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].client_order_id, Some(local));
+        assert_eq!(fills[0].venue_order_id, venue);
+    }
+
+    #[test]
+    fn unbound_report_rejects_invalid_client_id() {
+        let (state, emitter, _) = execution_rig();
+        let row = update("new", "new", "unknown", "   ").order;
+        assert!(
+            state
+                .order_report(&row, emitter.account_id(), None, 0.into())
+                .is_err()
+        );
     }
 
     #[rstest]

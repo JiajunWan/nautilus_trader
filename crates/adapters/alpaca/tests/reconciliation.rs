@@ -87,8 +87,14 @@ fn execution_client(origin: String) -> (AlpacaExecutionClient, Rc<RefCell<Cache>
     (AlpacaExecutionClient::new(core, &config).unwrap(), cache)
 }
 
+#[rstest]
+#[case::external("external-filled", None)]
+#[case::bound("   ", Some("LOCAL"))]
 #[tokio::test]
-async fn startup_retains_old_working_orders_and_resolves_fill_only_orders() {
+async fn startup_retains_old_working_orders_and_resolves_fill_only_orders(
+    #[case] echo: &'static str,
+    #[case] bound: Option<&str>,
+) {
     let fill_time = jiff::Timestamp::now().to_string();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -101,7 +107,7 @@ async fn startup_retains_old_working_orders_and_resolves_fill_only_orders() {
             "created_at": "2026-11-18T15:30:00Z",
         });
         let filled = json!({
-            "id": "old-filled", "client_order_id": "external-filled", "symbol": "QQQ",
+            "id": "old-filled", "client_order_id": echo, "symbol": "QQQ",
             "asset_class": "us_equity", "type": "limit", "side": "buy", "time_in_force": "day",
             "status": "filled", "qty": "1", "filled_qty": "1", "filled_avg_price": "650.00",
             "limit_price": "650.00", "created_at": "2026-11-18T15:30:00Z",
@@ -151,7 +157,17 @@ async fn startup_retains_old_working_orders_and_resolves_fill_only_orders() {
             socket.write_all(response.as_bytes()).await.unwrap();
         }
     });
-    let (client, _) = execution_client(origin);
+    let (client, cache) = execution_client(origin);
+    let venue = VenueOrderId::from("old-filled");
+    if let Some(id) = bound {
+        bind_order(
+            &client,
+            &cache,
+            InstrumentId::from("QQQ.ALPACA"),
+            venue,
+            ClientOrderId::from(id),
+        );
+    }
     let mass = client.generate_mass_status(Some(1)).await.unwrap().unwrap();
     assert!(mass.lookback_start().is_some() && mass.reports_complete());
     let orders = mass.order_reports();
@@ -164,13 +180,12 @@ async fn startup_retains_old_working_orders_and_resolves_fill_only_orders() {
         orders[&VenueOrderId::from("old-resting")].client_order_id,
         Some(ClientOrderId::from("external-resting")),
     );
+    let expected = Some(ClientOrderId::from(bound.unwrap_or(echo)));
+    assert_eq!(orders[&venue].client_order_id, expected);
     let fills = mass.fill_reports();
-    let known = &fills[&VenueOrderId::from("old-filled")];
+    let known = &fills[&venue];
     assert_eq!(known.len(), 1);
-    assert_eq!(
-        known[0].client_order_id,
-        Some(ClientOrderId::from("external-filled"))
-    );
+    assert_eq!(known[0].client_order_id, expected);
     assert_eq!(known[0].last_qty, Quantity::from(1));
     assert_eq!(known[0].last_px, Price::from("650.00"));
     let positions = mass.position_reports();
