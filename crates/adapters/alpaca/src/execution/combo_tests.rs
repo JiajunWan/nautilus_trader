@@ -129,6 +129,31 @@ fn response(id: &str, status: &str, [long, short]: [&str; 2]) -> Value {
 }
 
 #[rstest]
+fn targeted_combo_uses_leg_identity_across_replacements() {
+    let mut previous: BrokerOrder =
+        serde_json::from_value(response("A", "replaced", INDEX_LEGS)).unwrap();
+    let mut next: BrokerOrder = serde_json::from_value(response("B", "new", INDEX_LEGS)).unwrap();
+    previous.replaced_by = Some(next.id.clone());
+    next.replaces = Some(previous.id.clone());
+    next.legs.as_mut().unwrap().reverse();
+    assert!(previous.links_to(&next));
+    let (spread, _) = previous.spread_ids().unwrap();
+    let state = OrderState::default();
+    assert!(
+        state
+            .validate_query_row(&next, None, Some(spread), true)
+            .is_ok()
+    );
+    next.legs.as_mut().unwrap()[0].symbol = EQUITY_LEGS[0].into();
+    assert!(!previous.links_to(&next));
+    assert!(
+        state
+            .validate_query_row(&next, None, Some(spread), true)
+            .is_err()
+    );
+}
+
+#[rstest]
 #[case::missing(None)]
 #[case::null(Some(Value::Null))]
 fn requires_type_for_parents_and_standalone_orders(#[case] order_type: Option<Value>) {

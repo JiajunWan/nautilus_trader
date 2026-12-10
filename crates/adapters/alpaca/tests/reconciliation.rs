@@ -705,3 +705,160 @@ async fn bound_fills_and_position_errors_match_inline_reports() {
     assert_eq!(worker.to_string(), inline.to_string());
     server.abort();
 }
+
+#[rstest]
+#[case::uuid("wrong-uuid", false)]
+#[case::instrument("wrong-instrument", false)]
+#[case::backlink("wrong-backlink", false)]
+#[case::forward_id("wrong-forward-id", false)]
+#[case::successor_instrument("wrong-successor-instrument", false)]
+#[case::successor_side("wrong-side", false)]
+#[case::registered_owner("wrong-owner", false)]
+#[case::foreign_predecessor("foreign-predecessor", false)]
+#[case::unrelated_hint("unrelated-hint", false)]
+#[case::cycle("cycle", false)]
+#[case::missing_successor("missing-successor", false)]
+#[case::bound_uuid_with_bad_echo("bound", true)]
+#[case::valid_chain("chain", true)]
+#[case::known_chain_hint("chain-hint", true)]
+#[case::venue_only_chain("venue-only", true)]
+#[tokio::test]
+async fn targeted_order_checks_identity_before_applying_a_replacement(
+    #[case] scenario: &'static str,
+    #[case] valid: bool,
+) {
+    let app = Router::new().route(
+        "/v2/orders/{id}",
+        get(move |Path(id): Path<String>| async move {
+            let mut row = order_row(&id);
+            if scenario == "missing-successor" && id == "end" {
+                return (axum::http::StatusCode::NOT_FOUND, Json(row));
+            }
+            match id.as_str() {
+                "start" => {
+                    row["client_order_id"] = json!("   ");
+                    if scenario == "foreign-predecessor" {
+                        row["replaces"] = json!("foreign");
+                    }
+                    if scenario != "bound" {
+                        row["replaced_by"] = json!("middle");
+                        row["status"] = json!("replaced");
+                    }
+                    if scenario == "wrong-uuid" {
+                        row["id"] = json!("stray");
+                    }
+                    if scenario == "wrong-instrument" {
+                        row["symbol"] = json!("QQQ");
+                    }
+                }
+                "middle" => {
+                    row["replaces"] = json!(if scenario == "wrong-backlink" {
+                        "stray"
+                    } else {
+                        "start"
+                    });
+                    row["replaced_by"] = json!(if scenario == "cycle" { "middle" } else { "end" });
+                    row["status"] = json!("replaced");
+                }
+                "end" => {
+                    row["replaces"] = json!("middle");
+                    if scenario == "wrong-forward-id" {
+                        row["id"] = json!("other");
+                    }
+                    if scenario == "wrong-successor-instrument" {
+                        row["symbol"] = json!("QQQ");
+                    }
+                    if scenario == "wrong-side" {
+                        row["side"] = json!("sell");
+                    }
+                }
+                _ => panic!("unexpected order URL"),
+            }
+            (axum::http::StatusCode::OK, Json(row))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, cache) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    let original = VenueOrderId::from("start");
+    let local = ClientOrderId::from("LOCAL");
+    bind_order(&client, &cache, instrument, original, local);
+    if matches!(scenario, "wrong-owner" | "foreign-predecessor") {
+        bind_order(
+            &client,
+            &cache,
+            instrument,
+            VenueOrderId::from(if scenario == "wrong-owner" {
+                "end"
+            } else {
+                "foreign"
+            }),
+            ClientOrderId::from("OTHER"),
+        );
+    }
+    let hint = match scenario {
+        "chain-hint" => VenueOrderId::from("end"),
+        "unrelated-hint" => VenueOrderId::from("unrelated"),
+        _ => original,
+    };
+    let query = GenerateOrderStatusReport::new(
+        UUID4::new(),
+        0.into(),
+        Some(instrument),
+        (scenario != "venue-only").then_some(local),
+        Some(hint),
+        None,
+        None,
+    );
+    let result = client.generate_order_status_report(&query).await;
+    if valid {
+        let report = result.unwrap().unwrap();
+        assert_eq!(report.client_order_id, Some(local));
+        assert_eq!(
+            report.venue_order_id.as_str(),
+            if scenario == "bound" { "start" } else { "end" }
+        );
+    } else {
+        assert!(result.is_err(), "unexpected report {result:?}");
+        assert_eq!(
+            cache.borrow().order(&local).unwrap().venue_order_id(),
+            Some(original)
+        );
+    }
+    server.abort();
+}
+
+#[rstest]
+#[case::no_order("missing")]
+#[case::matching_echo("LOCAL")]
+#[case::wrong_echo("DIFFERENT")]
+#[tokio::test]
+async fn client_id_lookup_distinguishes_absence_from_wrong_owner(#[case] echo: &'static str) {
+    let app = Router::new().route(
+        "/v2/orders:by_client_order_id",
+        get(move || async move {
+            let mut order = order_row("broker");
+            order["client_order_id"] = json!(echo);
+            let status = if echo == "missing" {
+                axum::http::StatusCode::NOT_FOUND
+            } else {
+                axum::http::StatusCode::OK
+            };
+            (status, Json(order))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let local = ClientOrderId::from("LOCAL");
+    let query =
+        GenerateOrderStatusReport::new(UUID4::new(), 0.into(), None, Some(local), None, None, None);
+    let result = client.generate_order_status_report(&query).await;
+    match echo {
+        "missing" => assert!(result.unwrap().is_none()),
+        "LOCAL" => assert_eq!(result.unwrap().unwrap().client_order_id, Some(local)),
+        _ => assert!(result.is_err()),
+    }
+    server.abort();
+}

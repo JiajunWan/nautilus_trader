@@ -337,7 +337,7 @@ pub(super) fn bind_snapshot_replacements(
             if state.client_for(VenueOrderId::new_checked(id)?).is_some() {
                 break;
             }
-            let Some(previous) = rows.get(id).filter(|row| links_to(row, next)) else {
+            let Some(previous) = rows.get(id).filter(|row| row.links_to(next)) else {
                 break;
             };
             if chain.iter().any(|row| row.id == previous.id) {
@@ -424,7 +424,7 @@ async fn replacement_history(
             None => reports::exact_order(http, venue).await?,
         };
         ensure!(
-            previous.id == *id && links_to(&previous, &next),
+            previous.id == *id && previous.links_to(&next),
             "Alpaca order {id} does not confirm replacement {}",
             next.id,
         );
@@ -433,12 +433,6 @@ async fn replacement_history(
     }
     rows.reverse();
     Ok(rows)
-}
-
-fn links_to(previous: &BrokerOrder, next: &BrokerOrder) -> bool {
-    previous.replaced_by.as_deref() == Some(next.id.as_str())
-        && previous.symbol == next.symbol
-        && previous.side == next.side
 }
 
 fn set_current_target(report: &OrderStatusReport, expected: &mut FillQuantities) {

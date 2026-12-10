@@ -346,6 +346,12 @@ REST and private-stream rejections settle only the matching replacement request.
 A private-stream rejection that identifies only the predecessor leaves the
 replacement pending until an attributable response or order update resolves it.
 
+Single-order queries verify the returned broker UUID and instrument before attributing
+the report to a local order. Each replacement hop must identify its predecessor and
+successor and preserve the instrument and side. A known broker UUID retains its local
+owner if Alpaca echoes a different client order ID. Conflicting identity evidence
+returns a query error so reconciliation can defer the decision.
+
 Single-order queries retain a still-working predecessor report while the
 successor is unconfirmed. If the current UUID and its replacement link do not
 identify the successor, the query checks the `client_order_id` assigned to the

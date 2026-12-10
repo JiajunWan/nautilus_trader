@@ -209,6 +209,23 @@ impl BrokerOrder {
         self.order_class.as_deref() == Some("mleg") && self.symbol.is_empty()
     }
 
+    pub(super) fn links_to(&self, next: &Self) -> bool {
+        self.replaced_by.as_deref() == Some(&next.id)
+            && next.replaces.as_deref() == Some(&self.id)
+            && self.same_product_and_side(next)
+    }
+
+    pub(super) fn same_product_and_side(&self, next: &Self) -> bool {
+        if self.is_combo() || next.is_combo() {
+            return self.is_combo()
+                && next.is_combo()
+                && self
+                    .spread_ids()
+                    .is_some_and(|ids| Some(ids) == next.spread_ids());
+        }
+        self.symbol == next.symbol && self.asset_class == next.asset_class && self.side == next.side
+    }
+
     pub(super) fn is_combo_leg(&self) -> bool {
         self.order_class.as_deref() == Some("mleg") && !self.symbol.is_empty()
     }
@@ -866,14 +883,43 @@ pub(super) async fn exact_order(
     http: &AlpacaHttpClient,
     venue_id: VenueOrderId,
 ) -> anyhow::Result<BrokerOrder> {
-    http.get(&format!("/v2/orders/{venue_id}"), &[("nested", "true")])
-        .await
+    let order: BrokerOrder = http
+        .get(&format!("/v2/orders/{venue_id}"), &[("nested", "true")])
+        .await?;
+    ensure!(
+        order.id == venue_id.as_str(),
+        "Alpaca order lookup for {venue_id} returned {}",
+        order.id
+    );
+    Ok(order)
 }
 
 pub(super) async fn order(
     http: &AlpacaHttpClient,
     client_order_id: Option<ClientOrderId>,
     venue_id: Option<VenueOrderId>,
+) -> anyhow::Result<Option<BrokerOrder>> {
+    checked_order(http, client_order_id, venue_id, |row, first| {
+        if first
+            && venue_id.is_none()
+            && let Some(id) = client_order_id
+        {
+            ensure!(
+                row.client_order_id == id.as_str(),
+                "Alpaca client order lookup for {id} returned {}",
+                row.client_order_id
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub(super) async fn checked_order(
+    http: &AlpacaHttpClient,
+    client_order_id: Option<ClientOrderId>,
+    venue_id: Option<VenueOrderId>,
+    mut validate: impl FnMut(&BrokerOrder, bool) -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<BrokerOrder>> {
     let Some(mut order) = find_order(
         http,
@@ -884,6 +930,7 @@ pub(super) async fn order(
     else {
         return Ok(None);
     };
+    validate(&order, true)?;
     let mut seen = HashSet::new();
     while let Some(replacement) = &order.replaced_by {
         ensure!(
@@ -891,7 +938,15 @@ pub(super) async fn order(
             "Cycle in Alpaca order replacements for {}",
             order.id
         );
-        order = exact_order(http, VenueOrderId::new_checked(replacement)?).await?;
+        let next = exact_order(http, VenueOrderId::new_checked(replacement)?).await?;
+        ensure!(
+            order.links_to(&next),
+            "Alpaca order {} does not confirm replacement {}",
+            order.id,
+            next.id
+        );
+        validate(&next, false)?;
+        order = next;
     }
     Ok(Some(order))
 }

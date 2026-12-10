@@ -67,14 +67,11 @@ pub(super) fn claimed_parent(order: &BrokerOrder, cache: &Cache) -> Option<Combo
     if !(2..=4).contains(&legs.len()) {
         return None;
     }
-    let mut ratios = Vec::with_capacity(legs.len());
+    let (buy, sell) = order.spread_ids()?;
     let mut reduce_only = true;
     for (index, leg) in legs.iter().enumerate() {
         let ratio = leg.ratio_qty.or(leg.qty)?;
-        let magnitude = i32::try_from(ratio).ok()?;
-        if magnitude <= 0
-            || ratio != Decimal::from(magnitude)
-            || leg.asset_class != "us_option"
+        if leg.asset_class != "us_option"
             || !crate::option_provider::is_option_symbol(&leg.symbol)
             || leg.qty.is_some_and(|qty| qty != ratio)
             || !leg.filled_qty.is_zero()
@@ -92,18 +89,7 @@ pub(super) fn claimed_parent(order: &BrokerOrder, cache: &Cache) -> Option<Combo
             | (_, None) => reduce_only = false,
             _ => return None,
         }
-        let signed = if side == OrderSide::Buy {
-            magnitude
-        } else {
-            -magnitude
-        };
-        ratios.push((instrument_id(&leg.symbol).ok()?, i64::from(signed)));
     }
-    let buy = new_generic_spread_id(&ratios).ok()?;
-    for (_, ratio) in &mut ratios {
-        *ratio = -*ratio;
-    }
-    let sell = new_generic_spread_id(&ratios).ok()?;
     let (instrument, side) = match (
         cache.external_order_claim(&buy),
         cache.external_order_claim(&sell),
@@ -118,6 +104,31 @@ pub(super) fn claimed_parent(order: &BrokerOrder, cache: &Cache) -> Option<Combo
         side,
         reduce_only,
     })
+}
+
+impl BrokerOrder {
+    /// The same transaction legs can describe buying a spread or selling its inverse.
+    pub(super) fn spread_ids(&self) -> Option<(InstrumentId, InstrumentId)> {
+        let legs = self.legs.as_deref()?;
+        let mut ratios = Vec::with_capacity(legs.len());
+        for leg in legs {
+            let ratio = leg.ratio_qty.or(leg.qty)?;
+            let magnitude = i32::try_from(ratio).ok()?;
+            if magnitude <= 0 || ratio != Decimal::from(magnitude) {
+                return None;
+            }
+            let signed = match order_side(&leg.side).ok()? {
+                OrderSide::Buy => magnitude,
+                OrderSide::Sell => -magnitude,
+            };
+            ratios.push((instrument_id(&leg.symbol).ok()?, i64::from(signed)));
+        }
+        let buy = new_generic_spread_id(&ratios).ok()?;
+        for (_, ratio) in &mut ratios {
+            *ratio = -*ratio;
+        }
+        Some((buy, new_generic_spread_id(&ratios).ok()?))
+    }
 }
 
 /// Closing legs use the claimed strategy's positions when the engine books their fills.

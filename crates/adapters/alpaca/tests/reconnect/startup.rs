@@ -464,8 +464,10 @@ async fn strategy_amends_a_working_order(
         .route("/v2/account/activities/FILL", get(|| async { Json(json!([])) }))
         .route("/v2/orders", get(async move || Json(recent.get().cloned().into_iter().collect::<Vec<_>>())))
         .route("/v2/orders/NEW", get(async move || Json(exact.get().unwrap().clone())))
-        .route("/v2/orders/OLD", get(|| async {
+        .route("/v2/orders/OLD", get(move || async move {
             let mut row = order("OLD", false);
+            row["symbol"] = json!(symbol);
+            if is_option { row["asset_class"] = json!("us_option"); }
             row["replaced_by"] = json!("NEW");
             Json(row)
         }).patch(async move |Json(body): Json<Value>| {

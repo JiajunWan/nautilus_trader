@@ -44,6 +44,8 @@ use super::*;
 #[case::replace_query_unrelated("replace-query-unrelated", Some("SUCCESSOR"))]
 #[case::replace_query_pending("replace-query-pending", Some("SUCCESSOR"))]
 #[case::replace_query_replaced("replace-query-replaced", Some("SUCCESSOR"))]
+#[case::replace_query_wrong_link("replace-query-wrong-link", Some("SUCCESSOR"))]
+#[case::replace_query_wrong_symbol("replace-query-wrong-symbol", Some("SUCCESSOR"))]
 #[case::replace_query_absent("replace-query-absent", Some("SUCCESSOR"))]
 #[case::replace_fill_first("replace-fill-first", None)]
 #[case::replace_deadline("replace-deadline", None)]
@@ -340,7 +342,10 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
             reply
                 .send((StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))))
                 .unwrap();
-            let linked = matches!(scenario, "replace-query-pending" | "replace-query-replaced");
+            let linked = matches!(
+                scenario,
+                "replace-query-pending" | "replace-query-replaced" | "replace-query-wrong-link"
+            );
             let mut predecessor = original.clone();
             if linked {
                 predecessor["replaced_by"] = json!("SUCCESSOR");
@@ -361,6 +366,14 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
                 if scenario == "replace-query-unrelated" {
                     candidate["replaces"] = json!("UNRELATED");
                 }
+            }
+            match scenario {
+                "replace-query-wrong-link" => candidate["replaces"] = json!("OTHER"),
+                "replace-query-wrong-symbol" => {
+                    candidate["status"] = json!("rejected");
+                    candidate["symbol"] = json!("OTHER");
+                }
+                _ => (),
             }
             let respond = async {
                 let (key, send) = queried.recv().await.unwrap();
@@ -417,7 +430,13 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
                 );
                 let (report, ()) =
                     tokio::join!(client.generate_order_status_report(&command), respond);
-                if matches!(scenario, "replace-query-replaced" | "replace-query-absent") {
+                if matches!(
+                    scenario,
+                    "replace-query-wrong-link" | "replace-query-wrong-symbol"
+                ) {
+                    assert!(report.is_err());
+                    assert!(events.try_recv().is_err());
+                } else if matches!(scenario, "replace-query-replaced" | "replace-query-absent") {
                     let error = report.unwrap_err().to_string();
                     assert!(error.contains("ORIGINAL") && error.contains(id.as_str()));
                 } else {

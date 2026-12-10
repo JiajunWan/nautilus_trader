@@ -23,7 +23,7 @@ pub(super) use cancels::CancelRoute;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::{ExecutionEventEmitter, execution::failure::CommandFailure};
 use nautilus_model::{
-    enums::{LiquiditySide, OrderStatus},
+    enums::{LiquiditySide, OrderSide, OrderStatus},
     events::OrderEventAny,
     identifiers::{AccountId, ClientOrderId, InstrumentId, OrderListId, TradeId, VenueOrderId},
     orders::{Order, OrderAny},
@@ -557,6 +557,74 @@ impl OrderState {
             .or_else(|| original_venue_id.and_then(|id| self.client_for(id))))
     }
 
+    pub(super) fn validate_query_row(
+        &self,
+        row: &BrokerOrder,
+        client_id: Option<ClientOrderId>,
+        instrument: Option<InstrumentId>,
+        require_owner: bool,
+    ) -> anyhow::Result<()> {
+        let venue = row.venue_id()?;
+        let bound = self.client_for(venue);
+        let owner = bound.or_else(|| self.broker_client_ids.get(&row.client_order_id).copied());
+        if let Some(id) = client_id {
+            let matches = match owner {
+                Some(owner) => owner == id,
+                None => !require_owner || row.client_order_id == id.as_str(),
+            };
+            ensure!(
+                matches,
+                "Alpaca order {venue} does not match client order {id}"
+            );
+        }
+        let previous = row
+            .replaces
+            .as_deref()
+            .map(VenueOrderId::new_checked)
+            .transpose()?;
+        let previous_owner = previous.and_then(|id| self.client_for(id));
+        let target = client_id.or(owner);
+        ensure!(
+            previous_owner
+                .zip(target)
+                .is_none_or(|(prior, current)| prior == current),
+            "Alpaca order {venue} names a predecessor belonging to another order"
+        );
+        if require_owner
+            && bound.is_none()
+            && let Some(active) = target.or(previous_owner).and_then(|id| self.venue_for(id))
+        {
+            ensure!(
+                previous == Some(active) && target.is_some(),
+                "Alpaca order {venue} has no confirmed link to active order {active}"
+            );
+        }
+        let tracked = target
+            .or(previous_owner)
+            .and_then(|id| self.tracked.get(&id))
+            .map(|tracked| &tracked.order);
+        if let Some(expected) = instrument.or_else(|| tracked.map(Order::instrument_id)) {
+            let matches = if row.is_combo() {
+                row.spread_ids()
+                    .is_some_and(|(buy, sell)| match tracked.map(Order::order_side) {
+                        Some(OrderSide::Buy) => expected == buy,
+                        Some(OrderSide::Sell) => expected == sell,
+                        None => expected == buy || expected == sell,
+                    })
+            } else {
+                instrument_id(&row.symbol)? == expected
+                    && tracked.is_none_or(|order| {
+                        order_side(&row.side).is_ok_and(|side| side == order.order_side())
+                    })
+            };
+            ensure!(
+                matches && tracked.is_none_or(|order| order.instrument_id() == expected),
+                "Alpaca order {venue} does not match queried instrument {expected}"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn confirm_replacement(
         &mut self,
         order: &BrokerOrder,
@@ -942,6 +1010,15 @@ impl OrderState {
         root_id: ClientOrderId,
         root: &BrokerOrder,
     ) -> anyhow::Result<()> {
+        self.bind_group_for(root_id, root, None)
+    }
+
+    pub(super) fn bind_group_for(
+        &mut self,
+        root_id: ClientOrderId,
+        root: &BrokerOrder,
+        target: Option<(ClientOrderId, VenueOrderId)>,
+    ) -> anyhow::Result<()> {
         let local_root = &self
             .tracked
             .get(&root_id)
@@ -1009,6 +1086,14 @@ impl OrderState {
                             || seen.client_order_id == broker.client_order_id
                     }),
                 "Conflicting Alpaca order-list member identity",
+            );
+        }
+        if let Some((member, venue)) = target {
+            ensure!(
+                bindings
+                    .iter()
+                    .any(|(_, id, bound)| *id == member && *bound == venue),
+                "Alpaca group {root_id} did not confirm venue order {venue} for {member}"
             );
         }
         for (broker, id, venue) in bindings {

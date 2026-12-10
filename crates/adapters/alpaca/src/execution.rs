@@ -395,7 +395,7 @@ impl AlpacaExecutionClient {
                 if let Some(root) = group_root {
                     let pending = lock_state(&state)?.pending_group_root(root).is_some();
                     if pending {
-                        match lookup_order(&http, &state, &emitter, Some(root), None).await {
+                        match lookup_order(&http, &state, &emitter, Some(root), None, None).await {
                             Ok(Some(_)) => return Ok(()),
                             Ok(None) => {}
                             Err(e) => log::warn!("Alpaca group {root} remains unresolved: {e:#}"),
@@ -772,6 +772,7 @@ impl ExecutionClient for AlpacaExecutionClient {
                 &emitter,
                 Some(cmd.client_order_id),
                 cmd.venue_order_id,
+                Some(cmd.instrument_id),
             )
             .await?
             else {
@@ -991,6 +992,7 @@ impl ExecutionClient for AlpacaExecutionClient {
             &self.emitter,
             cmd.client_order_id,
             cmd.venue_order_id,
+            cmd.instrument_id,
         )
         .await?
         else {
@@ -1003,9 +1005,10 @@ impl ExecutionClient for AlpacaExecutionClient {
             order.id,
         );
         let mut state = self.order_state()?;
-        if let Some(report) =
-            state.order_report(&order, self.core.account_id, cmd.client_order_id, now())?
-        {
+        let owner = cmd
+            .client_order_id
+            .or_else(|| cmd.venue_order_id.and_then(|venue| state.client_for(venue)));
+        if let Some(report) = state.order_report(&order, self.core.account_id, owner, now())? {
             state.remember_advanced_instructions(&order)?;
             state.confirm_replacement(&order, &self.emitter, None)?;
             state.observe_cancel(&order)?;
@@ -1051,8 +1054,15 @@ impl ExecutionClient for AlpacaExecutionClient {
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         let pending = self.order_state()?.pending_group_roots(cmd.instrument_id);
         for (root, venue) in pending {
-            let parent =
-                lookup_order(&self.http, &self.orders, &self.emitter, Some(root), venue).await?;
+            let parent = lookup_order(
+                &self.http,
+                &self.orders,
+                &self.emitter,
+                Some(root),
+                venue,
+                cmd.instrument_id,
+            )
+            .await?;
             ensure!(
                 parent.is_some() || venue.is_none(),
                 "Missing Alpaca group parent {root}"
@@ -1281,39 +1291,61 @@ async fn lookup_order(
     emitter: &ExecutionEventEmitter,
     client_id: Option<ClientOrderId>,
     venue_id: Option<VenueOrderId>,
+    instrument: Option<InstrumentId>,
 ) -> anyhow::Result<Option<BrokerOrder>> {
-    let (group, known_venue, pending_replace) = {
+    let (group, target, known_venue, pending, mut unverified_venue) = {
         let state = lock_state(state)?;
-        if let Some(member) = client_id
-            && let Some(root) = state.pending_group_root(member)
-            && (member == root || state.venue_for(member).is_none())
-        {
-            let venue = state
-                .venue_for(root)
-                .or(venue_id.filter(|_| member == root));
-            (Some((root, member)), venue, None)
-        } else {
-            let tracked_id = client_id.or_else(|| venue_id.and_then(|id| state.client_for(id)));
-            let pending_replace = tracked_id.and_then(|id| {
-                let (predecessor, alias) = state.pending_replacement(id)?;
-                Some((id, predecessor, alias.to_owned()))
-            });
-            (
-                None,
-                client_id.and_then(|id| state.venue_for(id)).or(venue_id),
-                pending_replace,
-            )
-        }
+        let bound = venue_id.and_then(|venue| state.client_for(venue));
+        ensure!(
+            client_id
+                .zip(bound)
+                .is_none_or(|(client, owner)| client == owner),
+            "Conflicting Alpaca client and venue order IDs: {client_id:?}, {venue_id:?}"
+        );
+        let group = client_id.and_then(|member| {
+            let root = state.pending_group_root(member)?;
+            (member == root || state.venue_for(member).is_none()).then_some((root, member))
+        });
+        let child = group.is_some_and(|(root, member)| root != member);
+        let root = group.map(|(root, _)| root).or(client_id);
+        let target = root.or(bound);
+        let known_venue = root
+            .and_then(|id| state.venue_for(id))
+            .or(venue_id.filter(|_| !child));
+        let unverified = venue_id.filter(|v| !child && Some(*v) != known_venue && bound.is_none());
+        let pending = target.filter(|_| group.is_none()).and_then(|id| {
+            let (previous, alias) = state.pending_replacement(id)?;
+            Some((id, previous, alias.to_owned()))
+        });
+        (group, target, known_venue, pending, unverified)
     };
+    if let Some((id, predecessor, alias)) = pending {
+        return lookup_replacement(
+            http,
+            state,
+            emitter,
+            (id, predecessor, &alias),
+            instrument,
+            unverified_venue,
+        )
+        .await
+        .map(Some);
+    }
+    let result = reports::checked_order(http, target, known_venue, |row, first| {
+        if unverified_venue.is_some_and(|venue| row.id == venue.as_str()) {
+            unverified_venue = None;
+        }
+        lock_state(state)?.validate_query_row(row, target, instrument, first)
+    })
+    .await?;
+    ensure!(
+        unverified_venue.is_none(),
+        "Alpaca order lookup did not confirm the requested venue order {venue_id:?}"
+    );
     let Some((root, member)) = group else {
-        if let Some((id, predecessor, alias)) = pending_replace {
-            return lookup_replacement(http, state, emitter, id, predecessor, &alias)
-                .await
-                .map(Some);
-        }
-        return reports::order(http, client_id, known_venue).await;
+        return Ok(result);
     };
-    let Some(order) = reports::order(http, Some(root), known_venue).await? else {
+    let Some(order) = result else {
         ensure!(
             root == member,
             "Cannot identify Alpaca child {member}: group parent {root} was not found",
@@ -1321,7 +1353,10 @@ async fn lookup_order(
         return Ok(None);
     };
     let mut state = lock_state(state)?;
-    state.bind_group(root, &order)?;
+    let child_target = venue_id
+        .filter(|_| member != root)
+        .map(|venue| (member, venue));
+    state.bind_group_for(root, &order, child_target)?;
     state.replay_group_updates(emitter);
     if member == root {
         return Ok(Some(order));
@@ -1342,25 +1377,37 @@ async fn lookup_replacement(
     http: &AlpacaHttpClient,
     state: &Mutex<OrderState>,
     emitter: &ExecutionEventEmitter,
-    id: ClientOrderId,
-    predecessor: VenueOrderId,
-    alias: &str,
+    (id, predecessor, alias): (ClientOrderId, VenueOrderId, &str),
+    instrument: Option<InstrumentId>,
+    unverified_venue: Option<VenueOrderId>,
 ) -> anyhow::Result<BrokerOrder> {
     let mut linked = None;
-    let mut reportable = None;
-    if let Some(row) = reports::find_order(http, None, Some(predecessor)).await? {
+    let original = reports::find_order(http, None, Some(predecessor)).await?;
+    let mut reportable = false;
+    if let Some(row) = &original {
+        lock_state(state)?.validate_query_row(row, Some(id), instrument, true)?;
         let status = orders::parse_order_status(&row.status)?;
         if row.replaced_by.is_none() && row.status != "replaced" && status.is_closed() {
-            return Ok(row);
+            ensure!(
+                unverified_venue.is_none_or(|v| v == predecessor),
+                "Unconfirmed venue order for Alpaca replacement {id}"
+            );
+            return Ok(row.clone());
         }
         if let Some(link) = &row.replaced_by {
             ensure!(link != &row.id, "Alpaca order replacement points to itself");
             linked =
                 reports::find_order(http, None, Some(VenueOrderId::new_checked(link)?)).await?;
         }
-        if !status.is_closed() || status == OrderStatus::Filled {
-            reportable = Some(row);
+        if let Some(next) = &linked {
+            ensure!(
+                row.links_to(next),
+                "Alpaca order {} does not confirm replacement {}",
+                row.id,
+                next.id
+            );
         }
+        reportable = !status.is_closed() || status == OrderStatus::Filled;
     }
 
     let matches_request = |row: &BrokerOrder| {
@@ -1374,7 +1421,25 @@ async fn lookup_replacement(
             .await?
             .filter(matches_request),
     };
+    ensure!(
+        unverified_venue.is_none_or(
+            |v| v == predecessor || successor.as_ref().is_some_and(|row| row.id == v.as_str())
+        ),
+        "Unconfirmed venue order for Alpaca replacement {id}"
+    );
     if let Some(row) = successor {
+        lock_state(state)?.validate_query_row(&row, Some(id), instrument, false)?;
+        if let Some(previous) = &original {
+            ensure!(
+                previous.same_product_and_side(&row)
+                    && previous
+                        .replaced_by
+                        .as_ref()
+                        .is_none_or(|next| next == &row.id),
+                "Conflicting Alpaca successor {} for predecessor {predecessor}",
+                row.id
+            );
+        }
         if row.confirmed_predecessor().is_some() {
             return Ok(row);
         }
@@ -1388,7 +1453,7 @@ async fn lookup_replacement(
             );
         }
     }
-    reportable.with_context(|| {
+    original.filter(|_| reportable).with_context(|| {
         format!("Cannot confirm Alpaca replacement for {id} (predecessor {predecessor})")
     })
 }
