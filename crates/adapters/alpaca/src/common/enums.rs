@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.alpaca")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -27,10 +31,6 @@ use serde::{Deserialize, Serialize};
         module = "nautilus_trader.adapters.alpaca",
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.alpaca")
 )]
 pub enum AlpacaEnvironment {
     /// Broker-hosted simulated trading.
@@ -45,6 +45,10 @@ pub enum AlpacaEnvironment {
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.alpaca")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -52,10 +56,6 @@ pub enum AlpacaEnvironment {
         module = "nautilus_trader.adapters.alpaca",
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.alpaca")
 )]
 pub enum AlpacaStockFeed {
     /// Consolidated Securities Information Processor feed.
@@ -90,6 +90,10 @@ impl AlpacaStockFeed {
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.alpaca")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -97,10 +101,6 @@ impl AlpacaStockFeed {
         module = "nautilus_trader.adapters.alpaca",
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.alpaca")
 )]
 pub enum AlpacaOvernightFeed {
     /// Direct Blue Ocean ATS feed.
@@ -134,6 +134,10 @@ impl AlpacaOvernightFeed {
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.alpaca")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -141,10 +145,6 @@ impl AlpacaOvernightFeed {
         module = "nautilus_trader.adapters.alpaca",
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.alpaca")
 )]
 pub enum AlpacaOptionFeed {
     /// Options Price Reporting Authority feed.

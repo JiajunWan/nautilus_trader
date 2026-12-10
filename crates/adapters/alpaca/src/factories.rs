@@ -51,11 +51,11 @@ impl ClientConfig for AlpacaExecutionClientConfig {
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.adapters.alpaca", from_py_object)
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.alpaca")
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.alpaca")
+    pyo3::pyclass(module = "nautilus_trader.adapters.alpaca", from_py_object)
 )]
 pub struct AlpacaDataClientFactory;
 
@@ -90,11 +90,11 @@ impl DataClientFactory for AlpacaDataClientFactory {
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.adapters.alpaca", from_py_object)
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.alpaca")
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.alpaca")
+    pyo3::pyclass(module = "nautilus_trader.adapters.alpaca", from_py_object)
 )]
 pub struct AlpacaExecutionClientFactory;
 

@@ -22,8 +22,8 @@ use crate::{
     factories::{AlpacaDataClientFactory, AlpacaExecutionClientFactory},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AlpacaDataClientFactory {
     /// Factory for creating Alpaca data clients.
     #[new]
@@ -37,8 +37,8 @@ impl AlpacaDataClientFactory {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AlpacaExecutionClientFactory {
     /// Factory for creating Alpaca execution clients.
     #[new]

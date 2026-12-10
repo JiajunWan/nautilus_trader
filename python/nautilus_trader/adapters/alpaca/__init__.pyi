@@ -52,8 +52,9 @@ class AlpacaDataClientConfig:
     def base_url_ws_public(self) -> str | None: ...
     @property
     def http_timeout_secs(self) -> int: ...
-    def __init__(
-        self,
+    def __new__(
+        cls,
+        *,
         environment: AlpacaEnvironment | None = None,
         api_key: str | None = None,
         api_secret: str | None = None,
@@ -70,11 +71,11 @@ class AlpacaDataClientConfig:
         proxy_url: str | None = None,
         http_timeout_secs: int | None = None,
         update_instruments_interval_mins: int | None = None,
-    ) -> None: ...
+    ) -> AlpacaDataClientConfig: ...
 
 @typing.final
 class AlpacaDataClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> AlpacaDataClientFactory: ...
     def name(self) -> str: ...
 
 @typing.final
@@ -91,8 +92,9 @@ class AlpacaExecutionClientConfig:
     def base_url_ws_private(self) -> str | None: ...
     @property
     def http_timeout_secs(self) -> int: ...
-    def __init__(
-        self,
+    def __new__(
+        cls,
+        *,
         environment: AlpacaEnvironment | None = None,
         account_id: model.AccountId | None = None,
         account_type: model.AccountType | None = None,
@@ -102,11 +104,11 @@ class AlpacaExecutionClientConfig:
         base_url_ws_private: str | None = None,
         proxy_url: str | None = None,
         http_timeout_secs: int | None = None,
-    ) -> None: ...
+    ) -> AlpacaExecutionClientConfig: ...
 
 @typing.final
 class AlpacaExecutionClientFactory:
-    def __init__(self) -> None: ...
+    def __new__(cls) -> AlpacaExecutionClientFactory: ...
     def name(self) -> str: ...
 
 @typing.final

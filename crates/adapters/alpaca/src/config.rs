@@ -33,11 +33,11 @@ use crate::{
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.adapters.alpaca", from_py_object)
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.alpaca")
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.alpaca")
+    pyo3::pyclass(module = "nautilus_trader.adapters.alpaca", from_py_object)
 )]
 pub struct AlpacaDataClientConfig {
     /// Trading API environment for instrument discovery and default credentials.
@@ -158,11 +158,11 @@ impl AlpacaDataClientConfig {
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.adapters.alpaca", from_py_object)
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.alpaca")
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.alpaca")
+    pyo3::pyclass(module = "nautilus_trader.adapters.alpaca", from_py_object)
 )]
 pub struct AlpacaExecutionClientConfig {
     /// Environment for broker REST, order updates and default credentials.

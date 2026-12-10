@@ -47,8 +47,8 @@ nautilus_core::impl_pyo3_config_getters!(AlpacaExecutionClientConfig {
     http_timeout_secs: u64,
 });
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AlpacaDataClientConfig {
     /// Configuration for Alpaca US equity and options market data.
     #[new]
@@ -117,8 +117,8 @@ impl AlpacaDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl AlpacaExecutionClientConfig {
     /// Configuration for Alpaca US equity order execution.
     #[new]

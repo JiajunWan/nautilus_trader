@@ -18,7 +18,7 @@
 mod config;
 mod factories;
 
-use nautilus_core::python::to_pyruntime_err;
+use nautilus_core::{python::to_pyruntime_err, register_pyo3_constants};
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
 
@@ -40,8 +40,8 @@ use crate::{
 /// # Errors
 ///
 /// Raises a runtime error for invalid filters, credentials, HTTP responses or catalog data.
-#[pyfunction(name = "request_option_catalog", signature = (config, underlying, root=None, expiration_date_gte=None, expiration_date_lte=None))]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.alpaca")]
+#[pyfunction(name = "request_option_catalog", signature = (config, underlying, root=None, expiration_date_gte=None, expiration_date_lte=None))]
 #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[dict[str, typing.Any]]]", imports = ("typing",)))]
 fn py_request_option_catalog<'py>(
     py: Python<'py>,
@@ -71,8 +71,8 @@ fn py_request_option_catalog<'py>(
 }
 
 /// Fetches one to 100 OCC contracts in a single snapshot query (including spread legs).
-#[pyfunction(name = "request_option_snapshots")]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.alpaca")]
+#[pyfunction(name = "request_option_snapshots")]
 #[gen_stub(override_return_type(type_repr = "typing.Awaitable[dict[str, AlpacaOptionSnapshot]]", imports = ("typing",)))]
 fn py_request_option_snapshots<'py>(
     py: Python<'py>,
@@ -87,8 +87,8 @@ fn py_request_option_snapshots<'py>(
 }
 
 /// Fetches every page of one underlying, optionally filtered by exact OCC root and ISO expiry.
-#[pyfunction(name = "request_option_chain_snapshot", signature = (config, underlying, root=None, expiration_date=None))]
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.alpaca")]
+#[pyfunction(name = "request_option_chain_snapshot", signature = (config, underlying, root=None, expiration_date=None))]
 #[gen_stub(override_return_type(type_repr = "typing.Awaitable[dict[str, AlpacaOptionSnapshot]]", imports = ("typing",)))]
 fn py_request_option_chain_snapshot<'py>(
     py: Python<'py>,
@@ -116,9 +116,13 @@ fn py_request_option_chain_snapshot<'py>(
 /// Returns an error if the module or factory registry cannot be initialized.
 #[pymodule]
 pub fn alpaca(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("ALPACA", ALPACA_NAME)?;
-    m.add(stringify!(ALPACA_CLIENT_ID), *ALPACA_CLIENT_ID)?;
-    m.add(stringify!(ALPACA_VENUE), *ALPACA_VENUE)?;
+    register_pyo3_constants!(
+        "nautilus_trader.adapters.alpaca",
+        m,
+        ALPACA = ALPACA_NAME,
+        ALPACA_CLIENT_ID = *ALPACA_CLIENT_ID,
+        ALPACA_VENUE = *ALPACA_VENUE,
+    );
     m.add_function(wrap_pyfunction!(py_request_option_catalog, m)?)?;
     m.add_function(wrap_pyfunction!(py_request_option_snapshots, m)?)?;
     m.add_function(wrap_pyfunction!(py_request_option_chain_snapshot, m)?)?;
