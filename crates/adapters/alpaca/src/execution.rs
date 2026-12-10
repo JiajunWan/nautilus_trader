@@ -39,6 +39,7 @@ use std::{
 
 use anyhow::{Context, ensure};
 use async_trait::async_trait;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use jiff::Timestamp;
 use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
@@ -1595,6 +1596,16 @@ impl RecoveryAttempt {
         }
     }
 
+    async fn wait(attempt: Option<Self>) -> Self {
+        match attempt {
+            Some(attempt) => {
+                sleep_until(attempt.deadline).await;
+                attempt
+            }
+            None => std::future::pending().await,
+        }
+    }
+
     fn schedule_retry(
         &mut self,
         error: &anyhow::Error,
@@ -1661,21 +1672,29 @@ impl StreamTask {
         let mut retry: Option<RecoveryAttempt> = None;
         let mut pending_fills = reconnect_fills::PendingFills::default();
         let mut backoff = recovery_backoff()?;
+        let mut live_reads = FuturesUnordered::new();
         loop {
-            let frame = if let Some(attempt) = retry {
-                tokio::select! {
-                    biased;
-                    () = sleep_until(attempt.deadline) => {
-                        retry = self.recover(attempt, &mut backoff, last_seen, &mut pending_fills).await?;
-                        if self.session.is_ready_for(attempt.epoch) {
-                            settlement.send_replace(attempt.epoch);
-                        }
-                        continue;
+            let frame = tokio::select! {
+                biased;
+                Some((read, steps)) = live_reads.next(), if !live_reads.is_empty() => {
+                    let mut state = lock_state(&self.state)?;
+                    if let Some(next) = reconnect_fills::LiveFillRetry::finish(
+                        read, steps, &mut pending_fills, &mut state, &self.emitter,
+                        |epoch| self.session.is_current(epoch),
+                    )
+                        && let Some(future) = next.read(&self.http, &pending_fills, &state) {
+                        live_reads.push(future);
                     }
-                    frame = rx.recv() => frame,
+                    continue;
                 }
-            } else {
-                rx.recv().await
+                attempt = RecoveryAttempt::wait(retry) => {
+                    retry = self.recover(attempt, &mut backoff, last_seen, &mut pending_fills).await?;
+                    if self.session.is_ready_for(attempt.epoch) {
+                        settlement.send_replace(attempt.epoch);
+                    }
+                    continue;
+                }
+                frame = rx.recv() => frame,
             };
             let Some((epoch, frame)) = frame else {
                 anyhow::bail!("Alpaca private WebSocket message stream closed");
@@ -1686,6 +1705,7 @@ impl StreamTask {
             if frame.as_text() == Some(RECONNECTED) {
                 if !self.session.is_ready_for(epoch) {
                     let authenticated = self.session.authenticate(rx, &self.credentials).await?;
+                    live_reads.clear();
                     pending_fills.deadline = None;
                     retry = Some(RecoveryAttempt::new(authenticated));
                 }
@@ -1699,17 +1719,26 @@ impl StreamTask {
                     }
                     let result = async {
                         let timestamp = update.ts_event()?;
+                        let mut read = None;
                         if update.order.is_combo() && update.is_fill() {
                             if !self
                                 .apply_combo(epoch, &update.order, Some(timestamp))
                                 .await?
                             {
-                                return Ok(());
+                                return Ok(None);
                             }
                         } else {
                             let mut state = lock_state(&self.state)?;
-                            if !pending_fills.apply_update(&mut state, &self.emitter, &update)? {
-                                state.handle(&update, &self.emitter)?;
+                            if let Some(venue) =
+                                pending_fills.handle_stream(&mut state, &self.emitter, &update)?
+                            {
+                                if retry.is_none() {
+                                    read = reconnect_fills::LiveFillRetry::new(venue, epoch)?.read(
+                                        &self.http,
+                                        &pending_fills,
+                                        &state,
+                                    );
+                                }
                             } else if pending_fills.is_empty()
                                 && pending_fills.deadline.is_some()
                                 && let Some(attempt) = &mut retry
@@ -1717,16 +1746,17 @@ impl StreamTask {
                                 attempt.deadline = Instant::now();
                             }
                         }
-                        // Keep the original lookback until the gap is closed, even if newer
-                        // WebSocket updates arrive during backoff or the socket reconnects again
+                        // Keep the original lookback until reconnect recovery closes the gap.
                         if self.session.is_ready_for(epoch) {
                             last_seen = last_seen.max(timestamp);
                         }
-                        Ok::<(), anyhow::Error>(())
+                        Ok::<_, anyhow::Error>(read)
                     }
                     .await;
-                    if let Err(error) = result {
-                        log::error!("Invalid Alpaca trade update: {error:#}");
+                    match result {
+                        Ok(Some(read)) => live_reads.push(read),
+                        Ok(None) => {}
+                        Err(e) => log::error!("Invalid Alpaca trade update: {e:#}"),
                     }
                 }
                 Ok(_) => {

@@ -592,3 +592,271 @@ fn apply_recovered_fill(order: &mut OrderAny, report: &FillReport) {
     fill.reconciliation = true;
     order.apply(OrderEventAny::Filled(fill)).unwrap();
 }
+
+#[rstest]
+#[case::zero_cancel("canceled", "zero")]
+#[case::zero_expiry("expired", "zero")]
+#[case::cancel_then_rest("canceled", "rest")]
+#[case::expiry_then_stream("expired", "stream")]
+#[case::short_final_fill("fill", "rest")]
+#[case::late_fill_after_timeout("canceled", "timeout")]
+#[tokio::test]
+async fn live_terminal_waits_for_real_executions(#[case] event: &str, #[case] source: &str) {
+    tokio::time::timeout(Duration::from_secs(45), live_terminal(event, source))
+        .await
+        .expect("live fill recovery stalled");
+}
+
+async fn live_terminal(event: &str, source: &str) {
+    use nautilus_common::{
+        live::runner::replace_exec_event_sender,
+        msgbus::{self, TypedHandler},
+    };
+    use nautilus_live::testing::ExecutionHarness;
+    use nautilus_model::events::OrderEventType;
+
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = AlpacaExecutionClientConfig::builder()
+        .http_timeout_secs(60)
+        .api_key("fixture".into())
+        .api_secret("fixture".into())
+        .base_url_http(format!("http://{}", http.local_addr().unwrap()))
+        .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
+        .build();
+    let (requests, mut reads) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v2/account",
+            get(|| async { Json(json!({"currency":"USD","cash":"10000","account_number":"001"})) }),
+        )
+        .route("/v2/orders", get(|| async { Json(json!([])) }))
+        .route("/v2/positions", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/account/activities/FILL",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let requests = requests.clone();
+                async move {
+                    assert_eq!(q["order_id"], VENUE);
+                    let (tx, rx) = oneshot::channel::<Value>();
+                    requests.send(tx).unwrap();
+                    Json(rx.await.unwrap_or_else(|_| json!([])))
+                }
+            }),
+        );
+    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let mut instrument = equity_aapl();
+    instrument.id = "SPY.ALPACA".into();
+    instrument.raw_symbol = "SPY".into();
+    let trader = TraderId::from("TEST-001");
+    let client_id = ClientId::from("ALPACA");
+    let harness = ExecutionHarness::new(trader, client_id, config.account_id, instrument.into());
+    let cache = harness.cache();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    replace_exec_event_sender(tx);
+    let core = ExecutionClientCore::new(
+        trader,
+        client_id,
+        *ALPACA_VENUE,
+        OmsType::Netting,
+        config.account_id,
+        AccountType::Margin,
+        None,
+        cache.clone(),
+    );
+    let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
+    let local = ClientOrderId::from(CLIENT);
+    let mut cached = OrderTestBuilder::new(OrderType::Market)
+        .trader_id(trader)
+        .instrument_id("SPY.ALPACA".into())
+        .client_order_id(local)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(4))
+        .build();
+    cached
+        .apply(TestOrderEventStubs::submitted(&cached, config.account_id))
+        .unwrap();
+    cached
+        .apply(TestOrderEventStubs::accepted(
+            &cached,
+            config.account_id,
+            VENUE.into(),
+        ))
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(cached, None, Some(client_id), false)
+        .unwrap();
+    let (connected, mut socket, _) = tokio::join!(
+        client.connect(),
+        accept_private(&ws),
+        register_account(cache, &mut events)
+    );
+    connected.unwrap();
+
+    let first = get_atomic_clock_realtime().get_time_ns();
+    let last = first + DurationNanos::from_millis(1);
+    let frame = |event, status, cumulative, qty, px, time: UnixNanos| {
+        let mut row = order(VENUE, false);
+        row["client_order_id"] = json!(CLIENT);
+        row["qty"] = json!("4");
+        row["status"] = json!(status);
+        row["filled_qty"] = json!(cumulative);
+        row["updated_at"] = json!(time.to_rfc3339());
+        Message::text(
+            json!({"stream":"trade_updates","data":{"event":event,"order":row,
+            "qty":qty,"price":px,"timestamp":time.to_rfc3339()}})
+            .to_string(),
+        )
+    };
+    let short = event == "fill";
+    let total = if short {
+        "4"
+    } else if source == "zero" {
+        "0"
+    } else {
+        "3"
+    };
+    let closing = frame(
+        event,
+        if short { "filled" } else { event },
+        total,
+        "1",
+        "502",
+        last,
+    );
+    let delivered = Rc::new(RefCell::new(Vec::new()));
+    let observed = Rc::clone(&delivered);
+    let handler = TypedHandler::from(move |event: &OrderEventAny| {
+        if event.client_order_id() == local {
+            observed.borrow_mut().push(event.event_type());
+        }
+    });
+    msgbus::subscribe_order_events("events.order.*".into(), handler.clone(), None);
+    let real = frame("partial_fill", "partially_filled", "3", "3", "499", first);
+    socket.send(closing.clone()).await.unwrap();
+
+    // Route through the execution engine that publishes strategy order events.
+    let apply = |event: ExecutionEvent| match event {
+        ExecutionEvent::Order(order) => harness.exec_engine().borrow_mut().process(&order),
+        ExecutionEvent::Report(report) => harness
+            .exec_engine()
+            .borrow_mut()
+            .reconcile_execution_report(&report),
+        other => panic!("Unexpected order event {other:?}"),
+    };
+    if short {
+        apply(next_order_event(&mut events).await);
+        let cache = cache.borrow();
+        let order = cache.order(&local).unwrap();
+        assert_eq!(order.filled_qty(), Quantity::from(1));
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+    }
+    if source != "zero" {
+        let reply = reads.recv().await.unwrap();
+        // This independent WS frame must be delivered while HTTP is still waiting.
+        stream_update(&mut socket, "LIVE-BARRIER", false).await;
+        assert!(matches!(next_order_event(&mut events).await,
+            ExecutionEvent::Report(ExecutionReport::Order(r)) if r.venue_order_id.as_str()=="LIVE-BARRIER"));
+        assert!(client.is_connected());
+        assert!(!cache.borrow().order(&local).unwrap().is_closed());
+        let activity = json!({"id":"real-1","order_id":VENUE,"symbol":"SPY","side":"buy",
+            "qty":"3","cum_qty":"3","price":"499","transaction_time":first.to_rfc3339()});
+        if source == "rest" {
+            let mut rows = vec![activity.clone(), activity];
+            if short {
+                rows.push(
+                    json!({"id":"real-2","order_id":VENUE,"symbol":"SPY","side":"buy",
+                    "qty":"1","cum_qty":"4","price":"502","transaction_time":last.to_rfc3339()}),
+                );
+            }
+            reply.send(json!(rows)).unwrap();
+        } else if source == "timeout" {
+            tokio::time::sleep(Duration::from_secs(31)).await;
+            assert!(client.is_connected());
+            stream_update(&mut socket, "TIMEOUT-BARRIER", false).await;
+            assert!(matches!(next_order_event(&mut events).await,
+                    ExecutionEvent::Report(ExecutionReport::Order(r)) if r.venue_order_id.as_str()=="TIMEOUT-BARRIER"));
+            let _ = reply.send(json!([]));
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), reads.recv())
+                    .await
+                    .is_err(),
+                "a completed deadline must not start another fill read"
+            );
+            socket.send(real.clone()).await.unwrap();
+        } else {
+            socket.send(real.clone()).await.unwrap();
+            // REST can replay the same execution after the stream resolved the order.
+            apply(next_order_event(&mut events).await);
+            let _ = reply.send(json!([activity]));
+        }
+    }
+    if !cache.borrow().order(&local).unwrap().is_closed() {
+        apply(next_order_event(&mut events).await);
+    }
+    let expected = match event {
+        "canceled" => OrderStatus::Canceled,
+        "expired" => OrderStatus::Expired,
+        _ => OrderStatus::Filled,
+    };
+    {
+        let cache = cache.borrow();
+        let order = cache.order(&local).unwrap();
+        assert_eq!(order.status(), expected);
+        assert_eq!(order.filled_qty(), Quantity::from(total));
+        let fills: Vec<_> = order
+            .events()
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Filled(f) => Some((f.last_qty, f.last_px)),
+                _ => None,
+            })
+            .collect();
+        let mut expected_fills = Vec::new();
+        if short {
+            expected_fills.push((Quantity::from(1), Price::from("502")));
+        }
+        if source != "zero" {
+            expected_fills.push((Quantity::from(3), Price::from("499")));
+        }
+        assert_eq!(fills, expected_fills);
+        assert!(matches!(
+            order.events().last().unwrap(),
+            OrderEventAny::Canceled(_) | OrderEventAny::Expired(_) | OrderEventAny::Filled(_)
+        ));
+    }
+    socket.send(closing).await.unwrap();
+    if source != "zero" {
+        socket.send(real).await.unwrap();
+    }
+    stream_update(&mut socket, "REPLAY-BARRIER", false).await;
+    assert!(matches!(next_order_event(&mut events).await,
+        ExecutionEvent::Report(ExecutionReport::Order(r)) if r.venue_order_id.as_str()=="REPLAY-BARRIER"));
+    let mut sequence = Vec::new();
+    if short {
+        sequence.push(OrderEventType::Filled);
+    }
+    if source != "zero" {
+        sequence.push(OrderEventType::Filled);
+    }
+    match event {
+        "canceled" => sequence.push(OrderEventType::Canceled),
+        "expired" => sequence.push(OrderEventType::Expired),
+        _ => {}
+    }
+    assert_eq!(*delivered.borrow(), sequence);
+    msgbus::unsubscribe_order_events("events.order.*".into(), &handler);
+    assert!(reads.try_recv().is_err());
+    client.disconnect().await.unwrap();
+    server.abort();
+}
+
+async fn next_order_event(events: &mut mpsc::UnboundedReceiver<ExecutionEvent>) -> ExecutionEvent {
+    loop {
+        let event = events.recv().await.unwrap();
+        if !matches!(event, ExecutionEvent::Account(_)) {
+            return event;
+        }
+    }
+}

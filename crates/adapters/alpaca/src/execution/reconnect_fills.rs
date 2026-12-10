@@ -17,24 +17,31 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    future::Future,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::ensure;
-use futures_util::{FutureExt, StreamExt, stream};
+use futures_util::{
+    FutureExt, StreamExt,
+    stream::{self, BoxStream},
+};
 use nautilus_common::messages::ExecutionReport;
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
     identifiers::{ClientOrderId, VenueOrderId},
     reports::{FillReport, OrderStatusReport},
 };
+use nautilus_network::backoff::ExponentialBackoff;
 use rust_decimal::Decimal;
 use tokio::time::Instant;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::{
-    lock_state, now, order_fills,
+    RecoveryAttempt, lock_state, now, order_fills,
     reconciliation::MAX_ORDER_LOOKUPS,
+    recovery_backoff,
     reports::{self, BrokerOrder},
     retryable_recovery_error,
     updates::{FillEvidence, OrderState, TradeUpdate},
@@ -51,6 +58,7 @@ struct PendingOrder {
     report: OrderStatusReport,
     expected: Option<FillQuantities>,
     missing: FillQuantities,
+    reads: DropGuard,
 }
 
 #[derive(Debug, Default)]
@@ -121,16 +129,15 @@ impl PendingFills {
         mut fills: Vec<FillReport>,
     ) -> anyhow::Result<()> {
         let venue = order.venue_id()?;
-        let pending = self.orders.remove(&venue);
         let Some(mut report) =
             state.order_report(&order, emitter.account_id(), self.query_client, now())?
         else {
+            self.orders.remove(&venue);
             return publish_fills(state, emitter, fills);
         };
+        let pending = self.orders.remove(&venue);
         let was_pending = pending.is_some();
-        let mut expected = None;
-        if let Some(previous) = pending {
-            expected = previous.expected;
+        let (expected, reads) = if let Some(previous) = pending {
             if report.ts_last < previous.report.ts_last
                 || report.filled_qty < previous.report.filled_qty
                 || (previous.report.order_status.is_closed() && !report.order_status.is_closed())
@@ -138,7 +145,10 @@ impl PendingFills {
                 order = previous.order;
                 report = previous.report;
             }
-        }
+            (previous.expected, Some(previous.reads))
+        } else {
+            (None, None)
+        };
 
         state.confirm_replacement(&order, emitter, None)?;
         let confirms_venue =
@@ -164,6 +174,7 @@ impl PendingFills {
                         report,
                         expected,
                         missing,
+                        reads: reads.unwrap_or_else(|| CancellationToken::new().drop_guard()),
                     },
                 );
                 return Ok(());
@@ -192,6 +203,20 @@ impl PendingFills {
             ExecutionReport::OrderWithFills(Box::new(report), fills)
         };
         emitter.try_send_execution_report(execution_report)
+    }
+
+    /// Returns the UUID only when a private update opens a new fill gap.
+    pub(super) fn handle_stream(
+        &mut self,
+        state: &mut OrderState,
+        emitter: &ExecutionEventEmitter,
+        update: &TradeUpdate,
+    ) -> anyhow::Result<Option<VenueOrderId>> {
+        if self.apply_update(state, emitter, update)? || !state.handle(update, emitter)? {
+            return Ok(None);
+        }
+        self.apply(state, emitter, update.order.clone(), Vec::new())?;
+        Ok(Some(update.order.venue_id()?))
     }
 
     pub(super) fn apply_update(
@@ -237,79 +262,22 @@ impl PendingFills {
             let state = lock_state(state)?;
             self.orders
                 .values()
-                .map(|pending| {
-                    let evidence = state.fill_evidence(&pending.report);
-                    (
-                        pending.order.clone(),
-                        pending.report.clone(),
-                        pending.expected.clone(),
-                        evidence.map(|e| e.by_venue.clone()),
-                    )
-                })
+                .map(|pending| pending.reads(http, &state, Arc::clone(&self.predecessors)))
                 .collect::<Vec<_>>()
         };
-        let predecessors = Arc::clone(&self.predecessors);
-        let mut results = stream::iter(requests)
-            .map(|(order, report, expected, known)| {
-                let predecessors = &predecessors;
-                async move {
-                    let venue = report.venue_order_id;
-                    let plan = recovery_plan(http, &order, &report, expected, predecessors).await;
-                    let targets: Vec<_> = match (&plan, known) {
-                        (Ok((_, expected)), Some(known)) => expected
-                            .iter()
-                            .filter(|(id, qty)| **qty > known.get(id).copied().unwrap_or_default())
-                            .map(|(&id, _)| id)
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-                    stream::iter([(venue, RecoveryStep::Plan(plan))]).chain(
-                        stream::iter(targets).then(move |id| {
-                            let report = report.clone();
-                            async move {
-                                let result = order_fills(http, &report, id).await.map_err(|e| {
-                                    e.context(format!("Alpaca fill query failed for order {id}"))
-                                });
-                                (venue, RecoveryStep::Fills(result))
-                            }
-                        }),
-                    )
-                }
-                .flatten_stream()
-                .boxed()
-            })
-            .flatten_unordered(MAX_ORDER_LOOKUPS);
+        let mut results = stream::iter(requests).flatten_unordered(MAX_ORDER_LOOKUPS);
         let mut error = None;
-        while let Some((venue, result)) = results.next().await {
+        while let Some((venue, step)) = results.next().await {
             let mut state = lock_state(state)?;
             if !is_current() {
                 return Ok(false);
             }
-            match result {
-                RecoveryStep::Plan(Ok((history, expected))) => {
-                    bind_replacements(&history, &mut state, emitter)?;
-                    let Some(pending) = self.orders.get_mut(&venue) else {
-                        continue;
-                    };
-                    pending.expected = Some(expected);
-                    let order = pending.order.clone();
-                    self.apply(&mut state, emitter, order, Vec::new())?;
-                }
-                RecoveryStep::Fills(Ok(fills)) => {
-                    if let Some(pending) = self.orders.get(&venue) {
-                        let order = pending.order.clone();
-                        self.apply(&mut state, emitter, order, fills)?;
-                    } else {
-                        // Core deduplicates executions if the order settled during the read.
-                        publish_fills(&mut state, emitter, fills)?;
-                    }
-                }
-                RecoveryStep::Plan(Err(e)) | RecoveryStep::Fills(Err(e)) => {
-                    remember_error(
-                        &mut error,
-                        e.context(format!("Alpaca fill recovery failed for order {venue}")),
-                    );
-                }
+            match step {
+                Ok(step) => self.apply_step(venue, step, &mut state, emitter)?,
+                Err(e) => remember_error(
+                    &mut error,
+                    e.context(format!("Alpaca fill recovery failed for order {venue}")),
+                ),
             }
         }
         if self.is_empty() {
@@ -319,6 +287,30 @@ impl PendingFills {
             Some(error) if !self.is_empty() => Err(error.context(self.incomplete())),
             _ => Ok(true),
         }
+    }
+    fn apply_step(
+        &mut self,
+        venue: VenueOrderId,
+        step: RecoveryStep,
+        state: &mut OrderState,
+        emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<()> {
+        let Some(pending) = self.orders.get_mut(&venue) else {
+            if let RecoveryStep::Fills(fills) = step {
+                publish_fills(state, emitter, fills)?;
+            }
+            return Ok(());
+        };
+        let fills = match step {
+            RecoveryStep::Plan(history, expected) => {
+                bind_replacements(&history, state, emitter)?;
+                pending.expected = Some(expected);
+                Vec::new()
+            }
+            RecoveryStep::Fills(fills) => fills,
+        };
+        let order = pending.order.clone();
+        self.apply(state, emitter, order, fills)
     }
 }
 
@@ -371,9 +363,135 @@ fn remember_error(error: &mut Option<anyhow::Error>, next: anyhow::Error) {
     }
 }
 
-enum RecoveryStep {
-    Plan(anyhow::Result<(Vec<BrokerOrder>, FillQuantities)>),
-    Fills(anyhow::Result<Vec<FillReport>>),
+pub(super) enum RecoveryStep {
+    Plan(Vec<BrokerOrder>, FillQuantities),
+    Fills(Vec<FillReport>),
+}
+
+type ReadStep = (VenueOrderId, anyhow::Result<RecoveryStep>);
+
+/// Independent budget for a live order. Reconnect recovery owns the session-wide deadline.
+pub(super) struct LiveFillRetry {
+    venue: VenueOrderId,
+    attempt: RecoveryAttempt,
+    deadline: Instant,
+    backoff: ExponentialBackoff,
+}
+
+impl LiveFillRetry {
+    pub(super) fn new(venue: VenueOrderId, epoch: u64) -> anyhow::Result<Self> {
+        Ok(Self {
+            venue,
+            attempt: RecoveryAttempt::new(epoch),
+            deadline: Instant::now() + FILL_RECOVERY_TIMEOUT,
+            backoff: recovery_backoff()?,
+        })
+    }
+
+    pub(super) fn read<'a>(
+        self,
+        http: &'a AlpacaHttpClient,
+        pending: &PendingFills,
+        state: &OrderState,
+    ) -> Option<impl Future<Output = (Self, Vec<ReadStep>)> + use<'a>> {
+        let order = pending.orders.get(&self.venue)?;
+        let reads = order.reads(http, state, Arc::clone(&pending.predecessors));
+        let settled = order.reads.token().clone();
+        Some(async move {
+            let steps = async {
+                tokio::time::sleep_until(self.attempt.deadline).await;
+                reads
+            }
+            .flatten_stream()
+            .take_until(tokio::time::sleep_until(self.deadline))
+            .take_until(settled.cancelled_owned())
+            .collect()
+            .await;
+            (self, steps)
+        })
+    }
+
+    pub(super) fn finish(
+        mut self,
+        steps: Vec<ReadStep>,
+        pending: &mut PendingFills,
+        state: &mut OrderState,
+        emitter: &ExecutionEventEmitter,
+        is_current: impl FnOnce(u64) -> bool,
+    ) -> Option<Self> {
+        if !is_current(self.attempt.epoch) {
+            return None;
+        }
+        let mut failure = None;
+        for (venue, step) in steps {
+            if let Err(e) = step.and_then(|step| pending.apply_step(venue, step, state, emitter)) {
+                remember_error(&mut failure, e);
+            }
+        }
+        let order = pending.orders.get(&self.venue)?;
+        let permanent = failure
+            .as_ref()
+            .is_some_and(|err| !retryable_recovery_error(err));
+        let error = failure.unwrap_or_else(|| anyhow::anyhow!("Alpaca fill history is incomplete"));
+        if Instant::now() >= self.deadline || permanent {
+            log::warn!(
+                "Alpaca live fill recovery stopped for {} (cumulative {}, missing {:?}): {error:#}",
+                self.venue,
+                order.report.filled_qty,
+                order.missing
+            );
+            return None;
+        }
+        self.attempt
+            .schedule_retry(&error, self.backoff.next_duration(), jiff::Timestamp::now());
+        Some(self)
+    }
+}
+
+impl PendingOrder {
+    fn reads<'a>(
+        &self,
+        http: &'a AlpacaHttpClient,
+        state: &OrderState,
+        predecessors: Arc<BTreeMap<String, BrokerOrder>>,
+    ) -> BoxStream<'a, ReadStep> {
+        let order = self.order.clone();
+        let report = self.report.clone();
+        let expected = self.expected.clone();
+        let known = state.fill_evidence(&report).map(|e| e.by_venue.clone());
+        async move {
+            let venue = report.venue_order_id;
+            let plan = recovery_plan(http, &order, &report, expected, &predecessors).await;
+            let targets: Vec<_> = match (&plan, known) {
+                (Ok((_, expected)), Some(known)) => expected
+                    .iter()
+                    .filter(|(id, qty)| **qty > known.get(id).copied().unwrap_or_default())
+                    .map(|(&id, _)| id)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            stream::iter([(
+                venue,
+                plan.map(|(history, expected)| RecoveryStep::Plan(history, expected)),
+            )])
+            .chain(stream::iter(targets).then(move |id| {
+                let report = report.clone();
+                async move {
+                    (
+                        venue,
+                        order_fills(http, &report, id)
+                            .await
+                            .map(RecoveryStep::Fills)
+                            .map_err(|e| {
+                                e.context(format!("Alpaca fill query failed for order {id}"))
+                            }),
+                    )
+                }
+            }))
+        }
+        .flatten_stream()
+        .boxed()
+    }
 }
 
 async fn recovery_plan(

@@ -1108,11 +1108,12 @@ impl OrderState {
         Ok(())
     }
 
+    /// Returns true when a tracked terminal update needs additional executions.
     pub(super) fn handle(
         &mut self,
         update: &TradeUpdate,
         emitter: &ExecutionEventEmitter,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let replacement_rejected = match update.event.as_str() {
             "order_replace_rejected" => true,
             "rejected" if update.order.replaces.is_some() => {
@@ -1134,17 +1135,20 @@ impl OrderState {
             } else {
                 log::debug!("Unmatched Alpaca replacement rejection for client order ID {alias}");
             }
-            return Ok(());
+            return Ok(false);
         }
-        self.handle_update(update, emitter)?;
-        self.observe_cancel(&update.order)
+        let needs_fills = self.handle_update(update, emitter)?;
+        if !needs_fills {
+            self.observe_cancel(&update.order)?;
+        }
+        Ok(needs_fills)
     }
 
     fn handle_update(
         &mut self,
         update: &TradeUpdate,
         emitter: &ExecutionEventEmitter,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         if update.order.is_combo() {
             let ts_event = update.ts_event()?;
             if update.event == "order_cancel_rejected" {
@@ -1157,12 +1161,14 @@ impl OrderState {
                         None,
                     );
                 }
-                return Ok(());
+                return Ok(false);
             }
-            return self.handle_combo(&update.order, emitter, Some(ts_event));
+            return self
+                .handle_combo(&update.order, emitter, Some(ts_event))
+                .map(|()| false);
         }
         if !update.order.supported() {
-            return Ok(());
+            return Ok(false);
         }
 
         self.remember_advanced_instructions(&update.order)?;
@@ -1174,7 +1180,7 @@ impl OrderState {
             } else {
                 log::warn!("Alpaca unresolved order group update buffer is full");
             }
-            return Ok(());
+            return Ok(false);
         }
 
         let venue_id = update.order.venue_id()?;
@@ -1193,14 +1199,14 @@ impl OrderState {
                         emitter.send_fill_report(fill);
                     }
                 }
-                return Ok(());
+                return Ok(false);
             }
             if matches!(
                 update.event.as_str(),
                 "pending_new" | "pending_replace" | "replaced"
             ) || (update.event == "pending_cancel" && !update.order.supports_fill_recovery())
             {
-                return Ok(());
+                return Ok(false);
             }
             let report = update.order.to_report(
                 emitter.account_id(),
@@ -1213,7 +1219,7 @@ impl OrderState {
             } else {
                 emitter.send_order_status_report(report);
             }
-            return Ok(());
+            return Ok(false);
         };
 
         self.venue_client_ids.insert(venue_id, client_id);
@@ -1228,7 +1234,7 @@ impl OrderState {
             {
                 emitter.send_fill_report(fill);
             }
-            return Ok(());
+            return Ok(false);
         }
 
         if tracked
@@ -1241,7 +1247,7 @@ impl OrderState {
             {
                 emitter.send_fill_report(fill);
             }
-            return Ok(());
+            return Ok(false);
         }
 
         if (tracked.active_venue_id.is_none()
@@ -1258,38 +1264,43 @@ impl OrderState {
             tracked.set_venue_id(venue_id, &mut self.active);
         }
 
-        let fills_complete = |tracked: &TrackedOrder| {
-            update.order.replaces.is_none() || tracked.filled_qty >= update.order.filled_qty
-        };
-        match update.event.as_str() {
-            "fill" | "partial_fill" => {
-                let fill = fill.context("Missing Alpaca fill report")?;
-                if tracked.remember_fill(&fill) {
-                    emitter.emit_order_filled(
-                        &tracked.order,
-                        venue_id,
-                        None,
-                        fill.trade_id,
-                        fill.last_qty,
-                        fill.last_px,
-                        Currency::USD(),
-                        Some(fill.commission),
-                        LiquiditySide::NoLiquiditySide,
-                        ts_event,
-                    );
-                    let status = if update.event == "fill" && fills_complete(tracked) {
-                        OrderStatus::Filled
-                    } else {
-                        OrderStatus::PartiallyFilled
-                    };
-                    tracked.set_status(status, &mut self.active);
-                }
+        if let Some(fill) = fill
+            && tracked.remember_fill(&fill)
+        {
+            emitter.emit_order_filled(
+                &tracked.order,
+                venue_id,
+                None,
+                fill.trade_id,
+                fill.last_qty,
+                fill.last_px,
+                Currency::USD(),
+                Some(fill.commission),
+                LiquiditySide::NoLiquiditySide,
+                ts_event,
+            );
+            tracked.set_status(OrderStatus::PartiallyFilled, &mut self.active);
+        }
+        if matches!(update.event.as_str(), "fill" | "canceled" | "expired")
+            && tracked.filled_qty < update.order.filled_qty
+        {
+            if tracked.active_venue_id == Some(venue_id)
+                && update.order.supports_fill_recovery()
+                && can_compact(&tracked.order)
+            {
+                return Ok(true);
             }
-            "canceled" if update.order.replaced_by.is_none() && fills_complete(tracked) => {
+            if update.order.replaces.is_some() {
+                return Ok(false);
+            }
+        }
+        match update.event.as_str() {
+            "fill" => tracked.set_status(OrderStatus::Filled, &mut self.active),
+            "canceled" if update.order.replaced_by.is_none() => {
                 emitter.emit_order_canceled(&tracked.order, Some(venue_id), ts_event);
                 tracked.set_status(OrderStatus::Canceled, &mut self.active);
             }
-            "expired" if fills_complete(tracked) => {
+            "expired" => {
                 emitter.emit_order_expired(&tracked.order, Some(venue_id), ts_event);
                 tracked.set_status(OrderStatus::Expired, &mut self.active);
             }
@@ -1300,7 +1311,7 @@ impl OrderState {
                     emitter,
                     ts_event,
                 );
-                return Ok(());
+                return Ok(false);
             }
             "order_cancel_rejected" => emitter.emit_order_cancel_rejected(
                 &tracked.order,
@@ -1310,14 +1321,14 @@ impl OrderState {
                 None,
             ),
             "new" | "accepted" | "pending_new" | "pending_cancel" | "pending_replace"
-            | "replaced" | "canceled" | "done_for_day" | "held" | "stopped" | "suspended"
-            | "calculated" => {}
+            | "replaced" | "partial_fill" | "canceled" | "done_for_day" | "held" | "stopped"
+            | "suspended" | "calculated" => {}
             event => anyhow::bail!("Unsupported Alpaca trade update {event}"),
         }
         if tracked.status.is_closed() {
             self.compact_terminal(client_id);
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -2076,6 +2087,57 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err());
         assert_eq!(restored.venue_for(id), Some("venue-b".into()));
+    }
+
+    #[test]
+    fn late_predecessor_fill_releases_the_successor_terminal_once() {
+        let (mut state, emitter, mut rx) = execution_rig();
+        let mut pending = super::super::reconnect_fills::PendingFills::default();
+        let local = ClientOrderId::from("client-id");
+        state
+            .handle(&update("new", "new", "old", "client-id"), &emitter)
+            .unwrap();
+        state.register_alias("replacement".to_owned(), local);
+        let mut canceled = update("canceled", "canceled", "new", "replacement");
+        canceled.order.replaces = Some("old".to_string());
+        canceled.order.filled_qty = Decimal::new(5, 1);
+        assert_eq!(
+            pending
+                .handle_stream(&mut state, &emitter, &canceled)
+                .unwrap(),
+            Some("new".into())
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Updated(_))
+        ));
+        assert!(rx.try_recv().is_err());
+
+        let mut late = update("partial_fill", "partially_filled", "old", "client-id");
+        late.qty = Some(canceled.order.filled_qty);
+        late.order.filled_qty = canceled.order.filled_qty;
+        pending.handle_stream(&mut state, &emitter, &late).unwrap();
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) =
+            rx.try_recv().unwrap()
+        else {
+            panic!("Expected the real predecessor execution with the successor cancellation");
+        };
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(report.venue_order_id.as_str(), "new");
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].client_order_id, Some(local));
+        assert_eq!(fills[0].venue_order_id.as_str(), "old");
+        assert_eq!(fills[0].last_qty, Quantity::from("0.5"));
+        assert!(pending.is_empty());
+        pending.handle_stream(&mut state, &emitter, &late).unwrap();
+        pending
+            .handle_stream(&mut state, &emitter, &canceled)
+            .unwrap();
+        assert!(rx.try_recv().is_err());
     }
 
     #[rstest]

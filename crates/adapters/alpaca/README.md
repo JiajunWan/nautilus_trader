@@ -486,6 +486,16 @@ When a periodic check finds more filled quantity than the local order records,
 the live node requests real `FILL` activities for that broker order ID. It applies
 any available fills and defers status changes that depend on missing executions.
 
+On a healthy private stream, a tracked standalone equity or single-leg option order
+closes immediately when its real executions cover the broker's cumulative filled
+quantity. If a cancellation, expiry, or final fill arrives ahead of an execution,
+the client publishes each available fill and holds the terminal status. It queries
+`FILL` activities only for broker order IDs with missing executions. Incoming stream
+fills can close the gap while a read is in flight, including a late fill on a prior
+replacement UUID. After 30 seconds, or on a permanent read error, the client logs
+the order ID and missing quantity and stops polling that order. Later executions or
+order reconciliation can still complete it. Other orders continue normally.
+
 During runtime reconciliation, the live node collects positions, bulk orders with
 resolved group bindings, and fills for a specific bound single-leg order on a
 worker. Bulk order reports use current local order identities when collection
