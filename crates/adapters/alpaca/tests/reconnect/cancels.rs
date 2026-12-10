@@ -26,8 +26,12 @@ use nautilus_model::{
     identifiers::{StrategyId, VenueOrderId},
 };
 use nautilus_trading::{Strategy, StrategyConfig, StrategyCore, nautilus_strategy};
+use tokio_util::sync::CancellationToken;
 
 use super::*;
+
+#[path = "cancel_rejections.rs"]
+mod rejections;
 
 #[rstest]
 #[case::submit_http("submit-http", Some("ORIGINAL"))]
@@ -78,6 +82,7 @@ async fn update(socket: &mut WebSocketStream<TcpStream>, event: &str, row: &Valu
 async fn connect(
     app: Router,
     cache: Rc<RefCell<Cache>>,
+    stop_http: CancellationToken,
 ) -> (
     AlpacaExecutionClient,
     WebSocketStream<TcpStream>,
@@ -93,7 +98,11 @@ async fn connect(
         .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
         .http_timeout_secs(1)
         .build();
-    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let server = tokio::spawn(
+        axum::serve(http, app)
+            .with_graceful_shutdown(stop_http.cancelled_owned())
+            .into_future(),
+    );
     let (tx, mut events) = mpsc::unbounded_channel();
     nautilus_common::live::runner::replace_exec_event_sender(tx);
     let trader = TraderId::from("TEST-001");
@@ -182,7 +191,8 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
             ),
         );
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let (mut client, mut socket, mut events, server) = connect(app, cache.clone()).await;
+    let (mut client, mut socket, mut events, server) =
+        connect(app, cache.clone(), CancellationToken::new()).await;
     let trader = TraderId::from("TEST-001");
     let client_id = ClientId::from("ALPACA");
     let instrument = InstrumentId::from("SPY.ALPACA");
@@ -723,7 +733,8 @@ async fn exercise_delayed_snapshot(stream_first: bool, pending_patch: bool) {
         .borrow_mut()
         .add_order(local, None, Some(client_id), false)
         .unwrap();
-    let (mut client, mut socket, mut events, server) = connect(app, cache).await;
+    let (mut client, mut socket, mut events, server) =
+        connect(app, cache, CancellationToken::new()).await;
 
     let modify = |price: &str| {
         client
