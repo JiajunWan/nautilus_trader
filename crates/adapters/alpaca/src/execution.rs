@@ -129,7 +129,6 @@ impl Drop for OrderEventSubscription {
 pub struct AlpacaExecutionClient {
     core: ExecutionClientCore,
     environment: AlpacaEnvironment,
-    credentials: AlpacaCredentials,
     ws_url: String,
     proxy_url: Option<SecretString>,
     http: AlpacaHttpClient,
@@ -156,7 +155,7 @@ impl AlpacaExecutionClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if credentials are missing or the trading HTTP client cannot be built.
+    /// Returns an error if the endpoints, credentials, or HTTP transport cannot be configured.
     pub fn new(
         core: ExecutionClientCore,
         config: &AlpacaExecutionClientConfig,
@@ -166,13 +165,8 @@ impl AlpacaExecutionClient {
             settings.validate()?;
             ensure_custom_data_json_registered::<AlpacaFeeSyncUpdate>()?;
         }
-        let credentials = config.credentials()?;
-        let http = AlpacaHttpClient::new(
-            config.trading_http_url(),
-            &credentials,
-            config.http_timeout_secs,
-            config.proxy_url.as_ref().map(SecretString::expose_secret),
-        )?;
+        let ws_url = config.private_ws_url()?;
+        let http = AlpacaHttpClient::for_execution(config)?;
         let mut emitter = ExecutionEventEmitter::new(
             get_atomic_clock_realtime(),
             core.trader_id,
@@ -187,8 +181,7 @@ impl AlpacaExecutionClient {
         Ok(Self {
             core,
             environment: config.environment,
-            credentials,
-            ws_url: config.private_ws_url().to_string(),
+            ws_url: ws_url.into(),
             proxy_url: config.proxy_url.clone(),
             http,
             emitter,
@@ -641,7 +634,7 @@ impl ExecutionClient for AlpacaExecutionClient {
             .await
             .context("Connecting Alpaca private stream")?;
         let epoch = session
-            .initial_handshake(&mut rx, &self.credentials)
+            .initial_handshake(&mut rx, self.http.credentials())
             .await?;
         let last_seen = now();
         // Subscribe first so account-changing orders during the initial REST read are buffered.
@@ -668,7 +661,6 @@ impl ExecutionClient for AlpacaExecutionClient {
 
         let task = Arc::new(StreamTask {
             session: Arc::clone(&session),
-            credentials: self.credentials.clone(),
             http: self.http.clone(),
             emitter: self.emitter.clone(),
             account_type: self.core.account_type,
@@ -1633,7 +1625,6 @@ impl RecoveryAttempt {
 #[derive(Debug)]
 struct StreamTask {
     session: Arc<Session>,
-    credentials: AlpacaCredentials,
     http: AlpacaHttpClient,
     emitter: ExecutionEventEmitter,
     account_type: AccountType,
@@ -1704,7 +1695,10 @@ impl StreamTask {
             }
             if frame.as_text() == Some(RECONNECTED) {
                 if !self.session.is_ready_for(epoch) {
-                    let authenticated = self.session.authenticate(rx, &self.credentials).await?;
+                    let authenticated = self
+                        .session
+                        .authenticate(rx, self.http.credentials())
+                        .await?;
                     live_reads.clear();
                     pending_fills.deadline = None;
                     retry = Some(RecoveryAttempt::new(authenticated));

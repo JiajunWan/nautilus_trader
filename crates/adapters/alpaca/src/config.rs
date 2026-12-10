@@ -18,6 +18,7 @@ use std::fmt;
 use nautilus_core::string::secret::{SecretString, redact_option};
 use nautilus_model::{enums::AccountType, identifiers::AccountId};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::{
     common::{
@@ -134,22 +135,40 @@ impl AlpacaDataClientConfig {
         }
     }
 
-    pub(crate) fn trading_http_url(&self) -> &str {
-        self.base_url_http_trading
-            .as_deref()
-            .unwrap_or(urls::trading_http_url(self.environment))
+    pub(crate) fn trading_http_url(&self) -> anyhow::Result<Url> {
+        urls::credential_endpoint(
+            "base_url_http_trading",
+            self.base_url_http_trading
+                .as_deref()
+                .unwrap_or(urls::trading_http_url(self.environment)),
+            "https",
+            Some(self.environment),
+            self.proxy_url.is_some(),
+        )
     }
 
-    pub(crate) fn market_http_url(&self) -> &str {
-        self.base_url_http
-            .as_deref()
-            .unwrap_or(urls::MARKET_HTTP_URL)
+    pub(crate) fn market_http_url(&self) -> anyhow::Result<Url> {
+        urls::credential_endpoint(
+            "base_url_http",
+            self.base_url_http
+                .as_deref()
+                .unwrap_or(urls::MARKET_HTTP_URL),
+            "https",
+            None,
+            self.proxy_url.is_some(),
+        )
     }
 
-    pub(crate) fn market_ws_origin(&self) -> &str {
-        self.base_url_ws_public
-            .as_deref()
-            .unwrap_or(urls::MARKET_WS_ORIGIN)
+    pub(crate) fn market_ws_origin(&self) -> anyhow::Result<Url> {
+        urls::credential_endpoint(
+            "base_url_ws_public",
+            self.base_url_ws_public
+                .as_deref()
+                .unwrap_or(urls::MARKET_WS_ORIGIN),
+            "wss",
+            None,
+            self.proxy_url.is_some(),
+        )
     }
 }
 
@@ -222,16 +241,28 @@ impl AlpacaExecutionClientConfig {
         )
     }
 
-    pub(crate) fn trading_http_url(&self) -> &str {
-        self.base_url_http
-            .as_deref()
-            .unwrap_or(urls::trading_http_url(self.environment))
+    pub(crate) fn trading_http_url(&self) -> anyhow::Result<Url> {
+        urls::credential_endpoint(
+            "base_url_http",
+            self.base_url_http
+                .as_deref()
+                .unwrap_or(urls::trading_http_url(self.environment)),
+            "https",
+            Some(self.environment),
+            self.proxy_url.is_some(),
+        )
     }
 
-    pub(crate) fn private_ws_url(&self) -> &str {
-        self.base_url_ws_private
-            .as_deref()
-            .unwrap_or(urls::private_ws_url(self.environment))
+    pub(crate) fn private_ws_url(&self) -> anyhow::Result<Url> {
+        urls::credential_endpoint(
+            "base_url_ws_private",
+            self.base_url_ws_private
+                .as_deref()
+                .unwrap_or(urls::private_ws_url(self.environment)),
+            "wss",
+            Some(self.environment),
+            self.proxy_url.is_some(),
+        )
     }
 }
 
@@ -256,16 +287,25 @@ mod tests {
             .build();
 
         assert_eq!(
-            execution.trading_http_url(),
-            format!("https://{host}.alpaca.markets")
+            execution.trading_http_url().unwrap().as_str(),
+            format!("https://{host}.alpaca.markets/")
         );
         assert_eq!(
-            execution.private_ws_url(),
+            execution.private_ws_url().unwrap().as_str(),
             format!("wss://{host}.alpaca.markets/stream")
         );
-        assert_eq!(data.trading_http_url(), execution.trading_http_url());
-        assert_eq!(data.market_http_url(), "https://data.alpaca.markets");
-        assert_eq!(data.market_ws_origin(), "wss://stream.data.alpaca.markets");
+        assert_eq!(
+            data.trading_http_url().unwrap(),
+            execution.trading_http_url().unwrap()
+        );
+        assert_eq!(
+            data.market_http_url().unwrap().as_str(),
+            "https://data.alpaca.markets/"
+        );
+        assert_eq!(
+            data.market_ws_origin().unwrap().as_str(),
+            "wss://stream.data.alpaca.markets/"
+        );
     }
 
     #[rstest]
@@ -313,8 +353,15 @@ mod tests {
             .api_secret("trading-secret".into())
             .market_data_api_key("data-key".into())
             .market_data_api_secret("data-secret".into())
+            .base_url_http("https://gateway.example/market".into())
+            .base_url_http_trading("https://gateway.example/trading".into())
+            .base_url_ws_public("wss://gateway.example/feed".into())
+            .proxy_url("http://proxy.example:8000".into())
             .build();
-        assert_eq!(config.credentials().unwrap().key(), "trading-key");
-        assert_eq!(config.market_credentials().unwrap().key(), "data-key");
+        let trading = crate::http::AlpacaHttpClient::for_trading_data(&config).unwrap();
+        let market = crate::http::AlpacaHttpClient::for_market_data(&config).unwrap();
+        assert_eq!(trading.credentials().key(), "trading-key");
+        assert_eq!(market.credentials().key(), "data-key");
+        assert_eq!(config.market_ws_origin().unwrap().path(), "/feed");
     }
 }

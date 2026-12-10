@@ -796,9 +796,9 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
     let config = AlpacaExecutionClientConfig::builder()
         .api_key("fixture-key".into())
         .api_secret("fixture-secret".into())
+        .base_url_http(rest_url)
         .build();
-    let credentials = config.credentials().unwrap();
-    let http = AlpacaHttpClient::new(&rest_url, &credentials, 10, None).unwrap();
+    let http = AlpacaHttpClient::for_execution(&config).unwrap();
     let (tx, mut events) = mpsc::unbounded_channel();
     let mut emitter = ExecutionEventEmitter::new(
         get_atomic_clock_realtime(),
@@ -834,7 +834,6 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
 
     let task = Arc::new(StreamTask {
         session,
-        credentials,
         http,
         emitter,
         account_type: AccountType::Margin,

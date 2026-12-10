@@ -14,7 +14,8 @@
 // -------------------------------------------------------------------------------------------------
 
 use nautilus_alpaca::{
-    config::AlpacaExecutionClientConfig, factories::AlpacaExecutionClientFactory,
+    config::{AlpacaDataClientConfig, AlpacaExecutionClientConfig},
+    factories::{AlpacaDataClientFactory, AlpacaExecutionClientFactory},
 };
 use nautilus_common::enums::Environment;
 use nautilus_live::{
@@ -67,4 +68,47 @@ fn live_node_requires_retention_with_alpaca_execution() {
             );
         }
     }
+}
+
+#[rstest]
+#[case::market_http(true, "base_url_http", "http://fixture.invalid")]
+#[case::discovery_http(true, "base_url_http_trading", "http://fixture.invalid")]
+#[case::market_ws(true, "base_url_ws_public", "ws://fixture.invalid")]
+#[case::execution_http(false, "base_url_http", "http://fixture.invalid")]
+#[case::private_ws(false, "base_url_ws_private", "ws://fixture.invalid")]
+#[case::paper_discovery_on_live(
+    true,
+    "base_url_http_trading",
+    "https://API.ALPACA.MARKETS./fixture"
+)]
+#[case::live_execution_on_paper(false, "base_url_http", "https://paper-api.alpaca.markets/fixture")]
+#[case::live_stream_on_paper(
+    false,
+    "base_url_ws_private",
+    "wss://paper-api.alpaca.markets/fixture"
+)]
+fn rejects_invalid_endpoint_during_node_build(
+    #[case] data: bool,
+    #[case] field: &str,
+    #[case] raw: &str,
+) {
+    let node = LiveNodeBuilder::new(TraderId::from("TRADER-001"), Environment::Live).unwrap();
+    let mut config = serde_json::json!({"api_key":"fixture", "api_secret":"fixture", (field):raw});
+    let node = if data {
+        let config: AlpacaDataClientConfig = serde_json::from_value(config).unwrap();
+        node.add_data_client(None, Box::new(AlpacaDataClientFactory), Box::new(config))
+    } else {
+        config["environment"] = "live".into();
+        let config: AlpacaExecutionClientConfig = serde_json::from_value(config).unwrap();
+        node.add_exec_client(
+            None,
+            Box::new(AlpacaExecutionClientFactory),
+            Box::new(config),
+        )
+    }
+    .unwrap();
+    let error = node.build().expect_err("expected endpoint validation");
+    let message = format!("{error:#}");
+    assert!(message.contains(field), "{message}");
+    assert!(!message.contains("fixture"), "{message}");
 }

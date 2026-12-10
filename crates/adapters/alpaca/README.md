@@ -14,6 +14,16 @@ enum from `nautilus_trader.adapters.alpaca`. Python uses
 | Paper | `ALPACA_PAPER_API_KEY` | `ALPACA_PAPER_API_SECRET` |
 | Live | `ALPACA_LIVE_API_KEY` | `ALPACA_LIVE_API_SECRET` |
 
+Custom REST endpoints require HTTPS and custom WebSocket endpoints require WSS.
+For local tests, HTTP and WS accept canonical loopback IP literals such as
+`127.0.0.1` and `[::1]`. These connections go directly to the listener. An
+explicit proxy with a plaintext endpoint is a configuration error. HTTPS supports
+explicit and system proxies, and WSS supports an explicit proxy. Both clients
+validate their endpoints before connecting. Trading REST (including instrument
+discovery) and private WebSocket overrides must match the configured environment
+when they use an official Alpaca trading host. Custom TLS gateways may include
+a path prefix. Keep credentials out of endpoint user information.
+
 REST requests and WebSocket handshakes to Alpaca omit the NautilusTrader User-Agent.
 An explicitly configured WebSocket proxy receives the shared transport's User-Agent
 on its CONNECT request.

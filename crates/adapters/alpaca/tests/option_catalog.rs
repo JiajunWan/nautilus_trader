@@ -15,9 +15,10 @@
 
 //! Discovery across Trading API pages using a previously unknown option root.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, process::Command};
 
 use nautilus_alpaca::{config::AlpacaDataClientConfig, request_option_catalog};
+use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -48,9 +49,14 @@ fn contract(root: &str) -> Value {
     })
 }
 
+#[rstest]
+#[case::ipv4("127.0.0.1:0")]
+#[case::ipv6("[::1]:0")]
 #[tokio::test]
-async fn discovers_unknown_root_on_later_page_and_supports_explicit_root_filter() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+async fn discovers_unknown_root_on_later_page_and_supports_explicit_root_filter(
+    #[case] bind: &str,
+) {
+    let listener = TcpListener::bind(bind).await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let config = AlpacaDataClientConfig::builder()
         .api_key("fixture-key".into())
@@ -125,4 +131,24 @@ async fn discovers_unknown_root_on_later_page_and_supports_explicit_root_filter(
     assert_eq!(filtered.len(), 1);
     assert_eq!(serde_json::to_value(&filtered[0]).unwrap(), *unknown);
     server.await.unwrap();
+}
+
+#[rstest]
+fn loopback_catalog_connects_directly_with_system_proxy_set() {
+    // A child process isolates the proxy environment from other tests and HTTP clients.
+    let case = stringify!(discovers_unknown_root_on_later_page_and_supports_explicit_root_filter);
+    let output = Command::new(std::env::current_exe().unwrap())
+        .arg(case)
+        .env("http_proxy", "http://127.0.0.1:0")
+        .env("HTTP_PROXY", "http://127.0.0.1:0")
+        .env("no_proxy", "")
+        .env("NO_PROXY", "")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("2 passed"));
 }

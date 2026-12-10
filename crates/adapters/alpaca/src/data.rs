@@ -83,6 +83,7 @@ const MAX_HISTORY_REQUESTS: usize = 4;
 pub struct AlpacaDataClient {
     client_id: ClientId,
     config: AlpacaDataClientConfig,
+    ws_origin: SecretString,
     trading: AlpacaHttpClient,
     market: AlpacaHttpClient,
     sender: EventSender<DataEvent>,
@@ -99,13 +100,15 @@ impl AlpacaDataClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if Alpaca credentials or HTTP transport cannot be configured.
+    /// Returns an error if the endpoints, credentials, or HTTP transport cannot be configured.
     pub fn new(client_id: ClientId, config: &AlpacaDataClientConfig) -> anyhow::Result<Self> {
+        let ws_origin = config.market_ws_origin()?;
         let trading = AlpacaHttpClient::for_trading_data(config)?;
         let market = AlpacaHttpClient::for_market_data(config)?;
         Ok(Self {
             client_id,
             config: config.clone(),
+            ws_origin: ws_origin.as_str().trim_end_matches('/').into(),
             trading,
             market,
             sender: get_data_event_sender(),
@@ -344,8 +347,8 @@ impl DataClient for AlpacaDataClient {
             .fetch(refresh.scope(&self.configured, &market), false)
             .await?;
 
-        let market_credentials = self.config.market_credentials()?;
-        let ws_origin = self.config.market_ws_origin().trim_end_matches('/');
+        let market_credentials = self.market.credentials().clone();
+        let ws_origin = self.ws_origin.expose_secret();
         let proxy_url = self
             .config
             .proxy_url

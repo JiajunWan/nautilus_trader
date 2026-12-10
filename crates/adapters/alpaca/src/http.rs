@@ -24,6 +24,7 @@ use jiff::Timestamp;
 use nautilus_core::string::secret::{REDACTED, SecretString};
 use nautilus_network::http::{HttpClient, HttpRedirectPolicy, HttpResponse, Method};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use url::Url;
 
 use crate::{
     common::{credential::AlpacaCredentials, with_broker_code},
@@ -105,7 +106,7 @@ impl fmt::Debug for AlpacaHttpClient {
 impl AlpacaHttpClient {
     pub(crate) fn for_market_data(config: &AlpacaDataClientConfig) -> anyhow::Result<Self> {
         Self::new(
-            config.market_http_url(),
+            &config.market_http_url()?,
             &config.market_credentials()?,
             config.http_timeout_secs,
             config.proxy_url.as_ref().map(SecretString::expose_secret),
@@ -114,7 +115,7 @@ impl AlpacaHttpClient {
 
     pub(crate) fn for_execution(config: &AlpacaExecutionClientConfig) -> anyhow::Result<Self> {
         Self::new(
-            config.trading_http_url(),
+            &config.trading_http_url()?,
             &config.credentials()?,
             config.http_timeout_secs,
             config.proxy_url.as_ref().map(SecretString::expose_secret),
@@ -123,15 +124,15 @@ impl AlpacaHttpClient {
 
     pub(crate) fn for_trading_data(config: &AlpacaDataClientConfig) -> anyhow::Result<Self> {
         Self::new(
-            config.trading_http_url(),
+            &config.trading_http_url()?,
             &config.credentials()?,
             config.http_timeout_secs,
             config.proxy_url.as_ref().map(SecretString::expose_secret),
         )
     }
 
-    pub(crate) fn new(
-        base_url: &str,
+    fn new(
+        base_url: &Url,
         credentials: &AlpacaCredentials,
         timeout_secs: u64,
         proxy_url: Option<&str>,
@@ -149,14 +150,19 @@ impl AlpacaHttpClient {
             .headers(headers)
             .header_keys(vec![RATE_LIMIT_RESET.to_owned()])
             .timeout_secs(timeout_secs)
+            .use_system_proxy(base_url.scheme() == "https")
             .maybe_proxy_url(proxy_url.map(str::to_owned))
             .redirect_policy(HttpRedirectPolicy::Reject)
             .build()?;
         Ok(Self {
             client,
-            base_url: base_url.trim_end_matches('/').to_owned(),
+            base_url: base_url.as_str().trim_end_matches('/').to_owned(),
             credentials: Arc::new(credentials.clone()),
         })
+    }
+
+    pub(crate) fn credentials(&self) -> &AlpacaCredentials {
+        &self.credentials
     }
 
     pub(crate) async fn get<T: DeserializeOwned, Q: Serialize>(
