@@ -193,35 +193,50 @@ impl AlpacaDataClient {
     where
         F: Future<Output = anyhow::Result<DataResponse>> + Send + 'static,
     {
-        let sender = self.sender.clone();
+        let mut state = self.definitions.lock().unwrap();
+        ensure!(
+            !state.pending_requests.contains(&request_id),
+            "Duplicate Alpaca data request ID: {request_id}"
+        );
+        let tasks = self.tasks.spawner()?;
+        let cancel = tasks.cancellation_token();
         let book = self.definitions.clone();
-        let cancel = self.tasks.cancellation_token();
-        self.tasks.spawn(async move {
+        let sender = self.sender.clone();
+        tasks.spawn(async move {
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
                 result = fut => result,
             };
             let mut book = book.lock().unwrap();
-            if cancel.is_cancelled() {
+            let Some(index) = book
+                .pending_requests
+                .iter()
+                .position(|id| *id == request_id)
+            else {
                 return;
-            }
-            let event = match result.and_then(|mut response| {
+            };
+            book.pending_requests.remove(index);
+            let result = result.and_then(|mut response| {
                 book.apply_response(&mut response, &sender)?;
                 Ok(response)
-            }) {
-                Ok(response) => DataEvent::Response(response),
-                Err(error) => DataEvent::RequestFailed(DataRequestFailed {
-                    request_id,
-                    reason: format!("{error:#}"),
-                    response: None,
-                }),
-            };
-            if let Err(error) = sender.send(event) {
-                log::error!("Sending Alpaca data response: {error}");
-            }
+            });
+            send_request_result(&sender, request_id, result);
         })?;
+        state.pending_requests.push(request_id);
         Ok(())
+    }
+
+    fn begin_shutdown(&self) {
+        let mut state = self.definitions.lock().unwrap();
+        self.tasks.begin_shutdown();
+        for request_id in state.pending_requests.drain(..) {
+            send_request_result(
+                &self.sender,
+                request_id,
+                Err(anyhow::anyhow!("Alpaca data client stopped")),
+            );
+        }
     }
 
     fn history(
@@ -259,6 +274,12 @@ impl AlpacaDataClient {
     }
 }
 
+impl Drop for AlpacaDataClient {
+    fn drop(&mut self) {
+        self.begin_shutdown();
+    }
+}
+
 #[async_trait::async_trait(?Send)]
 impl DataClient for AlpacaDataClient {
     fn client_id(&self) -> ClientId {
@@ -274,9 +295,7 @@ impl DataClient for AlpacaDataClient {
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
-        // Order cancellation with the final freshness check and event delivery.
-        let _book = self.definitions.lock().unwrap();
-        self.tasks.begin_shutdown();
+        self.begin_shutdown();
         Ok(())
     }
 
@@ -700,6 +719,24 @@ impl DataClient for AlpacaDataClient {
                 request.params,
             )))
         })
+    }
+}
+
+fn send_request_result(
+    sender: &EventSender<DataEvent>,
+    request_id: UUID4,
+    result: anyhow::Result<DataResponse>,
+) {
+    let event = match result {
+        Ok(response) => DataEvent::Response(response),
+        Err(e) => DataEvent::RequestFailed(DataRequestFailed {
+            request_id,
+            reason: format!("{e:#}"),
+            response: None,
+        }),
+    };
+    if let Err(e) = sender.send(event) {
+        log::error!("Sending Alpaca data response {request_id}: {e}");
     }
 }
 

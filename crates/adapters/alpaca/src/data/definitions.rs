@@ -28,7 +28,7 @@ use nautilus_common::{
     live::sender::EventSender,
     messages::{DataEvent, data::DataResponse},
 };
-use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
 use nautilus_model::{
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
@@ -79,6 +79,8 @@ impl RefreshScope {
 #[derive(Debug, Default)]
 pub(super) struct DefinitionStore {
     pub subscriptions: RefreshScope,
+    // Under the publication lock, either the HTTP response or shutdown claims each ID.
+    pub pending_requests: Vec<UUID4>,
     current: AHashMap<InstrumentId, InstrumentAny>,
 }
 

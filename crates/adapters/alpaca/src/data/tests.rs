@@ -169,21 +169,98 @@ async fn requests_order_publication_and_drop_stale_or_bounded_changes() {
         events.recv().await,
         Some(DataEvent::RequestFailed(_))
     ));
+}
 
-    client.request_instrument(request(false)).unwrap();
-    let (_, late) = requests.recv().await.unwrap();
-    client.reset().unwrap();
-    let _ = late.send((StatusCode::OK, Json(asset("SPY", "AFTER-RESET"))));
+#[rstest]
+#[case::stop("stop")]
+#[case::reset("reset")]
+#[case::disconnect("disconnect")]
+#[case::dispose("dispose")]
+#[tokio::test]
+async fn shutdown_settles_pending_requests_and_discards_late_definitions(#[case] shutdown: &str) {
+    let (cfg, mut requests, mut events) = fixture().await;
+    let mut client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    let request = |id| RequestInstrument::new(id, None, None, None, UUID4::new(), 0.into(), None);
+    let spy = InstrumentId::from("SPY.ALPACA");
+    let qqq = InstrumentId::from("QQQ.ALPACA");
+
+    let pending = request(qqq);
+    client.request_instrument(pending.clone()).unwrap();
+    let (_, late) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+
+    let completed = request(spy);
+    client.request_instrument(completed.clone()).unwrap();
+    let (_, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    reply
+        .send((StatusCode::OK, Json(asset("SPY", "NYSE"))))
+        .unwrap();
+    assert_eq!(next_instrument(&mut events).await.id(), spy);
+    next_response(&mut events, completed.request_id).await;
+
+    // Release a bounded lookup immediately before shutdown so either side can win.
+    let mut racing = request(spy);
+    racing.start = Some(Timestamp::UNIX_EPOCH);
+    client.request_instrument(racing.clone()).unwrap();
+    let (_, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    reply
+        .send((StatusCode::OK, Json(asset("SPY", "NYSE"))))
+        .unwrap();
+
+    match shutdown {
+        "stop" => client.stop(),
+        "reset" => client.reset(),
+        "disconnect" => client.disconnect().await,
+        "dispose" => client.dispose(),
+        _ => unreachable!(),
+    }
+    .unwrap();
+    let mut settled = Vec::new();
+    for _ in 0..2 {
+        match events.try_recv().unwrap() {
+            DataEvent::RequestFailed(failure) => {
+                assert_eq!(failure.reason, "Alpaca data client stopped");
+                assert!(failure.response.is_none());
+                settled.push(failure.request_id);
+            }
+            DataEvent::Response(DataResponse::Instrument(response)) => {
+                assert_eq!(response.correlation_id, racing.request_id);
+                settled.push(response.correlation_id);
+            }
+            event => panic!("unexpected event: {event:?}"),
+        }
+    }
+    assert!(settled.contains(&pending.request_id) && settled.contains(&racing.request_id));
+    assert!(client.request_instrument(request(spy)).is_err());
+
+    if shutdown == "reset" {
+        assert!(
+            !client
+                .definitions
+                .lock()
+                .unwrap()
+                .deliver_current(spy, &client.sender)
+                .unwrap()
+        );
+    }
+    client.disconnect().await.unwrap();
+    client.tasks.start_generation().unwrap();
+    let _ = late.send((StatusCode::OK, Json(asset("QQQ", "OLD"))));
+    let fresh = request(qqq);
+    client.request_instrument(fresh.clone()).unwrap();
+    let (_, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    reply
+        .send((StatusCode::OK, Json(asset("QQQ", "NEW"))))
+        .unwrap();
+    let current = next_instrument(&mut events).await;
+    assert_eq!(current.info().unwrap().get_str("exchange"), Some("NEW"));
+    assert!(
+        next_response(&mut events, fresh.request_id)
+            .await
+            .data
+            .same_definition(&current)
+    );
     client.disconnect().await.unwrap();
     assert!(events.try_recv().is_err());
-    assert!(
-        !client
-            .definitions
-            .lock()
-            .unwrap()
-            .deliver_current(id, &client.sender)
-            .unwrap()
-    );
 }
 
 #[rstest]

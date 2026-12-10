@@ -122,6 +122,10 @@ Option expiry filters select contracts for that query without adding the chain
 to periodic refreshes. A failed background lookup preserves the previous
 definition. Explicit lookup failures reach the caller through the request error channel.
 
+Each accepted instrument, quote, trade, or bar request produces one terminal result.
+Stopping the client completes outstanding requests with their original request IDs and a
+failure reason. A late response cannot publish definitions into the next session.
+
 ### Option market data
 
 Set `option_feed` to `AlpacaOptionFeed::Opra` in Rust or
