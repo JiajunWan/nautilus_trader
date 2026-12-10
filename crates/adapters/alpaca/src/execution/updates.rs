@@ -798,8 +798,10 @@ impl OrderState {
         let filled = if status == OrderStatus::Filled {
             let ts_init = get_atomic_clock_realtime().get_time_ns();
             let order = &tracked.order;
-            let parent = combos::parent_fill(snapshot, order, emitter.account_id(), ts_init)?;
-            let legs = combos::leg_fills(snapshot, order, emitter.account_id(), ts_init)?;
+            let parent = combos::parent_fill(snapshot, order, emitter.account_id(), ts_init)
+                .context(combos::IncompleteFill)?;
+            let legs = combos::leg_fills(snapshot, order, emitter.account_id(), ts_init)
+                .context(combos::IncompleteFill)?;
             Some((parent, legs))
         } else {
             None

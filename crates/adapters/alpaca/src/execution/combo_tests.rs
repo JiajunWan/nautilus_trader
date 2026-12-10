@@ -21,7 +21,9 @@ mod common;
 use axum::{Json, Router, routing::get};
 use futures_util::{SinkExt, StreamExt};
 use nautilus_common::{
-    cache::Cache, live::runner::set_exec_event_sender, messages::ExecutionEvent,
+    cache::Cache,
+    live::runner::set_exec_event_sender,
+    messages::{ExecutionEvent, ExecutionReport},
 };
 use nautilus_model::{
     enums::{AccountType, OptionKind, OrderSide, OrderStatus, OrderType, TimeInForce},
@@ -328,7 +330,9 @@ async fn rest_fixture(
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut reader = BufReader::new(&mut socket);
         let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
+        if reader.read_line(&mut line).await.unwrap() == 0 {
+            continue;
+        }
         let mut parts = line.split_whitespace();
         let method = parts.next().unwrap().to_string();
         let path = parts.next().unwrap().split('?').next().unwrap().to_string();
@@ -449,6 +453,16 @@ async fn rest_fixture(
 async fn ws_fixture(listener: TcpListener, mut updates: mpsc::UnboundedReceiver<Message>) {
     let (tcp, _) = listener.accept().await.unwrap();
     let mut socket = accept_async(tcp).await.unwrap();
+    acknowledge(&mut socket).await;
+    loop {
+        tokio::select! {
+            Some(message) = updates.recv() => socket.send(message).await.unwrap(),
+            message = socket.next() => if matches!(message, None | Some(Ok(Message::Close(_)) | Err(_))) { break; }
+        }
+    }
+}
+
+async fn acknowledge(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
     socket.next().await.unwrap().unwrap();
     socket
         .send(Message::Text(
@@ -463,12 +477,6 @@ async fn ws_fixture(listener: TcpListener, mut updates: mpsc::UnboundedReceiver<
         ))
         .await
         .unwrap();
-    loop {
-        tokio::select! {
-            Some(message) = updates.recv() => socket.send(message).await.unwrap(),
-            message = socket.next() => if matches!(message, None | Some(Ok(Message::Close(_)) | Err(_))) { break; }
-        }
-    }
 }
 
 async fn order_event(events: &mut mpsc::UnboundedReceiver<ExecutionEvent>) -> OrderEventAny {
@@ -760,7 +768,22 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
     let fill = response(name, "filled", INDEX_LEGS);
     let mut incomplete = fill.clone();
     incomplete["legs"] = Value::Null;
-    let incomplete_order: BrokerOrder = serde_json::from_value(incomplete.clone()).unwrap();
+    let frame = |order: &Value| {
+        Message::text(
+            json!({"stream":"trade_updates","data":{
+                "event":"fill","order":order,"timestamp":TS,"qty":"1","price":"1.80"
+            }})
+            .to_string(),
+        )
+    };
+    let reject = Message::text(
+        json!({"stream":"trade_updates","data":{
+            "event":"order_cancel_rejected","order":incomplete,"timestamp":TS
+        }})
+        .to_string(),
+    );
+    let sparse = frame(&incomplete);
+    let complete = frame(&fill);
     let (lookups, mut pending) = mpsc::unbounded_channel();
     let server = Router::new()
         .route(
@@ -785,7 +808,7 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
         );
     let rest_task = tokio::spawn(axum::serve(http, server).into_future());
 
-    let (session, original) = tokio::join!(
+    let (session, mut original) = tokio::join!(
         Session::connect(WebSocketConfig::builder().url(ws_url).build().unwrap()),
         async { accept_async(ws.accept().await.unwrap().0).await.unwrap() },
     );
@@ -840,33 +863,70 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
         state: Arc::new(Mutex::new(state)),
         accounts: Arc::new(AccountSnapshots::default()),
     });
-    let old = Arc::clone(&task);
-    let old_lookup = tokio::spawn(async move {
-        if reconciliation {
-            Box::pin(old.reconcile(epoch, ts, &mut reconnect_fills::PendingFills::default())).await
-        } else {
-            old.apply_combo(epoch, &incomplete_order, Some(ts)).await
-        }
+    let runner = Arc::clone(&task);
+    let (settle, mut recovered) = watch::channel(epoch);
+    let consumer = tokio::spawn(async move {
+        let (dirty, _requests) = mpsc::channel(1);
+        runner.run_session(&mut epochs, ts, &dirty, &settle).await
     });
-    let release = pending.recv().await.unwrap();
+
+    if reconciliation {
+        drop(original);
+        original = accept_async(ws.accept().await.unwrap().0).await.unwrap();
+        acknowledge(&mut original).await;
+    } else {
+        original.send(sparse.clone()).await.unwrap();
+    }
+    let old = pending.recv().await.unwrap();
+    original.send(sparse.clone()).await.unwrap();
+    let other = json!({"id":"INDEPENDENT","client_order_id":"INDEPENDENT","symbol":"SPY",
+        "asset_class":"us_equity","type":"market","side":"buy","time_in_force":"day",
+        "qty":"1","status":"filled","filled_qty":"1","created_at":TS});
+    let independent = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id("SPY.ALPACA".into())
+        .client_order_id("INDEPENDENT".into())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .build();
+    lock_state(&task.state).unwrap().register(&independent);
+    original.send(frame(&other)).await.unwrap();
+    assert!(matches!(
+        order_event(&mut events).await,
+        OrderEventAny::Accepted(_)
+    ));
+    assert!(
+        matches!(order_event(&mut events).await, OrderEventAny::Filled(fill)
+        if fill.client_order_id == independent.client_order_id())
+    );
+    assert!(pending.try_recv().is_err());
+
     drop(original);
-    let _replacement = accept_async(ws.accept().await.unwrap().0).await.unwrap();
-    let (current, marker) = epochs.recv().await.unwrap();
-    assert_eq!(marker.as_text(), Some(RECONNECTED));
-    assert_ne!(epoch, current);
-    release.send(()).unwrap();
-    assert!(!old_lookup.await.unwrap().unwrap());
+    let mut current = accept_async(ws.accept().await.unwrap().0).await.unwrap();
+    // The transport has changed even if the old REST request has not seen cancellation yet.
+    let _ = old.send(());
+    acknowledge(&mut current).await;
+    let release = pending.recv().await.unwrap();
     assert!(events.try_recv().is_err());
     assert_eq!(lock_state(&task.state).unwrap().active_orders().len(), 1);
-
-    let mut current_fills = reconnect_fills::PendingFills::default();
-    let (current_lookup, ()) = tokio::join!(
-        Box::pin(task.reconcile(current, ts, &mut current_fills)),
-        async {
-            pending.recv().await.unwrap().send(()).unwrap();
-        },
-    );
-    assert!(current_lookup.unwrap());
+    assert!(!task.session.is_ready());
+    current.send(reject).await.unwrap();
+    let mut barrier = other.clone();
+    barrier["client_order_id"] = json!("QUEUE-BARRIER");
+    barrier["id"] = json!("QUEUE-BARRIER");
+    current.send(frame(&barrier)).await.unwrap();
+    assert!(matches!(events.recv().await.unwrap(),
+        ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, _))
+        if report.venue_order_id.as_str() == "QUEUE-BARRIER"));
+    if reconciliation {
+        // The current stream supplies all legs while the shared REST read is held.
+        current.send(complete.clone()).await.unwrap();
+        recovered.changed().await.unwrap();
+        let _ = release.send(());
+    } else {
+        release.send(()).unwrap();
+        recovered.changed().await.unwrap();
+    }
+    assert!(task.session.is_ready());
     for instrument in leg_ids.into_iter().chain([spread]) {
         assert!(
             matches!(order_event(&mut events).await, OrderEventAny::Filled(fill)
@@ -874,11 +934,16 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
         );
     }
     assert!(matches!(
+        order_event(&mut events).await,
+        OrderEventAny::CancelRejected(_)
+    ));
+    assert!(matches!(
         events.try_recv().unwrap(),
         ExecutionEvent::Account(_)
     ));
     assert!(events.try_recv().is_err());
     assert!(lock_state(&task.state).unwrap().active_orders().is_empty());
+    consumer.abort();
     task.session.socket.disconnect().await;
     rest_task.abort();
 }

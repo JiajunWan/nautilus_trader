@@ -27,10 +27,11 @@ mod orders;
 mod reconciliation;
 mod reconnect_fills;
 mod reports;
+mod stream;
 mod updates;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fmt,
     future::Future,
     sync::{Arc, Mutex, MutexGuard},
@@ -39,7 +40,6 @@ use std::{
 
 use anyhow::{Context, ensure};
 use async_trait::async_trait;
-use futures_util::{StreamExt, stream::FuturesUnordered};
 use jiff::Timestamp;
 use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
@@ -75,7 +75,6 @@ use nautilus_model::{
     types::{AccountBalance, Currency, MarginBalance},
 };
 use nautilus_network::{
-    RECONNECTED,
     backoff::ExponentialBackoff,
     http::HttpClientError,
     websocket::{WebSocketClient, WebSocketConfig},
@@ -84,7 +83,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     sync::{mpsc, watch},
-    time::{Instant, sleep_until},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -1459,21 +1458,49 @@ async fn apply_combo(
     stream_time: Option<UnixNanos>,
     is_current: impl Fn() -> bool,
 ) -> anyhow::Result<bool> {
-    let apply = |parent: &BrokerOrder| {
-        let mut state = lock_state(state)?;
-        if !is_current() {
-            return Ok(false);
+    let result = apply_combo_row(state, emitter, snapshot, stream_time, &is_current);
+    match result {
+        Err(e) if e.is::<combos::IncompleteFill>() => {
+            complete_combo(
+                http,
+                state,
+                emitter,
+                snapshot.venue_id()?,
+                stream_time,
+                is_current,
+                e,
+            )
+            .await
         }
-        state.handle_combo(parent, emitter, stream_time)?;
-        state.observe_cancel(parent)?;
-        anyhow::Ok(true)
-    };
-    let result = apply(snapshot);
-    if result.is_ok() || snapshot.status != "filled" {
-        return result;
+        result => result,
     }
-    // Both the stream and a REST parent can show a fill before the final leg details.
-    let venue_id = snapshot.venue_id()?;
+}
+
+fn apply_combo_row(
+    state: &Mutex<OrderState>,
+    emitter: &ExecutionEventEmitter,
+    parent: &BrokerOrder,
+    stream_time: Option<UnixNanos>,
+    is_current: impl Fn() -> bool,
+) -> anyhow::Result<bool> {
+    let mut state = lock_state(state)?;
+    if !is_current() {
+        return Ok(false);
+    }
+    state.handle_combo(parent, emitter, stream_time)?;
+    state.observe_cancel(parent)?;
+    Ok(true)
+}
+
+async fn complete_combo(
+    http: &AlpacaHttpClient,
+    state: &Mutex<OrderState>,
+    emitter: &ExecutionEventEmitter,
+    venue: VenueOrderId,
+    stream_time: Option<UnixNanos>,
+    is_current: impl Fn() -> bool,
+    mut error: anyhow::Error,
+) -> anyhow::Result<bool> {
     for attempt in 0..3 {
         if attempt != 0 {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1481,19 +1508,19 @@ async fn apply_combo(
         if !is_current() {
             return Ok(false);
         }
-        let response = reports::exact_order(http, venue_id).await;
+        let response = reports::exact_order(http, venue).await;
         if !is_current() {
             return Ok(false);
         }
-        let order = response?;
-        if order.status == "filled" {
-            let result = apply(&order);
-            if result.is_ok() {
-                return result;
+        let row = response?;
+        if row.status == "filled" {
+            match apply_combo_row(state, emitter, &row, stream_time, &is_current) {
+                Err(e) if e.is::<combos::IncompleteFill>() => error = e,
+                result => return result,
             }
         }
     }
-    result
+    Err(error)
 }
 
 fn lock_state(state: &Mutex<OrderState>) -> anyhow::Result<MutexGuard<'_, OrderState>> {
@@ -1588,16 +1615,6 @@ impl RecoveryAttempt {
         }
     }
 
-    async fn wait(attempt: Option<Self>) -> Self {
-        match attempt {
-            Some(attempt) => {
-                sleep_until(attempt.deadline).await;
-                attempt
-            }
-            None => std::future::pending().await,
-        }
-    }
-
     fn schedule_retry(
         &mut self,
         error: &anyhow::Error,
@@ -1651,263 +1668,6 @@ impl StreamTask {
         if let Err(error) = result {
             log::error!("Alpaca trade_updates failed: {error:#}");
         }
-    }
-
-    async fn run_session(
-        &self,
-        rx: &mut StreamReceiver,
-        mut last_seen: UnixNanos,
-        dirty: &mpsc::Sender<()>,
-        settlement: &watch::Sender<u64>,
-    ) -> anyhow::Result<()> {
-        let mut retry: Option<RecoveryAttempt> = None;
-        let mut pending_fills = reconnect_fills::PendingFills::default();
-        let mut backoff = recovery_backoff()?;
-        let mut live_reads = FuturesUnordered::new();
-        loop {
-            let frame = tokio::select! {
-                biased;
-                Some((read, steps)) = live_reads.next(), if !live_reads.is_empty() => {
-                    let mut state = lock_state(&self.state)?;
-                    if let Some(next) = reconnect_fills::LiveFillRetry::finish(
-                        read, steps, &mut pending_fills, &mut state, &self.emitter,
-                        |epoch| self.session.is_current(epoch),
-                    )
-                        && let Some(future) = next.read(&self.http, &pending_fills, &state) {
-                        live_reads.push(future);
-                    }
-                    continue;
-                }
-                attempt = RecoveryAttempt::wait(retry) => {
-                    retry = self.recover(attempt, &mut backoff, last_seen, &mut pending_fills).await?;
-                    if self.session.is_ready_for(attempt.epoch) {
-                        settlement.send_replace(attempt.epoch);
-                    }
-                    continue;
-                }
-                frame = rx.recv() => frame,
-            };
-            let Some((epoch, frame)) = frame else {
-                anyhow::bail!("Alpaca private WebSocket message stream closed");
-            };
-            if epoch != self.session.socket.connection_epoch() || frame.is_control() {
-                continue;
-            }
-            if frame.as_text() == Some(RECONNECTED) {
-                if !self.session.is_ready_for(epoch) {
-                    let authenticated = self
-                        .session
-                        .authenticate(rx, self.http.credentials())
-                        .await?;
-                    live_reads.clear();
-                    pending_fills.deadline = None;
-                    retry = Some(RecoveryAttempt::new(authenticated));
-                }
-                continue;
-            }
-            match serde_json::from_slice::<PrivateMessage>(frame.as_bytes()) {
-                Ok(PrivateMessage::TradeUpdates(update)) => {
-                    if self.session.is_ready_for(epoch) && update.affects_account() {
-                        // Full means the pending account read already covers this notification.
-                        let _ = dirty.try_send(());
-                    }
-                    let result = async {
-                        let timestamp = update.ts_event()?;
-                        let mut read = None;
-                        if update.order.is_combo() && update.is_fill() {
-                            if !self
-                                .apply_combo(epoch, &update.order, Some(timestamp))
-                                .await?
-                            {
-                                return Ok(None);
-                            }
-                        } else {
-                            let mut state = lock_state(&self.state)?;
-                            if let Some(venue) =
-                                pending_fills.handle_stream(&mut state, &self.emitter, &update)?
-                            {
-                                if retry.is_none() {
-                                    read = reconnect_fills::LiveFillRetry::new(venue, epoch)?.read(
-                                        &self.http,
-                                        &pending_fills,
-                                        &state,
-                                    );
-                                }
-                            } else if pending_fills.is_empty()
-                                && pending_fills.deadline.is_some()
-                                && let Some(attempt) = &mut retry
-                            {
-                                attempt.deadline = Instant::now();
-                            }
-                        }
-                        // Keep the original lookback until reconnect recovery closes the gap.
-                        if self.session.is_ready_for(epoch) {
-                            last_seen = last_seen.max(timestamp);
-                        }
-                        Ok::<_, anyhow::Error>(read)
-                    }
-                    .await;
-                    match result {
-                        Ok(Some(read)) => live_reads.push(read),
-                        Ok(None) => {}
-                        Err(e) => log::error!("Invalid Alpaca trade update: {e:#}"),
-                    }
-                }
-                Ok(_) => {
-                    log::warn!("Unexpected Alpaca private WebSocket control message");
-                }
-                Err(error) => log::error!(
-                    "Invalid Alpaca private WebSocket frame: {:?}",
-                    error.classify()
-                ),
-            }
-        }
-    }
-
-    async fn recover(
-        &self,
-        mut attempt: RecoveryAttempt,
-        backoff: &mut ExponentialBackoff,
-        last_seen: UnixNanos,
-        pending_fills: &mut reconnect_fills::PendingFills,
-    ) -> anyhow::Result<Option<RecoveryAttempt>> {
-        let epoch = attempt.epoch;
-        if !self.session.is_current(epoch) {
-            return Ok(None);
-        }
-        let result = if let Some(deadline) = pending_fills.deadline {
-            match tokio::time::timeout_at(
-                deadline,
-                pending_fills.retry(&self.http, &self.state, &self.emitter, || {
-                    self.session.is_current(epoch)
-                }),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(_) => Err(pending_fills
-                    .incomplete()
-                    .context("Alpaca fill recovery timed out")),
-            }
-        } else {
-            let result = Box::pin(self.reconcile(epoch, last_seen, pending_fills)).await;
-            if matches!(result, Ok(true)) && !pending_fills.is_empty() {
-                pending_fills.start();
-            }
-            result
-        };
-        if !self.session.is_current(epoch) {
-            return Ok(None);
-        }
-        let error = match result {
-            Ok(true) if pending_fills.is_empty() => {
-                self.session.mark_ready(epoch);
-                backoff.reset();
-                return Ok(None);
-            }
-            Ok(_) if pending_fills.deadline.is_some() => pending_fills.incomplete(),
-            Ok(_) => anyhow::anyhow!("Alpaca reconciliation evidence is incomplete"),
-            Err(e) if retryable_recovery_error(&e) => e,
-            Err(e) => return Err(e),
-        };
-        attempt.schedule_retry(&error, backoff.next_duration(), Timestamp::now());
-        if let Some(deadline) = pending_fills.deadline {
-            if Instant::now() >= deadline {
-                return Err(error.context("Alpaca fill recovery timed out"));
-            }
-            attempt.deadline = attempt.deadline.min(deadline);
-        }
-        let delay = attempt.deadline.saturating_duration_since(Instant::now());
-        log::warn!("Alpaca reconciliation for epoch {epoch} will retry in {delay:?}: {error:#}");
-        Ok(Some(attempt))
-    }
-
-    async fn apply_combo(
-        &self,
-        epoch: u64,
-        snapshot: &BrokerOrder,
-        stream_time: Option<UnixNanos>,
-    ) -> anyhow::Result<bool> {
-        apply_combo(
-            &self.http,
-            &self.state,
-            &self.emitter,
-            snapshot,
-            stream_time,
-            || self.session.is_current(epoch),
-        )
-        .await
-    }
-
-    async fn reconcile(
-        &self,
-        epoch: u64,
-        last_seen: UnixNanos,
-        pending_fills: &mut reconnect_fills::PendingFills,
-    ) -> anyhow::Result<bool> {
-        let ticket = self.accounts.begin();
-        let start = last_seen.saturating_sub(DurationNanos::from_secs(1));
-        let (mut snapshot, account) = tokio::try_join!(
-            reconciliation::snapshot(&self.http, &self.state, Some(start), false, false),
-            reports::account_state(&self.http, self.emitter.account_id(), self.account_type),
-        )?;
-        if !snapshot.complete || !self.session.is_current(epoch) {
-            return Ok(false);
-        }
-        for order in snapshot.orders.values().filter(|order| order.is_combo()) {
-            if !self.apply_combo(epoch, order, None).await? {
-                return Ok(false);
-            }
-        }
-
-        let mut state = lock_state(&self.state)?;
-        if !self.session.is_current(epoch) {
-            return Ok(false);
-        }
-        snapshot.resolve_groups(&mut state, &self.emitter)?;
-        if !snapshot.complete {
-            return Ok(false);
-        }
-        reconnect_fills::bind_snapshot_replacements(&snapshot.orders, &mut state, &self.emitter)?;
-
-        let mut fills_by_order: HashMap<_, Vec<_>> = HashMap::new();
-        for (activity, order) in snapshot.simple_fills() {
-            let venue_id = order.venue_id()?;
-            let client_id = state.client_for(venue_id);
-            let fill = activity.to_report(self.emitter.account_id(), client_id, now())?;
-            let target = if state.is_superseded(venue_id) {
-                client_id
-                    .and_then(|id| state.venue_for(id))
-                    .unwrap_or(venue_id)
-            } else {
-                venue_id
-            };
-            fills_by_order.entry(target).or_default().push(fill);
-        }
-
-        let mut predecessors = BTreeMap::new();
-        for (id, order) in snapshot
-            .orders
-            .into_iter()
-            .filter(|(_, order)| order.supported())
-        {
-            if order.replaced_by.is_some() {
-                predecessors.insert(id, order);
-            } else {
-                let fills = fills_by_order
-                    .remove(&order.venue_id()?)
-                    .unwrap_or_default();
-                pending_fills.apply(&mut state, &self.emitter, order, fills)?;
-            }
-        }
-        for fill in fills_by_order.into_values().flatten() {
-            state.remember_fill(&fill);
-            self.emitter.send_fill_report(fill);
-        }
-        pending_fills.set_predecessors(predecessors);
-
-        self.accounts.publish(ticket, account, &self.emitter)?;
-        Ok(true)
     }
 }
 

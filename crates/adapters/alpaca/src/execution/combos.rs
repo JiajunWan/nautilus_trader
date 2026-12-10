@@ -250,6 +250,10 @@ pub(super) fn request(
     Ok(request)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Incomplete Alpaca combo fill")]
+pub(super) struct IncompleteFill;
+
 pub(super) fn parent_fill(
     broker: &BrokerOrder,
     order: &OrderAny,

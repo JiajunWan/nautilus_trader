@@ -258,14 +258,7 @@ impl PendingFills {
         emitter: &ExecutionEventEmitter,
         is_current: impl Fn() -> bool,
     ) -> anyhow::Result<bool> {
-        let requests = {
-            let state = lock_state(state)?;
-            self.orders
-                .values()
-                .map(|pending| pending.reads(http, &state, Arc::clone(&self.predecessors)))
-                .collect::<Vec<_>>()
-        };
-        let mut results = stream::iter(requests).flatten_unordered(MAX_ORDER_LOOKUPS);
+        let mut results = self.reads(http, &*lock_state(state)?);
         let mut error = None;
         while let Some((venue, step)) = results.next().await {
             let mut state = lock_state(state)?;
@@ -288,7 +281,29 @@ impl PendingFills {
             _ => Ok(true),
         }
     }
-    fn apply_step(
+
+    pub(super) fn reads<'a>(
+        &self,
+        http: &'a AlpacaHttpClient,
+        state: &OrderState,
+    ) -> BoxStream<'a, ReadStep> {
+        let requests: Vec<_> = self
+            .orders
+            .values()
+            .map(|pending| {
+                let canceled = pending.reads.token().clone();
+                pending
+                    .reads(http, state, Arc::clone(&self.predecessors))
+                    .take_until(canceled.cancelled_owned())
+                    .boxed()
+            })
+            .collect();
+        stream::iter(requests)
+            .flatten_unordered(MAX_ORDER_LOOKUPS)
+            .boxed()
+    }
+
+    pub(super) fn apply_step(
         &mut self,
         venue: VenueOrderId,
         step: RecoveryStep,
@@ -368,7 +383,7 @@ pub(super) enum RecoveryStep {
     Fills(Vec<FillReport>),
 }
 
-type ReadStep = (VenueOrderId, anyhow::Result<RecoveryStep>);
+pub(super) type ReadStep = (VenueOrderId, anyhow::Result<RecoveryStep>);
 
 /// Independent budget for a live order. Reconnect recovery owns the session-wide deadline.
 pub(super) struct LiveFillRetry {

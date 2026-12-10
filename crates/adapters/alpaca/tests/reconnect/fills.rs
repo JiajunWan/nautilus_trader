@@ -15,6 +15,11 @@
 
 use std::sync::atomic::AtomicUsize;
 
+use nautilus_common::{
+    live::runner::replace_exec_event_sender,
+    msgbus::{self, TypedHandler},
+};
+use nautilus_live::testing::ExecutionHarness;
 use nautilus_model::{
     identifiers::VenueOrderId,
     instruments::stubs::equity_aapl,
@@ -87,6 +92,7 @@ async fn exercise_delayed_fills(evidence: Evidence) {
         missing
     };
     let (targets, mut targeted) = mpsc::unbounded_channel();
+    let (snapshots, mut snapshots_started) = mpsc::unbounded_channel();
     let reads = Arc::new(AtomicUsize::new(0));
     let fill_reads = Arc::clone(&reads);
     let app = Router::new()
@@ -99,6 +105,8 @@ async fn exercise_delayed_fills(evidence: Evidence) {
             get(move |Query(q): Query<HashMap<String, String>>| {
                 let rows = if q["status"] == "open" {
                     json!([])
+                } else if evidence == Evidence::Rest {
+                    json!([history_order, order("SNAPSHOT-RACE", false)])
                 } else {
                     json!([history_order])
                 };
@@ -111,6 +119,7 @@ async fn exercise_delayed_fills(evidence: Evidence) {
             get(move |Query(q): Query<HashMap<String, String>>| {
                 let initial = initial.clone();
                 let targets = targets.clone();
+                let snapshots = snapshots.clone();
                 let fill_reads = Arc::clone(&fill_reads);
                 async move {
                     if let Some(target) = q.get("order_id") {
@@ -122,6 +131,11 @@ async fn exercise_delayed_fills(evidence: Evidence) {
                     } else {
                         assert!(q.contains_key("after"));
                         fill_reads.fetch_add(1, Ordering::SeqCst);
+                        if evidence == Evidence::Rest {
+                            let (reply, wait) = oneshot::channel();
+                            snapshots.send(reply).unwrap();
+                            wait.await.unwrap();
+                        }
                         Ok(Json(initial))
                     }
                 }
@@ -129,10 +143,19 @@ async fn exercise_delayed_fills(evidence: Evidence) {
         );
     let server = tokio::spawn(axum::serve(http, app).into_future());
 
-    let (events_tx, mut events) = mpsc::unbounded_channel();
-    set_exec_event_sender(events_tx);
-    let cache = Rc::new(RefCell::new(Cache::default()));
     let client_id = ClientId::from("ALPACA");
+    let mut instrument = equity_aapl();
+    instrument.id = "SPY.ALPACA".into();
+    instrument.raw_symbol = "SPY".into();
+    let harness = ExecutionHarness::new(
+        TraderId::from("TEST-001"),
+        client_id,
+        config.account_id,
+        instrument.into(),
+    );
+    let cache = harness.cache();
+    let (events_tx, mut events) = mpsc::unbounded_channel();
+    replace_exec_event_sender(events_tx);
     let core = ExecutionClientCore::new(
         TraderId::from("TEST-001"),
         client_id,
@@ -144,30 +167,37 @@ async fn exercise_delayed_fills(evidence: Evidence) {
         cache.clone(),
     );
     let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
-    let mut cached = OrderTestBuilder::new(OrderType::Market)
-        .instrument_id(InstrumentId::from("SPY.ALPACA"))
-        .client_order_id(ClientOrderId::from(CLIENT))
-        .side(OrderSide::Buy)
-        .quantity(Quantity::from(3))
-        .build();
-    cached
-        .apply(TestOrderEventStubs::submitted(&cached, config.account_id))
-        .unwrap();
-    cached
-        .apply(TestOrderEventStubs::accepted(
-            &cached,
-            config.account_id,
-            VenueOrderId::from(VENUE),
-        ))
-        .unwrap();
-    cache
-        .borrow_mut()
-        .add_order(cached, None, Some(client_id), false)
-        .unwrap();
+    let cache_order = |local: &str, venue: &str, qty: i64| {
+        let mut cached = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(InstrumentId::from("SPY.ALPACA"))
+            .client_order_id(ClientOrderId::from(local))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(qty))
+            .build();
+        cached
+            .apply(TestOrderEventStubs::submitted(&cached, config.account_id))
+            .unwrap();
+        cached
+            .apply(TestOrderEventStubs::accepted(
+                &cached,
+                config.account_id,
+                VenueOrderId::from(venue),
+            ))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(cached, None, Some(client_id), false)
+            .unwrap();
+    };
+    cache_order(CLIENT, VENUE, 3);
+    if evidence == Evidence::Rest {
+        cache_order("INDEPENDENT", "INDEPENDENT", 1);
+        cache_order("SNAPSHOT-RACE", "SNAPSHOT-RACE", 1);
+    }
     let (connected, mut original, _) = tokio::join!(
         client.connect(),
         accept_private(&ws),
-        register_account(&cache, &mut events),
+        register_account(cache, &mut events),
     );
     connected.unwrap();
     let live_fill = |count, ts: UnixNanos| {
@@ -192,6 +222,16 @@ async fn exercise_delayed_fills(evidence: Evidence) {
     }
     drop(original);
     let mut replacement = accept_private(&ws).await;
+    if evidence == Evidence::Rest {
+        let release = snapshots_started.recv().await.unwrap();
+        stream_update(&mut replacement, "SNAPSHOT-RACE", true).await;
+        assert!(matches!(events.recv().await.unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Filled(fill))
+            if fill.client_order_id.as_str() == "SNAPSHOT-RACE"));
+        assert!(!client.is_connected());
+        // The older working row from this snapshot must not follow the live fill.
+        release.send(()).unwrap();
+    }
     if evidence != Evidence::Complete {
         if evidence != Evidence::WebSocket {
             let ExecutionEvent::Report(ExecutionReport::Fill(first)) = events.recv().await.unwrap()
@@ -210,12 +250,25 @@ async fn exercise_delayed_fills(evidence: Evidence) {
     match evidence {
         Evidence::Complete => {}
         Evidence::Rest => {
-            targeted
-                .recv()
-                .await
-                .unwrap()
-                .send(Err(StatusCode::SERVICE_UNAVAILABLE))
-                .unwrap();
+            let held = targeted.recv().await.unwrap();
+            let (observed, mut strategy) = mpsc::unbounded_channel();
+            let handler = TypedHandler::from(move |event: &OrderEventAny| {
+                if let OrderEventAny::Filled(fill) = event
+                    && fill.client_order_id.as_str() == "INDEPENDENT"
+                {
+                    observed.send(fill.last_qty).unwrap();
+                }
+            });
+            msgbus::subscribe_order_events("events.order.*".into(), handler.clone(), None);
+            stream_update(&mut replacement, "INDEPENDENT", true).await;
+            let ExecutionEvent::Order(event) = events.recv().await.unwrap() else {
+                panic!("Expected independent order fill");
+            };
+            harness.exec_engine().borrow_mut().process(&event);
+            assert_eq!(strategy.recv().await.unwrap(), Quantity::from(1));
+            msgbus::unsubscribe_order_events("events.order.*".into(), &handler);
+            assert!(!client.is_connected());
+            held.send(Err(StatusCode::SERVICE_UNAVAILABLE)).unwrap();
             targeted.recv().await.unwrap().send(Ok(Json(full))).unwrap();
         }
         Evidence::WebSocket => {
@@ -608,11 +661,6 @@ async fn live_terminal_waits_for_real_executions(#[case] event: &str, #[case] so
 }
 
 async fn live_terminal(event: &str, source: &str) {
-    use nautilus_common::{
-        live::runner::replace_exec_event_sender,
-        msgbus::{self, TypedHandler},
-    };
-    use nautilus_live::testing::ExecutionHarness;
     use nautilus_model::events::OrderEventType;
 
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();

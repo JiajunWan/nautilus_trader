@@ -529,8 +529,13 @@ Only UUIDs with missing fills are queried. It retries within a 30-second
 budget, and a matching stream fill can also complete coverage. If evidence
 is still missing at the deadline, the session reports the outstanding order
 IDs and quantities.
-It processes private-stream updates between attempts and permits new submissions
-and modifications once reconciliation completes on the current connection.
+Private-stream updates continue during these reads and between retries. When an
+option combo fill is missing leg details, the client requests the nested order up
+to three times. Duplicate notifications share the pending lookup. Later updates
+for the same parent wait in order, while unrelated executions can reach the
+strategy. A complete stream fill can also supply the missing legs.
+Changing connections discards outstanding reads. New submissions and modifications
+resume once reconciliation completes on the current connection.
 WebSocket and REST fills share a trade
 identifier derived from the broker order ID and cumulative filled quantity.
 
