@@ -97,6 +97,7 @@ impl PublicationScope {
             let ordinal = state.sequence();
             state.depth += 1;
             let previous_chain = state.current.clone();
+
             (
                 std::mem::replace(&mut state.publication, ordinal),
                 previous_chain,
@@ -122,7 +123,6 @@ impl Drop for PublicationScope {
                 let mut state = state.borrow_mut();
                 state.publication = self.previous;
                 state.depth -= 1;
-
                 if (state.depth == 0 && state.chain_depth == 0) || self.previous_chain.is_some() {
                     state.current = self.previous_chain.take();
                 }
@@ -742,7 +742,6 @@ impl ChainContext {
         let chain = DISPATCH
             .try_with(|state| {
                 let mut state = state.borrow_mut();
-
                 let chain = state.current.clone().or_else(|| {
                     if state.depth != 0 || state.chain_depth != 0 {
                         state.chain()
@@ -916,6 +915,7 @@ impl Drop for ChainScope {
 }
 
 struct DrainScope;
+
 impl Drop for DrainScope {
     fn drop(&mut self) {
         let _ = DISPATCH.try_with(|state| {
@@ -929,6 +929,7 @@ impl Drop for DrainScope {
 }
 
 struct ClearScope;
+
 impl Drop for ClearScope {
     fn drop(&mut self) {
         let _ = DISPATCH.try_with(|state| state.borrow_mut().clearing = false);
@@ -956,8 +957,8 @@ mod tests {
         runner::{
             DataCommandSender, SyncDataCommandSender, SyncTradingCommandSender,
             TradingCommandMessage, TradingCommandSender, capture_trading_cmd, clear_command_queues,
-            data_cmd_queue_is_empty, drain_data_cmd_queue, drain_trading_cmd_queue,
-            trading_cmd_is_dispatching, trading_cmd_queue_is_empty,
+            data_cmd_queue_is_empty, drain_data_cmd_queue, drain_data_cmd_queue_with,
+            drain_trading_cmd_queue, trading_cmd_is_dispatching, trading_cmd_queue_is_empty,
         },
         timer::{TimeEvent, TimeEventHandler},
     };
@@ -1153,7 +1154,7 @@ mod tests {
             unreachable!("clearing must not deliver captured work")
         });
 
-        let (capacity, allocation) = DISPATCH.with_borrow(|state| {
+        let (capacity, position) = DISPATCH.with_borrow(|state| {
             let pending = &state.pending;
             assert_eq!(pending.len(), 1);
             assert!(pending.capacity() >= MAX_PENDING);
@@ -1170,8 +1171,22 @@ mod tests {
         reserve(0).unwrap().commit((), |()| true);
         DISPATCH.with_borrow(|state| {
             assert_eq!(state.pending.capacity(), capacity);
-            assert_eq!(state.pending.as_slices().0.as_ptr(), allocation);
+            assert_eq!(state.pending.as_slices().0.as_ptr(), position);
         });
+
+        reserve(0).unwrap().commit((), |()| true);
+        assert_eq!(drain(1).unwrap().delivered, 1);
+        let singleton_position = DISPATCH.with_borrow(|state| state.pending.as_slices().0.as_ptr());
+
+        // Retire a singleton with the idle slot occupied, then with it empty
+        for _ in 0..2 {
+            assert_eq!(drain(1).unwrap().delivered, 1);
+            reserve(0).unwrap().commit((), |()| true);
+            assert_eq!(
+                DISPATCH.with_borrow(|state| state.pending.as_slices().0.as_ptr()),
+                singleton_position
+            );
+        }
 
         assert_eq!(drain(1).unwrap().delivered, 1);
         clear().unwrap();
@@ -1766,9 +1781,11 @@ bus.subscribe('dispatch.*', raw, priority=100)
     fn nested_publication_reserves_all_outer_recipients() {
         clear().unwrap();
         let received = Rc::new(RefCell::new(Vec::new()));
+
         {
             let _outer = PublicationScope::enter();
             reserve(0).unwrap().commit((received.clone(), 11), record);
+
             {
                 let _nested = PublicationScope::enter();
                 reserve(0).unwrap().commit((received.clone(), 21), record);
@@ -1807,7 +1824,6 @@ bus.subscribe('dispatch.*', raw, priority=100)
     ) {
         clear().unwrap();
         let received = Rc::new(RefCell::new(Vec::new()));
-
         if preceding_delivery {
             reserve(0).unwrap().commit((received.clone(), 7), record);
         }
@@ -2167,6 +2183,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             state.clearing = false;
             state.depth = 0;
         });
+
         clear().unwrap();
 
         let expected_status = if draining || clearing || depth != 0 {
@@ -2174,6 +2191,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         } else {
             DrainStatus::Empty
         };
+
         let expected = error.map_or(
             Ok(DrainResult {
                 status: expected_status,
@@ -2318,7 +2336,6 @@ bus.subscribe('dispatch.*', raw, priority=100)
     fn boundary_drain_latches_busy_head_after_progress(#[case] preceding_delivery: bool) {
         clear().unwrap();
         let received = Rc::new(RefCell::new(Vec::new()));
-
         if preceding_delivery {
             reserve(0).unwrap().commit((received.clone(), 11), record);
         }
@@ -2458,8 +2475,10 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[rstest]
     fn progress_limit_persists_between_bounded_drains() {
         clear().unwrap();
+
         {
             let _publication = PublicationScope::enter();
+
             {
                 let _nested = PublicationScope::enter();
                 ChainContext::capture().chain().delivered.set(MAX_CHAIN - 1);
@@ -2953,6 +2972,89 @@ bus.subscribe('dispatch.*', raw, priority=100)
     }
 
     #[rstest]
+    #[case::success(false)]
+    #[case::settlement_error(true)]
+    fn data_command_hooks_preserve_settlement_order_and_context(#[case] reject: bool) {
+        clear().unwrap();
+        let first = rooted_context();
+        let second = rooted_context();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let commands = Rc::clone(&trace);
+        let current_root = || DISPATCH.with_borrow(|state| state.current.as_ref().map(Rc::as_ptr));
+        let record = |tag| trace.borrow_mut().push((tag, current_root()));
+
+        msgbus::register_data_command_endpoint(
+            MessagingSwitchboard::data_engine_execute(),
+            TypedIntoHandler::from(move |command| {
+                let tag = if command == data_command(1) {
+                    "first command"
+                } else {
+                    assert_eq!(command, data_command(2));
+                    "second command"
+                };
+
+                commands.borrow_mut().push((tag, current_root()));
+            }),
+        );
+
+        first.with_chain(|| SyncDataCommandSender.execute(data_command(1)));
+        second.with_chain(|| SyncDataCommandSender.execute(data_command(2)));
+
+        let first_root = Some(Rc::as_ptr(first.chain()));
+        let second_root = Some(Rc::as_ptr(second.chain()));
+        assert_ne!(first_root, second_root);
+
+        let result = drain_data_cmd_queue_with(
+            || {
+                record("armed");
+                current_root()
+            },
+            |root| {
+                assert_eq!(root, current_root());
+                record("settled");
+                anyhow::ensure!(!reject, "Settlement failed");
+                Ok(())
+            },
+        );
+
+        if reject {
+            assert_eq!(result.unwrap_err().to_string(), "Settlement failed");
+            assert_eq!(
+                trace.borrow().as_slice(),
+                [
+                    ("armed", first_root),
+                    ("first command", first_root),
+                    ("settled", first_root),
+                ]
+            );
+            assert_eq!(current_root(), None);
+            drain_data_cmd_queue_with(
+                || record("armed"),
+                |()| {
+                    record("settled");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        } else {
+            result.unwrap();
+        }
+
+        assert_eq!(
+            trace.borrow().as_slice(),
+            [
+                ("armed", first_root),
+                ("first command", first_root),
+                ("settled", first_root),
+                ("armed", second_root),
+                ("second command", second_root),
+                ("settled", second_root),
+            ]
+        );
+        assert_eq!(current_root(), None);
+    }
+
+    #[rstest]
     fn data_command_batch_preserves_order_and_nested_root() {
         clear().unwrap();
         let received = Rc::new(RefCell::new(Vec::new()));
@@ -3188,6 +3290,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             msgbus::MessagingSwitchboard::data_engine_execute(),
             msgbus::TypedIntoHandler::from(move |command| observed.borrow_mut().push(command)),
         );
+
         {
             let _publication = PublicationScope::enter();
             SyncDataCommandSender.execute(data_command(1));
@@ -3500,6 +3603,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
     #[rstest]
     fn thread_teardown_rejects_reentry_into_destroyed_dispatcher() {
         struct Teardown(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
         impl Drop for Teardown {
             fn drop(&mut self) {
                 assert!(reserve::<()>(0).is_none());
@@ -3707,7 +3811,6 @@ bus.subscribe('dispatch.*', raw, priority=100)
         parent.with_chain(|| SyncTradingCommandSender.execute(trading_message(1)));
         abandoned.with_chain(|| SyncTradingCommandSender.execute(trading_message(2)));
         let received = Rc::new(RefCell::new(Vec::new()));
-
         for endpoint in [
             MessagingSwitchboard::exec_engine_execute(),
             MessagingSwitchboard::risk_engine_execute(),
@@ -4091,6 +4194,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             root: std::rc::Weak<Chain>,
             result: std::sync::Arc<std::sync::Mutex<Option<(usize, usize, usize)>>>,
         }
+
         impl Drop for Observe {
             fn drop(&mut self) {
                 *self.result.lock().unwrap() = Some((
@@ -4419,6 +4523,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
         );
         id
     }
+
     #[cfg(feature = "live")]
     mod live_commands {
         use super::*;
@@ -4589,6 +4694,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 message.dispatch(|_| observed.store(true, std::sync::atomic::Ordering::SeqCst));
             })
             .join();
+
             assert!(result.is_err());
             drop(context);
             assert!(!has_pending());
@@ -4656,6 +4762,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                 chain: Rc<Chain>,
                 dropped: Rc<Cell<bool>>,
             }
+
             impl Drop for Payload {
                 fn drop(&mut self) {
                     assert!(DISPATCH.with_borrow(|state| Rc::ptr_eq(
@@ -4820,6 +4927,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
                     timestamp.into(),
                     29.into(),
                 );
+
                 expected.push(event.clone());
                 sender
                     .send(TimeEventMessage::registered(

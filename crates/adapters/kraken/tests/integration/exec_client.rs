@@ -11402,6 +11402,82 @@ async fn test_spot_structured_submit_rejection_emits_rejected() {
     assert_eq!(state.submit_request_count.load(Ordering::Relaxed), 1);
 }
 
+fn spot_sparse_order_frame(index: usize, venue_order_id: &str) -> String {
+    captured_restored_order_frame(index, |exec| {
+        assert!(exec.get("symbol").is_none() && exec.get("cl_ord_id").is_none());
+        exec["order_id"] = json!(venue_order_id);
+    })
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_spot_rest_submit_links_a_sparse_cancel_frame() {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses::default()).await;
+    let client_order_id = ClientOrderId::from("spot-rest-sparse-cancel");
+    let order = add_spot_limit_order_to_cache(&cache, client_order_id);
+    let instrument_id = order.instrument_id();
+    let venue_order_id = VenueOrderId::from("S-SUBMIT");
+    let frame = spot_sparse_order_frame(4, venue_order_id.as_str());
+
+    client.submit_order(submit_order_command(&order)).unwrap();
+
+    // Replay the sparse frame until the REST reply has linked it to the submitted order
+    let mut placement = None;
+    wait_until_async(
+        || {
+            placement = std::iter::from_fn(|| rx.try_recv().ok()).find(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::Order(OrderEventAny::Accepted(_) | OrderEventAny::Rejected(_))
+                )
+            });
+
+            if placement.is_none() {
+                state.ws_message_tx.send(frame.clone()).unwrap();
+            }
+
+            std::future::ready(placement.is_some())
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let Some(ExecutionEvent::Order(OrderEventAny::Accepted(accepted))) = placement else {
+        panic!("Unexpected placement event: {placement:?}");
+    };
+
+    let canceled = recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::Canceled(_)))
+    })
+    .await;
+
+    let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = canceled else {
+        panic!("Unexpected cancel event: {canceled:?}");
+    };
+
+    assert_eq!(
+        accepted.ts_event,
+        UnixNanos::from(1_767_225_603_000_000_000)
+    );
+    assert_eq!(
+        (
+            accepted.client_order_id,
+            accepted.venue_order_id,
+            accepted.instrument_id
+        ),
+        (client_order_id, venue_order_id, instrument_id),
+    );
+    assert_eq!(
+        (
+            canceled.client_order_id,
+            canceled.venue_order_id,
+            canceled.instrument_id
+        ),
+        (client_order_id, Some(venue_order_id), instrument_id),
+    );
+}
+
 #[rstest]
 #[case::first_connect(0)]
 #[case::after_reconnect(1)]
@@ -15783,6 +15859,110 @@ async fn test_spot_whole_batch_submit_failure_does_not_reject_children() {
 
 #[rstest]
 #[tokio::test]
+async fn test_spot_rest_batch_links_each_request_before_the_next_response() {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses {
+            batch_submit: BatchSubmitResponse::Mixed,
+            ..Default::default()
+        })
+        .await;
+
+    let first_id = ClientOrderId::from("spot-list-eth-001");
+    let placed_id = ClientOrderId::from("spot-list-btc-001");
+    let rejected_id = ClientOrderId::from("spot-list-btc-002");
+    let eth = InstrumentId::from("ETH/USDT.KRAKEN");
+    let btc = test_spot_instrument_id();
+
+    let orders = [
+        add_spot_limit_order_on_instrument_to_cache(&cache, first_id, eth),
+        add_spot_limit_order_to_cache(&cache, placed_id),
+        add_spot_limit_order_to_cache(&cache, rejected_id),
+    ];
+
+    let (release, released) = tokio::sync::oneshot::channel();
+    hold_response_for_message(
+        &state,
+        "/0/private/AddOrderBatch",
+        spot_sparse_order_frame(1, "S-SUBMIT"),
+        released,
+    )
+    .await;
+
+    client
+        .submit_order_list(submit_order_list_command(
+            "SPOT-LIST-PER-REQUEST",
+            btc,
+            &orders,
+        ))
+        .unwrap();
+
+    let first = recv_until(&mut rx, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Accepted(_) | OrderEventAny::Rejected(_))
+        )
+    })
+    .await;
+
+    release.send(()).expect("batch response was not held");
+
+    let rejected = recv_until(&mut rx, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Accepted(_) | OrderEventAny::Rejected(_))
+        )
+    })
+    .await;
+
+    state
+        .ws_message_tx
+        .send(spot_sparse_order_frame(1, "S-BATCH-0"))
+        .unwrap();
+
+    let second = recv_until(&mut rx, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Accepted(_) | OrderEventAny::Rejected(_))
+        )
+    })
+    .await;
+
+    let ExecutionEvent::Order(OrderEventAny::Accepted(first)) = first else {
+        panic!("Unexpected placement event: {first:?}");
+    };
+
+    let ExecutionEvent::Order(OrderEventAny::Rejected(rejected)) = rejected else {
+        panic!("Unexpected rejection event: {rejected:?}");
+    };
+
+    let ExecutionEvent::Order(OrderEventAny::Accepted(second)) = second else {
+        panic!("Unexpected placement event: {second:?}");
+    };
+
+    let ts_event = UnixNanos::from(1_767_225_601_000_000_000);
+    assert_eq!(first.ts_event, ts_event);
+    assert_eq!(second.ts_event, ts_event);
+    assert_eq!(
+        (
+            first.client_order_id,
+            first.venue_order_id,
+            first.instrument_id
+        ),
+        (first_id, VenueOrderId::from("S-SUBMIT"), eth),
+    );
+    assert_eq!(rejected.client_order_id, rejected_id);
+    assert_eq!(
+        (
+            second.client_order_id,
+            second.venue_order_id,
+            second.instrument_id
+        ),
+        (placed_id, VenueOrderId::from("S-BATCH-0"), btc),
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_spot_mixed_batch_submit_rejects_only_affected_child() {
     let (client, mut rx, cache, state) =
         connected_spot_client_with_command_responses(CommandResponses {
@@ -16571,6 +16751,153 @@ async fn test_ambiguous_single_cancel_failure_emits_no_refusal(
         )
     })
     .await;
+}
+
+#[derive(PartialEq)]
+enum FuturesFillStream {
+    Continuous,
+    SocketDrop,
+    ExplicitReconnect,
+    SnapshotAfterPlacement,
+}
+
+#[rstest]
+#[case::continuous(FuturesFillStream::Continuous)]
+#[case::socket_drop(FuturesFillStream::SocketDrop)]
+#[case::explicit_reconnect(FuturesFillStream::ExplicitReconnect)]
+#[case::snapshot_after_placement(FuturesFillStream::SnapshotAfterPlacement)]
+#[tokio::test]
+async fn test_futures_partial_fill_update_without_echo_uses_the_ready_stream(
+    #[case] stream: FuturesFillStream,
+) {
+    let fills_snapshot = r#"{"feed":"fills_snapshot","fills":[]}"#;
+    let continuous = stream == FuturesFillStream::Continuous;
+    let (mut client, mut rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    let client_order_id = ClientOrderId::new("reconnect-partial");
+    let venue_order_id = VenueOrderId::new("F-RECONNECT-PARTIAL");
+    let instrument_id = test_instrument_id();
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument_id)
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("5"))
+        .price(Price::from("50000"))
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    client.submit_order(submit_order_command(&order)).unwrap();
+
+    if stream != FuturesFillStream::SnapshotAfterPlacement {
+        state
+            .ws_message_tx
+            .send(fills_snapshot.to_string())
+            .unwrap();
+    }
+
+    let mut delta: Value =
+        serde_json::from_str(&load_test_data("ws_futures_open_orders_delta.json")).unwrap();
+    delta["order"]["qty"] = json!(5);
+    delta["order"]["limit_price"] = json!(50000);
+    delta["order"]["direction"] = json!(0);
+    delta["order"]["order_id"] = json!(venue_order_id.as_str());
+    delta["order"]["cli_ord_id"] = json!(client_order_id.as_str());
+    state.ws_message_tx.send(delta.to_string()).unwrap();
+
+    let accepted = recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+    })
+    .await;
+
+    match stream {
+        FuturesFillStream::SocketDrop => {
+            state.ws_message_tx.send(WS_DROP.to_string()).unwrap();
+            wait_for_count(&state.ws_connection_count, 2).await;
+        }
+        FuturesFillStream::ExplicitReconnect => {
+            client.disconnect().await.unwrap();
+            client.connect().await.unwrap();
+        }
+        FuturesFillStream::Continuous | FuturesFillStream::SnapshotAfterPlacement => {}
+    }
+
+    if !continuous {
+        state
+            .ws_message_tx
+            .send(fills_snapshot.to_string())
+            .unwrap();
+    }
+
+    let cumulative = if continuous { 1 } else { 2 };
+    let remaining = 5 - cumulative;
+    let mut fills: Value =
+        serde_json::from_str(&load_test_data("ws_futures_fills_delta.json")).unwrap();
+    let fill = &mut fills["fills"][0];
+    fill["instrument"] = json!(instrument_id.symbol.as_str());
+    fill["qty"] = json!(1);
+    fill["price"] = json!(49999);
+    fill["remaining_order_qty"] = json!(remaining);
+    fill["order_id"] = json!(venue_order_id.as_str());
+    fill["cli_ord_id"] = json!(client_order_id.as_str());
+
+    delta["order"]["qty"] = json!(remaining);
+    delta["order"]["filled"] = json!(cumulative);
+    delta["order"].as_object_mut().unwrap().remove("cli_ord_id");
+    delta["reason"] = json!("partial_fill");
+    let messages = if continuous {
+        [delta.to_string(), fills.to_string()]
+    } else {
+        [fills.to_string(), delta.to_string()]
+    };
+
+    for message in messages {
+        state.ws_message_tx.send(message).unwrap();
+    }
+
+    let filled = recv_until(&mut rx, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::Filled(_))
+                | ExecutionEvent::Report(ExecutionReport::Order(_))
+        )
+    })
+    .await;
+
+    let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = accepted else {
+        unreachable!();
+    };
+
+    let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = filled else {
+        panic!("Expected a trade from the fills stream, was {filled:?}");
+    };
+
+    assert_eq!(accepted.client_order_id, client_order_id);
+    assert_eq!(accepted.venue_order_id, venue_order_id);
+    assert_eq!(filled.client_order_id, client_order_id);
+    assert_eq!(filled.venue_order_id, venue_order_id);
+    assert_eq!(filled.last_qty, Quantity::from("1"));
+
+    if !continuous {
+        let report = recv_until(&mut rx, |event| {
+            matches!(event, ExecutionEvent::Report(ExecutionReport::Order(_)))
+        })
+        .await;
+
+        let ExecutionEvent::Report(ExecutionReport::Order(report)) = report else {
+            unreachable!();
+        };
+
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(report.venue_order_id, venue_order_id);
+        assert_eq!(report.instrument_id, instrument_id);
+        assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
+        assert_eq!(report.quantity, Quantity::from("5"));
+        assert_eq!(report.filled_qty, Quantity::from("2"));
+    }
 }
 
 #[rstest]

@@ -543,7 +543,6 @@ mod tests {
     #[rstest]
     fn test_allocation_guard_mutation_and_unwind() {
         let allocation = Rc::new(UnsafeCell::new(61));
-
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let mut guard = AllocationGuard::acquire(allocation.clone()).unwrap();
             *guard = 67;
@@ -565,6 +564,7 @@ mod tests {
         let first_guard = AllocationGuard::acquire(first.clone()).unwrap();
         let second_guard = AllocationGuard::acquire(second.clone()).unwrap();
 
+        assert!(AllocationGuard::acquire(second.clone()).is_none());
         drop(first_guard);
         assert!(is_active());
         assert!(AllocationGuard::acquire(second.clone()).is_none());
