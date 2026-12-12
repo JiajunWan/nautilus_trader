@@ -26,12 +26,17 @@ use nautilus_model::{
     events::OrderDeniedReason,
     identifiers::{OrderListId, VenueOrderId},
     orders::{Order, OrderAny},
+    types::Price,
 };
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 
 use super::advanced::AdvancedInstructions;
-use crate::{common::ALPACA_EXTENDED_HOURS_TAG, option_provider::is_option_symbol, option_spread};
+use crate::{
+    common::ALPACA_EXTENDED_HOURS_TAG,
+    option_provider::{index_underlying, is_option_symbol},
+    option_spread,
+};
 
 pub(super) fn order_request(order: &OrderAny, params: Option<&Params>) -> anyhow::Result<Value> {
     ensure!(
@@ -215,31 +220,12 @@ pub(super) fn replacement_request(
         );
     }
     if has_limit {
-        let price = cmd
-            .price
-            .or_else(|| order.price())
-            .context("Missing Alpaca limit price")?;
-        let limit = if spread {
-            super::combos::limit_price(price, order.order_side())?
-        } else {
-            let limit = price.as_decimal();
-            ensure!(limit > Decimal::ZERO, "Alpaca limit price must be positive");
-            limit
-        };
-        body.insert("limit_price".into(), json!(limit.normalize().to_string()));
+        body.insert("limit_price".into(), json!(limit_price(order, cmd.price)?));
     }
     if has_stop {
-        let price = cmd
-            .trigger_price
-            .or_else(|| order.trigger_price())
-            .context("Missing Alpaca stop price")?;
-        ensure!(
-            price.as_decimal() > Decimal::ZERO,
-            "Alpaca stop price must be positive"
-        );
         body.insert(
             "stop_price".into(),
-            json!(price.as_decimal().normalize().to_string()),
+            json!(stop_price(order, cmd.trigger_price)?),
         );
     }
     if let Some(instructions) = instructions {
@@ -384,12 +370,12 @@ pub(super) fn order_list_request<'a>(
         validate_equity_order(order)?;
         match order.order_type() {
             OrderType::Limit if request.get("take_profit").is_none() => {
-                request["take_profit"] = json!({ "limit_price": limit_price(order)? });
+                request["take_profit"] = json!({ "limit_price": limit_price(order, None)? });
             }
             OrderType::StopMarket | OrderType::StopLimit if request.get("stop_loss").is_none() => {
-                let mut stop = json!({ "stop_price": stop_price(order)? });
+                let mut stop = json!({ "stop_price": stop_price(order, None)? });
                 if order.order_type() == OrderType::StopLimit {
-                    stop["limit_price"] = json!(limit_price(order)?);
+                    stop["limit_price"] = json!(limit_price(order, None)?);
                 }
                 request["stop_loss"] = stop;
             }
@@ -526,11 +512,11 @@ fn single_order_request(order: &OrderAny, extended: bool) -> anyhow::Result<Valu
     });
     match order_type {
         OrderType::Market => {}
-        OrderType::Limit => request["limit_price"] = json!(limit_price(order)?),
-        OrderType::StopMarket => request["stop_price"] = json!(stop_price(order)?),
+        OrderType::Limit => request["limit_price"] = json!(limit_price(order, None)?),
+        OrderType::StopMarket => request["stop_price"] = json!(stop_price(order, None)?),
         OrderType::StopLimit => {
-            request["limit_price"] = json!(limit_price(order)?);
-            request["stop_price"] = json!(stop_price(order)?);
+            request["limit_price"] = json!(limit_price(order, None)?);
+            request["stop_price"] = json!(stop_price(order, None)?);
         }
         OrderType::TrailingStopMarket => {
             ensure!(
@@ -562,18 +548,59 @@ fn single_order_request(order: &OrderAny, extended: bool) -> anyhow::Result<Valu
     Ok(request)
 }
 
-fn limit_price(order: &OrderAny) -> anyhow::Result<String> {
-    order
-        .price()
-        .map(|price| price.as_decimal().normalize().to_string())
-        .context("Missing Alpaca limit price")
+fn limit_price(order: &OrderAny, replacement: Option<Price>) -> anyhow::Result<String> {
+    let price = replacement
+        .or_else(|| order.price())
+        .context("Missing Alpaca limit price")?;
+    if option_spread::is_spread(order.instrument_id()) {
+        let net = super::combos::limit_price(price, order.order_side())?;
+        return Ok(net.normalize().to_string());
+    }
+
+    let id = order.instrument_id();
+    let symbol = id.symbol.as_str();
+    let value = single_order_price(symbol, price, "limit")?;
+    // SPX simple limit orders have a premium-dependent tick. Stop triggers and
+    // complex order net prices do not represent a bid or offer on a single leg.
+    if index_underlying(symbol) == Some("SPX") {
+        let tick = if value < Decimal::from(3) {
+            Decimal::new(5, 2)
+        } else {
+            Decimal::new(1, 1)
+        };
+        ensure!(
+            (value % tick).is_zero(),
+            "Alpaca {symbol} limit price {value} must be a multiple of {tick}"
+        );
+    }
+    Ok(value.to_string())
 }
 
-fn stop_price(order: &OrderAny) -> anyhow::Result<String> {
-    order
-        .trigger_price()
-        .map(|price| price.as_decimal().normalize().to_string())
-        .context("Missing Alpaca stop price")
+fn stop_price(order: &OrderAny, replacement: Option<Price>) -> anyhow::Result<String> {
+    let price = replacement
+        .or_else(|| order.trigger_price())
+        .context("Missing Alpaca stop price")?;
+    Ok(single_order_price(order.instrument_id().symbol.as_str(), price, "stop")?.to_string())
+}
+
+fn single_order_price(symbol: &str, price: Price, field: &str) -> anyhow::Result<Decimal> {
+    let value = price.as_decimal().normalize();
+    ensure!(
+        value > Decimal::ZERO,
+        "Alpaca {field} price must be positive"
+    );
+    // Penny Program quoting tiers alone do not determine whether the broker
+    // accepts an equity option order. Leave finer contract rules to Alpaca.
+    let decimals = if value < Decimal::ONE && !is_option_symbol(symbol) {
+        4
+    } else {
+        2
+    };
+    ensure!(
+        value.scale() <= decimals,
+        "Alpaca {symbol} {field} price {value} exceeds {decimals} decimal places"
+    );
+    Ok(value)
 }
 
 pub(super) fn parse_order_type(value: &str) -> anyhow::Result<OrderType> {
@@ -658,6 +685,82 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[rstest]
+    #[case("SPY", "0.9999", "0.0001", true)]
+    #[case("SPY", "0.99999", "0.9000", false)]
+    #[case("SPY", "1.0000", "1.0100", true)]
+    #[case("SPY", "1.001", "1", false)]
+    #[case("SPY", "702.9325", "702.93", false)]
+    #[case("SPY", "702.93", "702.9325", false)]
+    #[case("SPY", "0", "1", false)]
+    #[case("SPY", "1", "0", false)]
+    #[case("SPY261214C00710000", "3.01", "2.99", true)]
+    #[case("NU261204P00015000", "3.02", "3.00", true)]
+    #[case("NVDA261218C00130000", "0.125", "0.12", false)]
+    #[case("NVDA261218C00130000", "0.12", "0.125", false)]
+    #[case("SPXW261211P07000000", "2.95", "2.90", true)]
+    #[case("SPXW261211P07000000", "2.99", "2.90", false)]
+    #[case("SPX261218C00200000", "3.00", "2.95", true)]
+    #[case("SPXO261216C01600000", "3.05", "3.00", false)]
+    #[case("SPXW261211P07000000", "3.10", "3.00", true)]
+    fn checks_limit_and_stop_prices_on_submit_and_replace(
+        #[case] symbol: &str,
+        #[case] limit: &str,
+        #[case] stop: &str,
+        #[case] valid: bool,
+    ) {
+        let id = InstrumentId::from(format!("{symbol}.ALPACA").as_str());
+        let order = order_builder(OrderType::StopLimit, "PRICES")
+            .instrument_id(id)
+            .price(Price::from(limit))
+            .trigger_price(Price::from(stop))
+            .build();
+        let result = if is_option_symbol(symbol) {
+            let class = if index_underlying(symbol).is_some() {
+                AssetClass::Index
+            } else {
+                AssetClass::Equity
+            };
+            option_order_request(&order, None, class)
+        } else {
+            order_request(&order, None)
+        };
+        let original = order_builder(OrderType::StopLimit, "PRICES")
+            .instrument_id(id)
+            .price(Price::from("2.00"))
+            .trigger_price(Price::from("1.00"))
+            .build();
+        let cmd = amend(&original, None, order.price(), order.trigger_price());
+        let replacement = replacement_request(&original, &cmd, "venue".into(), None);
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+        assert_eq!(replacement.is_ok(), valid, "{replacement:?}");
+        if valid {
+            let (body, patch) = (result.unwrap(), replacement.unwrap());
+            for (field, value) in [("limit_price", limit), ("stop_price", stop)] {
+                let expected = Decimal::from_str_exact(value)
+                    .unwrap()
+                    .normalize()
+                    .to_string();
+                assert_eq!(body[field], expected);
+                assert_eq!(patch[field], expected);
+            }
+        }
+    }
+
+    #[rstest]
+    fn combo_limits_keep_their_sign_and_ignore_single_leg_premium_bands() {
+        let net = super::super::combos::limit_price;
+        assert_eq!(
+            net(Price::from("3.05"), OrderSide::Buy).unwrap(),
+            Decimal::new(305, 2)
+        );
+        assert_eq!(
+            net(Price::from("3.05"), OrderSide::Sell).unwrap(),
+            Decimal::new(-305, 2)
+        );
+        assert!(net(Price::from("3.005"), OrderSide::Sell).is_err());
     }
 
     #[rstest]
@@ -1227,11 +1330,15 @@ mod tests {
                 .linked_order_ids(vec![root_id]);
         }
 
-        let (body, _) = order_list_request(&[root, stop.build()], None).unwrap();
+        let (body, _) = order_list_request(&[root.clone(), stop.build()], None).unwrap();
         assert_eq!(body["order_class"], expected);
         assert_eq!(body["stop_loss"]["stop_price"], "420");
         assert_eq!(body.get("take_profit").is_some(), !has_entry);
         assert_eq!(body.get("limit_price").is_some(), has_entry);
+
+        stop.trigger_price(Price::from("420.123"));
+        let result = order_list_request(&[root, stop.build()], None).map(|(body, _)| body);
+        assert!(result.unwrap_err().to_string().contains("stop price"));
     }
 
     #[rstest]

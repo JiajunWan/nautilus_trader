@@ -48,7 +48,8 @@ use crate::{
         with_broker_code,
     },
     market_data::{
-        StockBar, StockFeedRoute, StockQuote, StockStatus, StockTrade, quote_has_two_sides,
+        STOCK_PRICE_PRECISION, StockBar, StockFeedRoute, StockQuote, StockStatus, StockTrade,
+        quote_has_two_sides,
     },
     provider::instrument_id,
 };
@@ -601,7 +602,7 @@ fn dispatch(
         let data = match channel {
             StockChannel::Quotes => {
                 let (id, quote) = StockQuote::from_stream(raw, known_id)?;
-                Data::Quote(quote.tick(id, ts_init)?)
+                Data::Quote(quote.tick(id, STOCK_PRICE_PRECISION, ts_init)?)
             }
             StockChannel::Trades => {
                 let (id, trade) = StockTrade::from_stream(raw, known_id)?;
@@ -621,7 +622,7 @@ fn dispatch(
                     BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
                     AggregationSource::External,
                 );
-                Data::Bar(bar.bar(bar_type, ts_init)?)
+                Data::Bar(bar.bar(bar_type, STOCK_PRICE_PRECISION, ts_init)?)
             }
         };
         if route != StockFeedRoute::All {

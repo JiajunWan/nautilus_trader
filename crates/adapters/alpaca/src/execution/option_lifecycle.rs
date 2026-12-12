@@ -32,9 +32,7 @@ use super::{
 use crate::{
     config::AlpacaExecutionClientConfig,
     http::AlpacaHttpClient,
-    option_provider::{
-        PhysicalDelivery, is_known_index_series, is_option_symbol, physical_delivery,
-    },
+    option_provider::{PhysicalDelivery, index_underlying, is_option_symbol, physical_delivery},
 };
 
 mod sync;
@@ -481,7 +479,7 @@ fn classify<'a>(
     match leg.activity_type {
         ActivityKind::Cash
             if leg.symbol == row.symbol
-                && is_known_index_series(&row.symbol)
+                && index_underlying(&row.symbol).is_some()
                 && !leg.net_amount.is_zero()
                 && (leg.net_amount > Decimal::ZERO) == (qty < Decimal::ZERO) =>
         {

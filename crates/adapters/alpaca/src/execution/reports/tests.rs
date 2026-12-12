@@ -46,6 +46,13 @@ const SAME_TAIL: &str = "2026-11-20T09:30:00.123456789-05:00";
 const CONTRACT: &str = "SPY261218C00600000";
 
 #[rstest]
+fn report_price_rejects_unrepresentable_significant_digits() {
+    assert!(report_price(Decimal::new(1, 19)).is_err());
+    let padded = Decimal::from_str_exact("3.0200000000000000000").unwrap();
+    assert_eq!(report_price(padded).unwrap().to_string(), "3.02");
+}
+
+#[rstest]
 #[case::legacy(json!({"currency":"USD","cash":"25.50"}), "25.50", "25.50")]
 #[case::leveraged(
     json!({"currency":"USD","cash":"25.50","buying_power":"200","options_buying_power":"10"}),

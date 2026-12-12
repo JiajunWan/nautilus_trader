@@ -67,8 +67,9 @@ use crate::{
     config::AlpacaDataClientConfig,
     http::AlpacaHttpClient,
     market_data::{
-        HistoricalOptionTrade, HistoryKind, HistoryRequest, StockBar, StockQuote, StockTrade,
-        historical, merge_history, option_history, quote_has_two_sides, timeframe,
+        HistoricalOptionTrade, HistoryKind, HistoryRequest, OPTION_PRICE_PRECISION,
+        STOCK_PRICE_PRECISION, StockBar, StockQuote, StockTrade, historical, merge_history,
+        option_history, quote_has_two_sides, timeframe,
     },
     market_stream::{StockChannel, StockStream, StockSubscriptions, validate_live_bar},
     option_provider::{is_option_symbol, load_option_chain},
@@ -631,7 +632,7 @@ impl DataClient for AlpacaDataClient {
                 &spec,
                 StockQuote::event_time,
                 |row: &StockQuote, id| {
-                    let quote = row.tick(id, None)?;
+                    let quote = row.tick(id, STOCK_PRICE_PRECISION, None)?;
                     Ok(quote_has_two_sides(&quote).then_some(quote))
                 },
                 |quote| (quote.ts_event, quote.instrument_id),
@@ -696,7 +697,7 @@ impl DataClient for AlpacaDataClient {
                 let rows = option_history::<StockBar>(&http, id, HistoryKind::Bars, &spec).await?;
                 let bars = rows
                     .iter()
-                    .map(|row| row.bar(bar_type, None))
+                    .map(|row| row.bar(bar_type, OPTION_PRICE_PRECISION, None))
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 merge_history(vec![bars], spec.limit, |bar| bar.ts_event)
             } else {
@@ -706,7 +707,7 @@ impl DataClient for AlpacaDataClient {
                     HistoryKind::Bars,
                     &spec,
                     StockBar::event_time,
-                    |row: &StockBar, _| row.bar(bar_type, None).map(Some),
+                    |row: &StockBar, _| row.bar(bar_type, STOCK_PRICE_PRECISION, None).map(Some),
                     |bar| bar.ts_event,
                 )
                 .await?

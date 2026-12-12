@@ -87,6 +87,20 @@ Set `market_data_api_key` and `market_data_api_secret` together when the
 data entitlement is held by a different Alpaca account. This leaves order
 routing and instrument discovery in the configured trading environment.
 
+### Price precision
+
+Equity market data starts at four decimal places. Option quotes, trades,
+snapshots and historical bars start at two. The adapter drops redundant
+trailing zeros and preserves additional significant digits. Both sides of
+a quote share one precision, as do all four prices of a bar. An SPXW trade
+at `19.96`, for example, retains its reported price.
+
+Nautilus validates precision when writing a Parquet batch. Separate records
+with different price or size precisions into compatible batches. The backtest
+matching engine also requires data precision to match the instrument. Refresh
+older option snapshots and bars stored at four places before mixing them with
+new two-place data. Keep genuinely finer prices intact.
+
 ### Equity trading status
 
 Call `subscribe_instrument_status` for a stock or ETF to receive standard
@@ -297,6 +311,31 @@ extended-hours setting for emulated orders because submit parameters are
 lost on emulator restart. The tag conflicts with an explicit
 `extended_hours: false` parameter. The released limit order must meet the
 same Alpaca order type and time-in-force rules as a native limit order.
+
+### Limit and stop price validation
+
+Submission and replacement validate the actual decimal value before sending
+the request. The same checks cover take-profit and stop-loss legs. The adapter
+rejects invalid prices locally without rounding or fetching another quote.
+
+| Field | Local check |
+| --- | --- |
+| Equity limit or stop below $1 | Positive, up to four decimal places |
+| Equity limit or stop at or above $1 | Up to two decimal places |
+| Single-leg option limit or stop | Positive, up to two decimal places |
+| SPX, SPXO and SPXW simple limit | Multiples of $0.05 below $3 and $0.10 at or above $3 |
+| Multi-leg net limit | Signed, nonzero, up to two decimal places |
+
+Alpaca determines additional [option quoting and order restrictions](https://alpaca.markets/support/options-pricing-increments-and-options-order-handling).
+The Penny Program flag (`ppind`) describes quoting eligibility. It cannot
+predict every accepted equity option limit. The [SPX specification](https://www.cboe.com/tradable-products/sp-500/spx-options/spx-specifications/)
+applies to individual bids and offers. Instrument increments describe the
+minimum granularity across bands.
+
+Execution reports preserve price improvement, broker-calculated trailing
+stops and fill averages independently of order increments. For example,
+an equity buy limit of `100.01` can fill at `100.005`. A fill that exceeds
+the model's representable precision returns a conversion error.
 
 ### Native order modification
 

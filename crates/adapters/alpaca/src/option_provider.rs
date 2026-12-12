@@ -416,8 +416,8 @@ impl AlpacaOptionContract {
             "underlying_name": index_product(&self.underlying_symbol).map(|p| p.name),
         }))?;
         let currency = Currency::USD();
-        // Price increments here describe the minimum granularity. Alpaca enforces
-        // the order tick based on the series and premium.
+        // The instrument tick describes the minimum granularity across price bands.
+        // Simple limit orders are checked separately for the submitted premium.
         Ok(OptionContract::builder()
             .instrument_id(id)
             .raw_symbol(id.symbol)
@@ -528,14 +528,15 @@ async fn fetch_contract(
     Ok(contract)
 }
 
-pub(crate) fn is_known_index_series(symbol: &str) -> bool {
-    is_option_symbol(symbol)
-        && INDEX_PRODUCTS.iter().any(|product| {
-            product
-                .series
-                .iter()
-                .any(|series| series.root == &symbol[..symbol.len() - 15])
-        })
+pub(crate) fn index_underlying(symbol: &str) -> Option<&'static str> {
+    if !is_option_symbol(symbol) {
+        return None;
+    }
+    let root = &symbol[..symbol.len() - 15];
+    INDEX_PRODUCTS
+        .iter()
+        .find(|product| product.series.iter().any(|series| series.root == root))
+        .map(|product| product.symbol)
 }
 
 /// Signed shares per positive removal quantity: assignment sells calls and buys puts.

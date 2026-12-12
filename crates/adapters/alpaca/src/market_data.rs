@@ -43,6 +43,11 @@ use crate::{
     provider::instrument_id,
 };
 
+// Market prices retain significant digits beyond the instrument's usual precision.
+// Single-order price increments are validated separately in execution::orders.
+pub(crate) const STOCK_PRICE_PRECISION: u32 = 4;
+pub(crate) const OPTION_PRICE_PRECISION: u32 = 2;
+
 const MAX_PAGE: usize = 10_000;
 const SIP_OVERNIGHT_LAUNCH: civil::DateTime = civil::datetime(2026, 12, 6, 20, 0, 0, 0);
 static NEW_YORK: LazyLock<TimeZone> =
@@ -88,6 +93,10 @@ fn decimal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Err
     let raw = <&RawValue>::deserialize(deserializer)?;
     let value = raw.get().trim_matches('"');
     Decimal::from_str_exact(value).map_err(serde::de::Error::custom)
+}
+
+fn price_decimal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
+    Ok(decimal(deserializer)?.normalize())
 }
 
 // REST rows get their symbol from the page. Stream rows carry it alongside the same fields.
@@ -191,9 +200,9 @@ fn status_label(code: Option<&str>, message: Option<&str>) -> Option<Ustr> {
 
 stock_payload! {
     StockQuote {
-        #[serde(rename = "bp", deserialize_with = "decimal")]
+        #[serde(rename = "bp", deserialize_with = "price_decimal")]
         bid: Decimal,
-        #[serde(rename = "ap", deserialize_with = "decimal")]
+        #[serde(rename = "ap", deserialize_with = "price_decimal")]
         ask: Decimal,
         #[serde(rename = "bs", deserialize_with = "decimal")]
         bid_size: Decimal,
@@ -211,19 +220,32 @@ pub(crate) fn quote_has_two_sides(quote: &QuoteTick) -> bool {
         && quote.ask_size.is_positive()
 }
 
+pub(crate) fn quote_prices(
+    bid: Decimal,
+    ask: Decimal,
+    minimum: u32,
+) -> anyhow::Result<(Price, Price)> {
+    let precision = bid.scale().max(ask.scale()).max(minimum) as u8;
+    Ok((
+        Price::from_decimal_dp(bid, precision)?,
+        Price::from_decimal_dp(ask, precision)?,
+    ))
+}
+
 impl StockQuote {
     pub(crate) fn tick(
         &self,
         id: InstrumentId,
+        minimum: u32,
         ts_init: Option<UnixNanos>,
     ) -> anyhow::Result<QuoteTick> {
-        let price_precision = self.bid.scale().max(self.ask.scale()).max(4) as u8;
+        let (bid, ask) = quote_prices(self.bid, self.ask, minimum)?;
         let size_precision = self.bid_size.scale().max(self.ask_size.scale()) as u8;
         let ts_event = self.event_time()?;
         QuoteTick::new_checked(
             id,
-            Price::from_decimal_dp(self.bid, price_precision)?,
-            Price::from_decimal_dp(self.ask, price_precision)?,
+            bid,
+            ask,
             Quantity::from_decimal_dp(self.bid_size, size_precision)?,
             Quantity::from_decimal_dp(self.ask_size, size_precision)?,
             ts_event,
@@ -238,7 +260,7 @@ stock_payload! {
         id: u64,
         #[serde(rename = "x")]
         exchange: String,
-        #[serde(rename = "p", deserialize_with = "decimal")]
+        #[serde(rename = "p", deserialize_with = "price_decimal")]
         price: Decimal,
         #[serde(rename = "s", deserialize_with = "decimal")]
         size: Decimal,
@@ -262,7 +284,10 @@ impl StockTrade {
         ))?;
         TradeTick::new_checked(
             id,
-            Price::from_decimal_dp(self.price, self.price.scale().max(4) as u8)?,
+            Price::from_decimal_dp(
+                self.price,
+                self.price.scale().max(STOCK_PRICE_PRECISION) as u8,
+            )?,
             Quantity::from_decimal(self.size)?,
             AggressorSide::NoAggressor,
             trade_id,
@@ -291,7 +316,7 @@ pub(crate) fn option_trade_id(
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct HistoricalOptionTrade {
-    #[serde(rename = "p", deserialize_with = "decimal")]
+    #[serde(rename = "p", deserialize_with = "price_decimal")]
     price: Decimal,
     #[serde(rename = "s")]
     size: u64,
@@ -310,10 +335,10 @@ impl HistoricalOptionTrade {
         ts_init: Option<UnixNanos>,
     ) -> anyhow::Result<TradeTick> {
         let ts_event = iso8601_to_unix_nanos(&self.time)?;
-        let price = self.price.normalize();
+        let price = self.price;
         TradeTick::new_checked(
             id,
-            Price::from_decimal_dp(price, price.scale().max(2) as u8)?,
+            Price::from_decimal_dp(price, price.scale().max(OPTION_PRICE_PRECISION) as u8)?,
             Quantity::from_decimal_dp(Decimal::from(self.size), 0)?,
             AggressorSide::NoAggressor,
             option_trade_id(
@@ -332,13 +357,13 @@ impl HistoricalOptionTrade {
 
 stock_payload! {
     StockBar {
-        #[serde(rename = "o", deserialize_with = "decimal")]
+        #[serde(rename = "o", deserialize_with = "price_decimal")]
         open: Decimal,
-        #[serde(rename = "h", deserialize_with = "decimal")]
+        #[serde(rename = "h", deserialize_with = "price_decimal")]
         high: Decimal,
-        #[serde(rename = "l", deserialize_with = "decimal")]
+        #[serde(rename = "l", deserialize_with = "price_decimal")]
         low: Decimal,
-        #[serde(rename = "c", deserialize_with = "decimal")]
+        #[serde(rename = "c", deserialize_with = "price_decimal")]
         close: Decimal,
         #[serde(rename = "v", deserialize_with = "decimal")]
         volume: Decimal,
@@ -348,14 +373,19 @@ stock_payload! {
 }
 
 impl StockBar {
-    pub(crate) fn bar(&self, bar_type: BarType, ts_init: Option<UnixNanos>) -> anyhow::Result<Bar> {
+    pub(crate) fn bar(
+        &self,
+        bar_type: BarType,
+        minimum: u32,
+        ts_init: Option<UnixNanos>,
+    ) -> anyhow::Result<Bar> {
         let precision = self
             .open
             .scale()
             .max(self.high.scale())
             .max(self.low.scale())
             .max(self.close.scale())
-            .max(4) as u8;
+            .max(minimum) as u8;
         let ts_event = self.event_time()?;
         let ts_init = match ts_init {
             Some(received) => received,
@@ -684,6 +714,34 @@ mod tests {
         let start = iso8601_to_unix_nanos(start).unwrap();
         let end = iso8601_to_unix_nanos(end).unwrap();
         assert_eq!(historical_bar_close(start, bar_type).unwrap(), end);
+    }
+
+    #[rstest]
+    #[case(STOCK_PRICE_PRECISION, "2.320000", "2.3200", "2.3500")]
+    #[case(OPTION_PRICE_PRECISION, "2.320000", "2.32", "2.35")]
+    #[case(OPTION_PRICE_PRECISION, "2.32150", "2.3215", "2.3500")]
+    #[case(STOCK_PRICE_PRECISION, "2.321501", "2.321501", "2.350000")]
+    fn bar_uses_one_lossless_precision_for_all_prices(
+        #[case] minimum: u32,
+        #[case] low: &str,
+        #[case] expected_low: &str,
+        #[case] expected_open: &str,
+    ) {
+        let symbol = if minimum == OPTION_PRICE_PRECISION {
+            "SPY261214C00710000"
+        } else {
+            "SPY"
+        };
+        let bar_type = BarType::from(format!("{symbol}.ALPACA-1-MINUTE-LAST-EXTERNAL").as_str());
+        let raw = format!(
+            r#"{{"o":2.35,"h":2.40,"l":{low},"c":2.34,"v":10,"t":"2026-12-11T14:30:00Z"}}"#
+        );
+        let row: StockBar = serde_json::from_str(&raw).unwrap();
+        let bar = row.bar(bar_type, minimum, None).unwrap();
+        assert_eq!(bar.low.to_string(), expected_low);
+        assert_eq!(bar.open.to_string(), expected_open);
+        assert_eq!(bar.high.precision, bar.open.precision);
+        assert_eq!(bar.close.precision, bar.open.precision);
     }
 
     #[rstest]

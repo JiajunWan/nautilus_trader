@@ -30,7 +30,7 @@ use crate::{
     common::enums::AlpacaOptionFeed,
     config::AlpacaDataClientConfig,
     http::{AlpacaHttpClient, PageTokens},
-    market_data::{HistoricalOptionTrade, StockQuote},
+    market_data::{HistoricalOptionTrade, OPTION_PRICE_PRECISION, StockQuote},
     option_provider::{is_option_symbol, underlying_and_root},
     provider::instrument_id,
 };
@@ -118,7 +118,7 @@ impl WireSnapshot {
         let id = instrument_id(symbol)?;
         let quote = self
             .latest_quote
-            .map(|row| row.tick(id, Some(observed)))
+            .map(|row| row.tick(id, OPTION_PRICE_PRECISION, Some(observed)))
             .transpose()?;
         let trade = self
             .latest_trade

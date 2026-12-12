@@ -59,8 +59,8 @@ impl AlpacaAsset {
             "fractionable": self.fractionable,
             "attributes": self.attributes,
         }))?;
-        // This is Alpaca's minimum equity limit-price granularity. The broker
-        // enforces the applicable tick for an individual order price.
+        // Sub-dollar prices require four places. Order submission and replacement
+        // enforce the tighter increment at and above one dollar.
         let instrument = Equity::builder()
             .instrument_id(id)
             .raw_symbol(id.symbol)

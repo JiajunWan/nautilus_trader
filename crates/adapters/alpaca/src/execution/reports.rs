@@ -336,7 +336,7 @@ impl BrokerOrder {
         );
 
         if let Some(limit) = self.limit_price {
-            report = report.with_price(Price::from_decimal(native_price(limit).normalize())?);
+            report = report.with_price(report_price(native_price(limit))?);
         }
         if let Some(price) = self.stop_price {
             let trigger = if self.asset_class == "us_option" {
@@ -345,7 +345,7 @@ impl BrokerOrder {
                 TriggerType::LastPrice
             };
             report = report
-                .with_trigger_price(Price::from_decimal(price.normalize())?)
+                .with_trigger_price(report_price(price)?)
                 .with_trigger_type(trigger);
         }
         if let Some(price) = self.filled_avg_price {
@@ -515,7 +515,7 @@ impl FillActivity {
             trade_id(venue_order_id, self.cum_qty)?,
             order_side(&self.side)?,
             quantity(self.qty)?,
-            Price::from_decimal(self.price.normalize())?,
+            report_price(self.price)?,
             Money::zero(Currency::USD()),
             LiquiditySide::NoLiquiditySide,
             client_order_id,
@@ -531,6 +531,13 @@ pub(super) fn timestamp(value: &str) -> anyhow::Result<UnixNanos> {
     value
         .parse::<UnixNanos>()
         .map_err(|error| anyhow::anyhow!("Invalid Alpaca timestamp {value}: {error}"))
+}
+
+// Fills (including price improvement) and broker prices need not lie on the order grid.
+// Explicit precision rejects unrepresentable prices instead of rounding them.
+pub(super) fn report_price(value: Decimal) -> anyhow::Result<Price> {
+    let value = value.normalize();
+    Ok(Price::from_decimal_dp(value, value.scale() as u8)?)
 }
 
 pub(super) fn quantity(value: Decimal) -> anyhow::Result<Quantity> {

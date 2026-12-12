@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 
 use super::{
     advanced::AdvancedInstructions,
-    reports::{BrokerOrder, order_side, quantity, timestamp, trade_id},
+    reports::{BrokerOrder, order_side, quantity, report_price, timestamp, trade_id},
 };
 use crate::{option_spread, provider::instrument_id};
 
@@ -178,6 +178,10 @@ pub(super) fn limit_price(price: Price, side: OrderSide) -> anyhow::Result<Decim
         !net.is_zero(),
         "Alpaca option combo net limit must be nonzero"
     );
+    ensure!(
+        net.normalize().scale() <= 2,
+        "Alpaca option combo net limit {net} exceeds 2 decimal places"
+    );
     Ok(net)
 }
 
@@ -275,7 +279,7 @@ pub(super) fn parent_fill(
         trade_id(venue_id, broker.filled_qty)?,
         order.order_side(),
         Quantity::from(1),
-        Price::from_decimal(cash_price(price, order.order_side()).normalize())?,
+        report_price(cash_price(price, order.order_side()))?,
         Money::zero(Currency::USD()),
         LiquiditySide::NoLiquiditySide,
         Some(order.client_order_id()),
@@ -334,7 +338,7 @@ pub(super) fn leg_fills(
                 side,
                 order.order_type(),
                 quantity(leg.filled_qty)?,
-                Price::from_decimal(px.normalize())?,
+                report_price(px)?,
                 Currency::USD(),
                 LiquiditySide::NoLiquiditySide,
                 UUID4::new(),

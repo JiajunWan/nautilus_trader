@@ -31,7 +31,10 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, de};
 
-use crate::{market_data::option_trade_id, provider::instrument_id};
+use crate::{
+    market_data::{OPTION_PRICE_PRECISION, option_trade_id, quote_prices},
+    provider::instrument_id,
+};
 
 #[derive(Debug, Deserialize)]
 pub(super) struct OptionMessage<'a> {
@@ -78,14 +81,14 @@ impl OptionMessage<'_> {
         let data = if self.kind == "q" {
             let bid = option_price(self.bid_price.context("Missing Alpaca option bid price")?)?;
             let ask = option_price(self.ask_price.context("Missing Alpaca option ask price")?)?;
-            let precision = bid.scale().max(ask.scale()).max(2) as u8;
+            let (bid, ask) = quote_prices(bid, ask, OPTION_PRICE_PRECISION)?;
             let bid_size = self.bid_size.context("Missing Alpaca option bid size")?;
             let ask_size = self.ask_size.context("Missing Alpaca option ask size")?;
             // Zero prices and sizes can signal an absent side on the OPRA feed.
             Data::Quote(QuoteTick::new_checked(
                 id,
-                Price::from_decimal_dp(bid, precision)?,
-                Price::from_decimal_dp(ask, precision)?,
+                bid,
+                ask,
                 Quantity::from_decimal_dp(Decimal::from(bid_size), 0)?,
                 Quantity::from_decimal_dp(Decimal::from(ask_size), 0)?,
                 ts_event,
@@ -108,7 +111,7 @@ impl OptionMessage<'_> {
             let trade_id = option_trade_id(id, ts_event, price, size, exchange, condition)?;
             Data::Trade(TradeTick::new_checked(
                 id,
-                Price::from_decimal_dp(price, price.scale().max(2) as u8)?,
+                Price::from_decimal_dp(price, price.scale().max(OPTION_PRICE_PRECISION) as u8)?,
                 Quantity::from_decimal_dp(Decimal::from(size), 0)?,
                 AggressorSide::NoAggressor,
                 trade_id,

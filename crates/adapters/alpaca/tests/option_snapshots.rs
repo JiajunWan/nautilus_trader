@@ -130,6 +130,9 @@ async fn chain_follows_token_and_preserves_greeks_feed_and_independent_clocks() 
     );
     assert_eq!(row.quote.unwrap().ts_init, greeks.ts_init);
     assert_eq!(row.trade.unwrap().ts_init, greeks.ts_init);
+    assert_eq!(row.quote.unwrap().bid_price.to_string(), "2.32");
+    assert_eq!(row.quote.unwrap().ask_price.to_string(), "2.35");
+    assert_eq!(row.trade.unwrap().price.to_string(), "2.34");
     assert!(rows[PUT].greeks.is_none());
     assert!(rows[PUT].quote.is_none());
     assert_eq!(rows[PUT].implied_volatility, Some(0.0));

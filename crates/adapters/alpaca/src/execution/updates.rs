@@ -28,7 +28,7 @@ use nautilus_model::{
     identifiers::{AccountId, ClientOrderId, InstrumentId, OrderListId, TradeId, VenueOrderId},
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport},
-    types::{Currency, Money, Price, Quantity},
+    types::{Currency, Money, Quantity},
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -37,7 +37,7 @@ use serde_json::Value;
 use super::{
     combos,
     orders::{OrderGroup, parse_order_status},
-    reports::{BrokerOrder, order_side, quantity, timestamp, trade_id},
+    reports::{BrokerOrder, order_side, quantity, report_price, timestamp, trade_id},
 };
 use crate::{option_spread, provider::instrument_id};
 
@@ -104,7 +104,7 @@ impl TradeUpdate {
             trade_id(venue_id, self.order.filled_qty)?,
             order_side(&self.order.side)?,
             quantity(self.qty.context("Missing Alpaca fill quantity")?)?,
-            Price::from_decimal(self.price.context("Missing Alpaca fill price")?.normalize())?,
+            report_price(self.price.context("Missing Alpaca fill price")?)?,
             Money::zero(Currency::USD()),
             LiquiditySide::NoLiquiditySide,
             client_id,
@@ -1349,12 +1349,13 @@ mod tests {
         events::OrderEventAny,
         identifiers::{AccountId, TraderId},
         orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
-        types::Quantity,
+        types::{Price, Quantity},
     };
     use rstest::rstest;
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::execution::reports::FillActivity;
 
     fn execution_rig() -> (
         OrderState,
@@ -1454,6 +1455,26 @@ mod tests {
     }
 
     #[rstest]
+    #[case("499.99875")]
+    #[case("499.999999")]
+    fn stream_and_activity_preserve_the_same_improved_fill(#[case] price: &str) {
+        let (_, emitter, _rx) = execution_rig();
+        let mut trade = update("fill", "filled", "venue-a", "original");
+        trade.price = Some(Decimal::from_str_exact(price).unwrap());
+        let ts = trade.ts_event().unwrap();
+        let live = trade.fill(&emitter, None, ts).unwrap();
+        let activity: FillActivity = serde_json::from_value(serde_json::json!({
+            "id": "FILL-1", "order_id": "venue-a", "symbol": "SPY", "side": "buy",
+            "qty": "1", "cum_qty": "1", "price": price, "transaction_time": "2026-11-18T15:30:00Z"
+        }))
+        .unwrap();
+        let rest = activity.to_report(emitter.account_id(), None, ts).unwrap();
+        assert_eq!(live.last_px.to_string(), price);
+        assert_eq!(rest.last_px.to_string(), price);
+        assert_eq!(live.trade_id, rest.trade_id);
+    }
+
+    #[rstest]
     #[case::empty("")]
     #[case::blank("   ")]
     #[case::non_ascii("ordre-é")]
@@ -1521,18 +1542,17 @@ mod tests {
             panic!("expected the canonical fill event");
         };
 
-        let activity: super::super::reports::FillActivity =
-            serde_json::from_value(serde_json::json!({
-                "id": "example-activity-id",
-                "order_id": "venue-a",
-                "symbol": symbol,
-                "side": "buy",
-                "qty": "1",
-                "cum_qty": "1.000",
-                "price": "500.00",
-                "transaction_time": "2026-11-18T15:30:00Z"
-            }))
-            .unwrap();
+        let activity: FillActivity = serde_json::from_value(serde_json::json!({
+            "id": "example-activity-id",
+            "order_id": "venue-a",
+            "symbol": symbol,
+            "side": "buy",
+            "qty": "1",
+            "cum_qty": "1.000",
+            "price": "500.00",
+            "transaction_time": "2026-11-18T15:30:00Z"
+        }))
+        .unwrap();
         let report = activity
             .to_report(emitter.account_id(), None, UnixNanos::default())
             .unwrap();
