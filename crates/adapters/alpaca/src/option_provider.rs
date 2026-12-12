@@ -651,17 +651,12 @@ pub(crate) async fn load_option_catalog(
     Ok(listings.into_iter().map(OptionCatalogEntry::from).collect())
 }
 
-async fn load_listings(
-    http: &AlpacaHttpClient,
-    underlying: &str,
-    root_filter: Option<&str>,
-    expiration_date_gte: Option<&str>,
-    expiration_date_lte: Option<&str>,
-) -> anyhow::Result<Vec<AlpacaOptionContract>> {
-    ensure!(
-        !underlying.is_empty() && !underlying.contains(','),
-        "Expected one Alpaca option underlying, got {underlying:?}"
-    );
+pub(crate) fn append_option_filters<'a>(
+    query: &mut Vec<(&'static str, &'a str)>,
+    root_filter: Option<&'a str>,
+    expiration_date_gte: Option<&'a str>,
+    expiration_date_lte: Option<&'a str>,
+) -> anyhow::Result<(Option<Date>, Option<Date>)> {
     let start = expiration_date_gte.map(str::parse::<Date>).transpose()?;
     let end = expiration_date_lte.map(str::parse::<Date>).transpose()?;
     if let (Some(start), Some(end)) = (start, end) {
@@ -675,12 +670,6 @@ async fn load_listings(
         root_filter.is_none_or(|r| !r.is_empty() && !r.contains(',')),
         "Expected a single Alpaca option root"
     );
-    let mut query = vec![
-        ("underlying_symbols", underlying),
-        ("show_deliverables", "true"),
-        ("status", "active"),
-        ("limit", "1000"),
-    ];
     if let Some(root) = root_filter {
         query.push(("root_symbol", root));
     }
@@ -690,6 +679,33 @@ async fn load_listings(
     if let Some(end) = expiration_date_lte {
         query.push(("expiration_date_lte", end));
     }
+
+    Ok((start, end))
+}
+
+async fn load_listings(
+    http: &AlpacaHttpClient,
+    underlying: &str,
+    root_filter: Option<&str>,
+    expiration_date_gte: Option<&str>,
+    expiration_date_lte: Option<&str>,
+) -> anyhow::Result<Vec<AlpacaOptionContract>> {
+    ensure!(
+        !underlying.is_empty() && !underlying.contains(','),
+        "Expected one Alpaca option underlying, got {underlying:?}"
+    );
+    let mut query = vec![
+        ("underlying_symbols", underlying),
+        ("show_deliverables", "true"),
+        ("status", "active"),
+        ("limit", "1000"),
+    ];
+    append_option_filters(
+        &mut query,
+        root_filter,
+        expiration_date_gte,
+        expiration_date_lte,
+    )?;
 
     let mut listings = Vec::new();
     let mut seen = PageTokens::default();

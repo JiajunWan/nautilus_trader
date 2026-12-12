@@ -439,13 +439,13 @@ impl AlpacaExecutionClient {
                         .with_context(|| format!("Load Alpaca option leg {id} before submitting"))
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            let spread = option_spread::definition(id, &instruments, now())?;
+            let spread = option_spread::definition(id, &legs, &instruments, now())?;
             let extended = extended_hours(order, params)?;
             ensure!(
                 !extended || spread.asset_class() == AssetClass::Equity,
                 "Alpaca index option spreads require regular hours",
             );
-            return combos::request(order, params, extended);
+            return combos::request(order, &legs, params, extended);
         }
         if is_option_symbol(id.symbol.as_str()) {
             let cache = self.core.cache();

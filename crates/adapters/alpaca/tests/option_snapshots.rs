@@ -27,10 +27,12 @@ use axum::{
     routing::get,
 };
 use nautilus_alpaca::{
-    common::enums::AlpacaOptionFeed, config::AlpacaDataClientConfig, request_option_chain_snapshot,
-    request_option_snapshots,
+    AlpacaOptionChainFilter, common::enums::AlpacaOptionFeed, config::AlpacaDataClientConfig,
+    request_option_chain_snapshot, request_option_snapshots,
 };
 use nautilus_core::datetime::iso8601_to_unix_nanos;
+use nautilus_model::enums::OptionKind;
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -152,6 +154,111 @@ async fn chain_follows_token_and_preserves_greeks_feed_and_independent_clocks() 
 }
 
 #[tokio::test]
+async fn chain_sends_inclusive_bounds_and_right_on_every_page() {
+    const LATER: &str = "SPXW261211P07005250";
+    let (config, requests) = server(vec![
+        (
+            StatusCode::OK,
+            json!({"snapshots":{PUT:{}}, "next_page_token":"token/+"}),
+        ),
+        (StatusCode::OK, json!({"snapshots":{LATER:{}}})),
+    ])
+    .await;
+    let rows = AlpacaOptionChainFilter {
+        option_kind: Some(OptionKind::Put),
+        expiration_date_gte: Some("2026-12-04"),
+        expiration_date_lte: Some("2026-12-11"),
+        strike_price_gte: Some(Decimal::from(7000)),
+        strike_price_lte: Some(Decimal::new(7_005_250, 3)),
+        ..Default::default()
+    }
+    .request(&config, "SPXW")
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.keys().map(String::as_str).collect::<Vec<_>>(),
+        [PUT, LATER]
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (i, (path, query)) in requests.iter().enumerate() {
+        assert_eq!(path, "/v1beta1/options/snapshots/SPXW");
+        assert_eq!(query["root_symbol"], "SPXW");
+        assert_eq!(query["type"], "put");
+        assert_eq!(query["strike_price_gte"], "7000");
+        assert_eq!(query["strike_price_lte"], "7005.25");
+        assert_eq!(query["expiration_date_gte"], "2026-12-04");
+        assert_eq!(query["expiration_date_lte"], "2026-12-11");
+        assert!(!query.contains_key("expiration_date"));
+        assert_eq!(
+            query.get("page_token").map(String::as_str),
+            (i == 1).then_some("token/+")
+        );
+    }
+}
+
+#[tokio::test]
+async fn chain_compares_full_years_when_expiry_bounds_span_centuries() {
+    let (config, _) = server(vec![(StatusCode::OK, json!({"snapshots":{CALL:{}}}))]).await;
+    let rows = AlpacaOptionChainFilter {
+        expiration_date_gte: Some("1999-12-31"),
+        expiration_date_lte: Some("2100-01-01"),
+        ..Default::default()
+    }
+    .request(&config, "SPXW")
+    .await
+    .unwrap();
+    assert!(rows.contains_key(CALL));
+}
+
+#[tokio::test]
+async fn chain_accepts_exact_expiry_with_one_sided_strike_filter() {
+    let (config, requests) = server(vec![(StatusCode::OK, json!({"snapshots":{CALL:{}}}))]).await;
+    let rows = AlpacaOptionChainFilter {
+        root: Some("SPXW"),
+        expiration_date: Some("2026-12-04"),
+        option_kind: Some(OptionKind::Call),
+        strike_price_gte: Some(Decimal::new(6_999_999, 3)),
+        ..Default::default()
+    }
+    .request(&config, "SPX")
+    .await
+    .unwrap();
+    assert!(rows.contains_key(CALL));
+    let requests = requests.lock().unwrap();
+    let (path, query) = &requests[0];
+    assert_eq!(path, "/v1beta1/options/snapshots/SPX");
+    assert_eq!(query["root_symbol"], "SPXW");
+    assert_eq!(query["type"], "call");
+    assert_eq!(query["strike_price_gte"], "6999.999");
+    assert_eq!(query["expiration_date"], "2026-12-04");
+    assert!(!query.contains_key("strike_price_lte"));
+    assert!(!query.contains_key("expiration_date_gte"));
+    assert!(!query.contains_key("expiration_date_lte"));
+}
+
+#[tokio::test]
+async fn chain_rejects_rows_outside_the_requested_bounds() {
+    let filter = AlpacaOptionChainFilter {
+        option_kind: Some(OptionKind::Call),
+        expiration_date_lte: Some("2026-12-04"),
+        strike_price_gte: Some(Decimal::from(7000)),
+        strike_price_lte: Some(Decimal::from(7000)),
+        ..Default::default()
+    };
+    for (symbol, reason) in [
+        (PUT, "option type"),
+        ("SPXW261207C07000000", "expiration date"),
+        ("SPXW261204C06999999", "strike price"),
+        ("SPXW261204C07000001", "strike price"),
+    ] {
+        let (config, _) = server(vec![(StatusCode::OK, json!({"snapshots":{symbol:{}}}))]).await;
+        let err = filter.request(&config, "SPXW").await.unwrap_err();
+        assert!(err.to_string().contains(reason), "{err:#}");
+    }
+}
+
+#[tokio::test]
 async fn exact_contracts_share_a_request_and_missing_values_stay_optional() {
     let mut row = full_snapshot();
     row.as_object_mut().unwrap().remove("impliedVolatility");
@@ -221,6 +328,34 @@ async fn invalid_arguments_issue_no_market_requests() {
                 .await
                 .is_err()
         );
+    }
+    let base = AlpacaOptionChainFilter::default();
+    for filter in [
+        AlpacaOptionChainFilter {
+            expiration_date_lte: Some("2026-02-30"),
+            ..base
+        },
+        AlpacaOptionChainFilter {
+            expiration_date: Some("2026-12-04"),
+            expiration_date_gte: Some("2026-12-04"),
+            ..base
+        },
+        AlpacaOptionChainFilter {
+            expiration_date_gte: Some("2026-12-11"),
+            expiration_date_lte: Some("2026-12-04"),
+            ..base
+        },
+        AlpacaOptionChainFilter {
+            strike_price_gte: Some(Decimal::NEGATIVE_ONE),
+            ..base
+        },
+        AlpacaOptionChainFilter {
+            strike_price_gte: Some(Decimal::from(7001)),
+            strike_price_lte: Some(Decimal::from(7000)),
+            ..base
+        },
+    ] {
+        assert!(filter.request(&config, "SPXW").await.is_err());
     }
     assert!(requests.lock().unwrap().is_empty());
 }

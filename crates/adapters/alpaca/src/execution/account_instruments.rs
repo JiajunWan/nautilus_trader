@@ -50,8 +50,7 @@ impl AlpacaExecutionClient {
                 if option_spread::is_spread(id) {
                     match option_spread::legs(id) {
                         Ok(legs) => {
-                            let legs: Vec<_> = legs.into_iter().map(|(leg, _)| leg).collect();
-                            singles.extend(legs.iter().copied());
+                            singles.extend(legs.iter().map(|(leg, _)| *leg));
                             spreads.push((id, legs));
                         }
                         Err(e) => log::warn!("Cannot resolve Alpaca account spread {id}: {e:#}"),
@@ -86,11 +85,13 @@ impl AlpacaExecutionClient {
             for (id, legs) in spreads {
                 let spread = {
                     let cache = self.core.cache();
-                    let legs: Vec<_> = legs
+                    let instruments: Vec<_> = legs
                         .iter()
-                        .filter_map(|leg| definitions.get(leg).or_else(|| cache.instrument(leg)))
+                        .filter_map(|(leg, _)| {
+                            definitions.get(leg).or_else(|| cache.instrument(leg))
+                        })
                         .collect();
-                    option_spread::definition(id, &legs, ts_init)
+                    option_spread::definition(id, &legs, &instruments, ts_init)
                 };
                 match spread {
                     Ok(spread) => {

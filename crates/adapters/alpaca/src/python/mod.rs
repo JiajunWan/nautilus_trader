@@ -18,9 +18,14 @@
 mod config;
 mod factories;
 
-use nautilus_core::{python::to_pyruntime_err, register_pyo3_constants};
+use nautilus_core::{
+    python::{to_pyruntime_err, to_pyvalue_err},
+    register_pyo3_constants,
+};
+use nautilus_model::enums::OptionKind;
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
+use rust_decimal::Decimal;
 
 use crate::{
     common::{
@@ -86,26 +91,45 @@ fn py_request_option_snapshots<'py>(
     })
 }
 
-/// Fetches every page of one underlying, optionally filtered by exact OCC root and ISO expiry.
+/// Fetches a chain, optionally filtered by exact OCC root, type (call or put) and inclusive
+/// strike bounds. Specify either an exact ISO expiry or inclusive ISO expiry bounds.
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.alpaca")]
-#[pyfunction(name = "request_option_chain_snapshot", signature = (config, underlying, root=None, expiration_date=None))]
+#[pyfunction(name = "request_option_chain_snapshot", signature = (
+    config, underlying, root=None, expiration_date=None, *,
+    option_type=None, strike_price_gte=None, strike_price_lte=None,
+    expiration_date_gte=None, expiration_date_lte=None,
+))]
 #[gen_stub(override_return_type(type_repr = "typing.Awaitable[dict[str, AlpacaOptionSnapshot]]", imports = ("typing",)))]
+#[expect(clippy::too_many_arguments)]
 fn py_request_option_chain_snapshot<'py>(
     py: Python<'py>,
     config: AlpacaDataClientConfig,
     underlying: String,
     root: Option<String>,
     expiration_date: Option<String>,
+    option_type: Option<&str>,
+    strike_price_gte: Option<Decimal>,
+    strike_price_lte: Option<Decimal>,
+    expiration_date_gte: Option<String>,
+    expiration_date_lte: Option<String>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let option_kind = option_type
+        .map(str::parse::<OptionKind>)
+        .transpose()
+        .map_err(|_| to_pyvalue_err("Expected option_type to be 'call' or 'put'"))?;
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
-        crate::request_option_chain_snapshot(
-            &config,
-            &underlying,
-            root.as_deref(),
-            expiration_date.as_deref(),
-        )
+        crate::AlpacaOptionChainFilter {
+            root: root.as_deref(),
+            expiration_date: expiration_date.as_deref(),
+            expiration_date_gte: expiration_date_gte.as_deref(),
+            expiration_date_lte: expiration_date_lte.as_deref(),
+            option_kind,
+            strike_price_gte,
+            strike_price_lte,
+        }
+        .request(&config, &underlying)
         .await
-        .map_err(|err| to_pyruntime_err(format!("{err:#}")))
+        .map_err(|e| to_pyruntime_err(format!("{e:#}")))
     })
 }
 

@@ -49,6 +49,7 @@ const LONG: &str = "SPXW261120C07395000";
 const SHORT: &str = "SPXW261120C07400000";
 const INDEX_LEGS: [&str; 2] = [LONG, SHORT];
 const EQUITY_LEGS: [&str; 2] = ["AAPL261120C00245000", "AAPL261120C00250000"];
+const ROLL_LEGS: [&str; 2] = [EQUITY_LEGS[0], "AAPL261218C00250000"];
 const TS: &str = "2026-11-18T16:38:25.107400871Z";
 
 const WS_TIME: &str = "2026-11-18T16:38:25.108001111Z";
@@ -81,7 +82,15 @@ fn legs(symbols: [&str; 2], asset_class: AssetClass) -> [InstrumentAny; 2] {
             .quote_currency(currency)
             .settlement_currency(currency)
             .activation_ns(0.into())
-            .expiration_ns("2026-11-20T21:00:00Z".parse().unwrap())
+            .expiration_ns(
+                if symbol == ROLL_LEGS[1] {
+                    "2026-12-18T21:00:00Z"
+                } else {
+                    "2026-11-20T21:00:00Z"
+                }
+                .parse()
+                .unwrap(),
+            )
             .price_precision(2)
             .price_increment(Price::from("0.05"))
             .multiplier(Quantity::from(100))
@@ -119,6 +128,12 @@ fn response(id: &str, status: &str, [long, short]: [&str; 2]) -> Value {
         ]
     };
     legs[1]["type"] = Value::Null;
+    if id == "COMBO-ROLL" {
+        legs[0]["position_intent"] = json!("buy_to_close");
+        if filled {
+            legs.reverse();
+        }
+    }
     json!({
         "id": format!("{id}-PARENT"), "client_order_id": id, "symbol": "", "asset_class": "",
         "order_class": "mleg", "side": "", "qty": "1", "filled_qty": if filled { "1" } else { "0" },
@@ -230,6 +245,52 @@ fn claims_exact_signed_ratio_in_either_leg_order(
     for claims in [vec![], vec![ids[0]], vec![spread, inverse]] {
         assert!(combos::claimed_parent(&broker, &spread_claims(&claims)).is_none());
     }
+}
+
+#[rstest]
+#[case::multiplier(false, "matching contract units")]
+#[case::settlement(true, "same expiration and settlement session")]
+fn parsed_spread_still_requires_compatible_index_contracts(
+    #[case] different_settlement: bool,
+    #[case] error: &str,
+) {
+    let [first, mut second] = legs(INDEX_LEGS, AssetClass::Index);
+    let InstrumentAny::OptionContract(contract) = &mut second else {
+        unreachable!()
+    };
+    if different_settlement {
+        contract.expiration_ns = "2026-11-20T14:30:00Z".parse().unwrap();
+    } else {
+        contract.multiplier = Quantity::from(10);
+    }
+    let spread = new_generic_spread_id(&[(first.id(), 1), (second.id(), -1)]).unwrap();
+    let parsed = option_spread::legs(spread).unwrap();
+    let e = option_spread::definition(spread, &parsed, &[&first, &second], 0.into()).unwrap_err();
+    assert!(e.to_string().contains(error));
+}
+
+#[rstest]
+fn roll_claim_requires_the_spread_owner_only_on_the_closing_leg() {
+    let [old, new] = ROLL_LEGS.map(|symbol| crate::provider::instrument_id(symbol).unwrap());
+    let spread = new_generic_spread_id(&[(old, 1), (new, -1)]).unwrap();
+    let mut broker: BrokerOrder =
+        serde_json::from_value(response("COMBO-ROLL", "new", ROLL_LEGS)).unwrap();
+    broker.legs.as_mut().unwrap().reverse();
+    let account = AccountId::from("ALPACA-001");
+    let cache = spread_claims(&[spread, old]);
+    let identity = combos::claimed_parent(&broker, &cache).unwrap();
+    assert_eq!(identity.instrument, spread);
+    assert_eq!(identity.side, OrderSide::Buy);
+    assert!(!identity.reduce_only);
+    combos::validate_closing_leg_claims(&broker, spread, account, &cache).unwrap();
+
+    let mut wrong_owner = spread_claims(&[spread, new]);
+    wrong_owner
+        .set_external_order_claims("OTHER-001".into(), &[old])
+        .unwrap();
+    let error =
+        combos::validate_closing_leg_claims(&broker, spread, account, &wrong_owner).unwrap_err();
+    assert!(error.to_string().contains(old.symbol.as_str()));
 }
 
 #[rstest]
@@ -376,6 +437,9 @@ async fn rest_fixture(
                 );
                 assert!(body.get("symbol").is_none());
                 assert!(body.get("side").is_none());
+                assert!(body.get("position_intent").is_none());
+                assert!(body.get("leg_position_intents").is_none());
+                assert_eq!(body["legs"].as_array().unwrap().len(), 2);
                 for (leg, wire) in body["legs"]
                     .as_array()
                     .unwrap()
@@ -395,7 +459,7 @@ async fn rest_fixture(
                     expected["filled_at"] = json!(FILLED);
                     expected["legs"][0]["filled_at"] = json!(LEG_FILLED);
                     expected["legs"][1]["filled_at"] = Value::Null;
-                } else if id == "COMBO-CLOSE" {
+                } else if matches!(id, "COMBO-CLOSE" | "COMBO-ROLL") {
                     ws.send(update(&expected, "new")).unwrap();
                     close_accepted.notified().await;
                     let fill = response(id, "filled", symbols);
@@ -409,6 +473,7 @@ async fn rest_fixture(
             }
             ("GET", "/v2/orders/COMBO-OPEN-PARENT") => response("COMBO-OPEN", "filled", symbols),
             ("GET", "/v2/orders/COMBO-CLOSE-PARENT") => response("COMBO-CLOSE", "filled", symbols),
+            ("GET", "/v2/orders/COMBO-ROLL-PARENT") => response("COMBO-ROLL", "filled", symbols),
             ("PATCH", "/v2/orders/COMBO-CANCEL-PARENT") => {
                 let body: Value = serde_json::from_slice(&body).unwrap();
                 let alias = body["client_order_id"].as_str().unwrap();
@@ -494,6 +559,7 @@ async fn order_event(events: &mut mpsc::UnboundedReceiver<ExecutionEvent>) -> Or
 #[rstest]
 #[case::regular_index(INDEX_LEGS, AssetClass::Index, false)]
 #[case::extended_equity(EQUITY_LEGS, AssetClass::Equity, true)]
+#[case::calendar_roll(ROLL_LEGS, AssetClass::Equity, false)]
 #[tokio::test]
 async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_parent(
     #[case] symbols: [&'static str; 2],
@@ -528,10 +594,20 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
     let instruments = legs(symbols, asset_class);
     let ids = instruments.each_ref().map(Instrument::id);
     let id = new_generic_spread_id(&[(ids[0], 1), (ids[1], -1)]).unwrap();
-    let spread =
-        option_spread::definition(id, &instruments.iter().collect::<Vec<_>>(), 0.into()).unwrap();
+    let parsed_legs = option_spread::legs(id).unwrap();
+    let spread = option_spread::definition(
+        id,
+        &parsed_legs,
+        &instruments.iter().collect::<Vec<_>>(),
+        0.into(),
+    )
+    .unwrap();
     assert_eq!(spread.asset_class, asset_class);
     assert_eq!(spread.multiplier, Quantity::from(100));
+    assert_eq!(
+        spread.expiration_ns,
+        instruments[0].expiration_ns().unwrap()
+    );
     for instrument in instruments.into_iter().chain([spread.into()]) {
         cache.borrow_mut().add_instrument(instrument).unwrap();
     }
@@ -552,11 +628,16 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
     );
     result.unwrap();
 
-    for (name, side, price, reduce_only, filled) in [
-        ("COMBO-OPEN", OrderSide::Buy, "1.95", false, "1.80"),
-        ("COMBO-CLOSE", OrderSide::Sell, "1.25", true, "1.30"),
-        ("COMBO-CANCEL", OrderSide::Sell, "1.25", true, ""),
-    ] {
+    let orders: &[_] = if symbols == ROLL_LEGS {
+        &[("COMBO-ROLL", OrderSide::Buy, "1.95", false, "1.80")]
+    } else {
+        &[
+            ("COMBO-OPEN", OrderSide::Buy, "1.95", false, "1.80"),
+            ("COMBO-CLOSE", OrderSide::Sell, "1.25", true, "1.30"),
+            ("COMBO-CANCEL", OrderSide::Sell, "1.25", true, ""),
+        ]
+    };
+    for &(name, side, price, reduce_only, filled) in orders {
         let mut builder = OrderTestBuilder::new(OrderType::Limit);
         let order = builder
             .instrument_id(id)
@@ -576,7 +657,15 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
             0.into(),
         );
         let extended_params = Params::new([("extended_hours".to_owned(), json!(true))].into());
-        if extended {
+        if name == "COMBO-ROLL" {
+            cmd.params = Some(Params::new(
+                [(
+                    "leg_position_intents".to_owned(),
+                    json!({ (symbols[1]): "sell_to_open", (symbols[0]): "buy_to_close" }),
+                )]
+                .into(),
+            ));
+        } else if extended {
             cmd.params = Some(extended_params);
         } else {
             let error = client
@@ -603,7 +692,7 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
         };
         let expected_time = match name {
             "COMBO-OPEN" => SUBMITTED,
-            "COMBO-CLOSE" => WS_TIME,
+            "COMBO-CLOSE" | "COMBO-ROLL" => WS_TIME,
             _ => TS,
         };
         assert_eq!(
@@ -611,7 +700,7 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
             reports::timestamp(expected_time).unwrap()
         );
         assert!((before_submit..=now()).contains(&accepted.ts_init));
-        if name == "COMBO-CLOSE" {
+        if matches!(name, "COMBO-CLOSE" | "COMBO-ROLL") {
             close_accepted.notify_one();
         } else if name == "COMBO-OPEN" {
             let replay = response(name, "filled", symbols);
@@ -673,12 +762,24 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
                 assert_eq!(fill.ts_event, reports::timestamp(expected).unwrap());
             }
             assert_eq!(fill.instrument_id, leg_id);
+            assert_eq!(fill.strategy_id, order.strategy_id());
+            assert_eq!(fill.account_id, account_id);
+            assert_eq!(fill.last_qty, Quantity::from(1));
+            let prices = if reduce_only {
+                ["25.30", "24.00"]
+            } else {
+                ["24.50", "22.70"]
+            };
+            assert_eq!(fill.last_px, Price::from(prices[index]));
             let suffix = ["A", "B"][index];
             assert_eq!(
                 fill.venue_order_id.as_str(),
                 format!("{name}-{suffix}-LEG-1")
             );
-            assert!(fill.client_order_id.as_str().contains("-LEG-"));
+            assert_eq!(
+                fill.client_order_id.as_str(),
+                format!("{name}-LEG-{}", leg_id.symbol)
+            );
             assert_eq!(fill.order_side == side, index == 0);
         }
         let OrderEventAny::Filled(fill) = order_event(&mut events).await else {
@@ -688,6 +789,8 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
             assert_eq!(fill.ts_event, reports::timestamp(FILLED).unwrap());
         }
         assert_eq!(fill.instrument_id, id);
+        assert_eq!(fill.client_order_id, order.client_order_id());
+        assert_eq!(fill.last_qty, Quantity::from(1));
         assert_eq!(fill.venue_order_id, venue_id);
         assert_eq!(fill.last_px, Price::from(filled));
         assert_eq!(fill.order_side, side);
@@ -719,6 +822,8 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
             .unwrap()
             .unwrap();
         assert_eq!(report.order_status, OrderStatus::Filled);
+        assert_eq!(report.venue_order_id, venue_id);
+        assert_eq!(report.client_order_id, Some(order.client_order_id()));
         assert_eq!(report.price, order.price());
         assert_eq!(report.reduce_only, reduce_only);
     }
@@ -737,7 +842,7 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
     let params = serde_json::from_value(json!({"extended_hours": true})).unwrap();
     assert_eq!(
         client.submit_request(&single, Some(&params)).is_ok(),
-        extended
+        asset_class == AssetClass::Equity
     );
 
     client.disconnect().await.unwrap();

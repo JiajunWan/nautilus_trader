@@ -29,7 +29,8 @@ mod option_snapshot;
 mod option_spread;
 pub use option_provider::OptionCatalogEntry;
 pub use option_snapshot::{
-    AlpacaOptionSnapshot, request_option_chain_snapshot, request_option_snapshots,
+    AlpacaOptionChainFilter, AlpacaOptionSnapshot, request_option_chain_snapshot,
+    request_option_snapshots,
 };
 pub(crate) mod provider;
 #[cfg(feature = "python")]

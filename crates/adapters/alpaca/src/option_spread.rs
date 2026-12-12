@@ -75,12 +75,12 @@ pub(crate) fn legs(id: InstrumentId) -> anyhow::Result<Vec<(InstrumentId, i64)>>
 
 pub(crate) fn definition(
     id: InstrumentId,
+    legs: &[(InstrumentId, i64)],
     instruments: &[&InstrumentAny],
     ts_init: UnixNanos,
 ) -> anyhow::Result<OptionSpread> {
-    let legs = legs(id)?;
     ensure!(
-        instruments.len() == legs.len(),
+        !legs.is_empty() && instruments.len() == legs.len(),
         "Alpaca spread definition requires every option leg"
     );
     let first = instruments[0];
@@ -97,7 +97,7 @@ pub(crate) fn definition(
     for (instrument, (leg_id, _)) in instruments.iter().zip(legs) {
         ensure!(
             matches!(instrument, InstrumentAny::OptionContract(_))
-                && instrument.id() == leg_id
+                && instrument.id() == *leg_id
                 && matches!(
                     instrument.asset_class(),
                     AssetClass::Equity | AssetClass::Index
@@ -146,12 +146,12 @@ pub(crate) async fn load(
     id: InstrumentId,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
+    let legs = legs(id)?;
     let instruments = futures_util::future::try_join_all(
-        legs(id)?
-            .into_iter()
-            .map(|(id, _)| load_option_contract(http, id, ts_init)),
+        legs.iter()
+            .map(|(id, _)| load_option_contract(http, *id, ts_init)),
     )
     .await?;
     let refs: Vec<_> = instruments.iter().collect();
-    Ok(definition(id, &refs, ts_init)?.into())
+    Ok(definition(id, &legs, &refs, ts_init)?.into())
 }

@@ -39,6 +39,7 @@ use crate::{
 };
 
 pub(super) fn order_request(order: &OrderAny, params: Option<&Params>) -> anyhow::Result<Value> {
+    reject_leg_intents(params)?;
     ensure!(
         order.contingency_type().is_none() && order.parent_order_id().is_none(),
         "Submit Alpaca contingent orders as an order list",
@@ -58,6 +59,7 @@ pub(super) fn option_order_request(
     params: Option<&Params>,
     underlying_class: AssetClass,
 ) -> anyhow::Result<Value> {
+    reject_leg_intents(params)?;
     ensure!(
         order.contingency_type().is_none() && order.parent_order_id().is_none(),
         "Submit Alpaca single-leg options as standalone orders",
@@ -168,6 +170,7 @@ pub(super) fn replacement_request(
             "extended_hours",
             "time_in_force",
             "position_intent",
+            "leg_position_intents",
             "trail",
             "trail_price",
             "trail_percent",
@@ -330,6 +333,7 @@ pub(super) fn order_list_request<'a>(
     orders: &'a [OrderAny],
     params: Option<&Params>,
 ) -> anyhow::Result<(Value, OrderGroup<'a>)> {
+    reject_leg_intents(params)?;
     let group = OrderGroup::from_orders(orders.iter())?;
     let root = group.root;
     let has_entry = group.class != "oco";
@@ -386,6 +390,14 @@ pub(super) fn order_list_request<'a>(
         }
     }
     Ok((request, group))
+}
+
+fn reject_leg_intents(params: Option<&Params>) -> anyhow::Result<()> {
+    ensure!(
+        !params.is_some_and(|p| p.contains_key("leg_position_intents")),
+        "Alpaca leg_position_intents require a multi-leg option order"
+    );
+    Ok(())
 }
 
 pub(super) fn extended_hours(order: &OrderAny, params: Option<&Params>) -> anyhow::Result<bool> {
@@ -750,6 +762,117 @@ mod tests {
     }
 
     #[rstest]
+    #[case(OrderSide::Buy, 1, "0.15")]
+    #[case(OrderSide::Sell, -1, "-0.15")]
+    fn maps_roll_intents_by_contract_in_both_spread_orientations(
+        #[case] side: OrderSide,
+        #[case] direction: i64,
+        #[case] limit: &str,
+    ) {
+        let roll = [
+            ("SPY261218C00700000", 1, "buy_to_open"),
+            ("SPY261211C00705000", 1, "buy_to_close"),
+            ("SPY261218C00705000", -1, "sell_to_open"),
+            ("SPY261211C00700000", -1, "sell_to_close"),
+        ];
+        let spread = new_generic_spread_id(&roll.map(|(symbol, ratio, _)| {
+            (
+                crate::provider::instrument_id(symbol).unwrap(),
+                direction * ratio,
+            )
+        }))
+        .unwrap();
+        let order = order_builder(OrderType::Limit, "ROLL")
+            .instrument_id(spread)
+            .side(side)
+            .price(Price::from("0.15"))
+            .build();
+        let intents = Map::from_iter(roll.map(|(s, _, intent)| (s.to_string(), json!(intent))));
+        let params = Params::new([("leg_position_intents".to_owned(), json!(intents))].into());
+        let legs = option_spread::legs(spread).unwrap();
+        let body = super::super::combos::request(&order, &legs, Some(&params), false).unwrap();
+        assert_eq!(body["limit_price"], limit);
+        assert_eq!(body["legs"].as_array().unwrap().len(), 4);
+        for leg in body["legs"].as_array().unwrap() {
+            let symbol = leg["symbol"].as_str().unwrap();
+            assert_eq!(leg["position_intent"], intents[symbol]);
+            assert_eq!(leg["ratio_qty"], "1");
+            assert_eq!(
+                leg["side"],
+                if intents[symbol].as_str().unwrap().starts_with("buy") {
+                    "buy"
+                } else {
+                    "sell"
+                }
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::not_a_map(false, json!(["buy_to_close", "sell_to_open"]))]
+    #[case::missing(false, json!({"SPY261211C00700000": "buy_to_close"}))]
+    #[case::unknown(false, json!({"SPY261211C00700000":"buy_to_close", "OTHER":"sell_to_open"}))]
+    #[case::null(false, json!({"SPY261211C00700000":null, "SPY261218C00700000":"sell_to_open"}))]
+    #[case::side(false, json!({"SPY261211C00700000":"sell_to_close", "SPY261218C00700000":"sell_to_open"}))]
+    #[case::all_close(false, json!({"SPY261211C00700000":"buy_to_close", "SPY261218C00700000":"sell_to_close"}))]
+    #[case::reduce_only(true, json!({"SPY261211C00700000":"buy_to_close", "SPY261218C00700000":"sell_to_open"}))]
+    fn denies_ambiguous_combo_intents(#[case] reduce_only: bool, #[case] intents: Value) {
+        let legs = [
+            (InstrumentId::from("SPY261211C00700000.ALPACA"), 1),
+            (InstrumentId::from("SPY261218C00700000.ALPACA"), -1),
+        ];
+        let order = order_builder(OrderType::Limit, "ROLL")
+            .instrument_id(new_generic_spread_id(&legs).unwrap())
+            .side(OrderSide::Buy)
+            .price(Price::from("0.15"))
+            .reduce_only(reduce_only)
+            .build();
+        let params = Params::new([("leg_position_intents".to_owned(), intents)].into());
+        assert!(super::super::combos::request(&order, &legs, Some(&params), false).is_err());
+    }
+
+    #[rstest]
+    fn leg_intents_are_exclusive_to_combo_submission() {
+        let params = Params::new(
+            [(
+                "leg_position_intents".to_owned(),
+                json!({
+                    "SPY261211C00700000":"buy_to_close", "SPY261218C00700000":"sell_to_open"
+                }),
+            )]
+            .into(),
+        );
+        let stock = order_builder(OrderType::Limit, "STOCK")
+            .price(Price::from("0.15"))
+            .build();
+        let old = InstrumentId::from("SPY261211C00700000.ALPACA");
+        let option = order_builder(OrderType::Limit, "SINGLE")
+            .instrument_id(old)
+            .price(Price::from("0.15"))
+            .build();
+        assert!(order_request(&stock, Some(&params)).is_err());
+        assert!(option_order_request(&option, Some(&params), AssetClass::Equity).is_err());
+        let legs = [
+            (old, 1),
+            (InstrumentId::from("SPY261218C00700000.ALPACA"), -1),
+        ];
+        let order = order_builder(OrderType::Limit, "ROLL")
+            .instrument_id(new_generic_spread_id(&legs).unwrap())
+            .price(Price::from("0.15"))
+            .build();
+        let mut cmd = amend(&order, None, Some(Price::from("0.20")), None);
+        cmd.params = Some(params);
+        assert!(
+            replacement_request(&order, &cmd, "parent".into(), None)
+                .unwrap_err()
+                .to_string()
+                .contains("leg_position_intents")
+        );
+        let single = Params::new([("position_intent".to_owned(), json!("buy_to_open"))].into());
+        assert!(super::super::combos::request(&order, &legs, Some(&single), false).is_err());
+    }
+
+    #[rstest]
     fn combo_limits_keep_their_sign_and_ignore_single_leg_premium_bands() {
         let net = super::super::combos::limit_price;
         assert_eq!(
@@ -916,7 +1039,12 @@ mod tests {
         for result in [
             order_request(&equity, None),
             option_order_request(&option, None, AssetClass::Equity),
-            super::super::combos::request(&combo, None, false),
+            super::super::combos::request(
+                &combo,
+                &option_spread::legs(spread).unwrap(),
+                None,
+                false,
+            ),
         ] {
             assert_eq!(
                 result.unwrap_err().downcast_ref::<OrderDeniedReason>(),

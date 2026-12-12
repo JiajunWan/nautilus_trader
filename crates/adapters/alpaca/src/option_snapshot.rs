@@ -22,8 +22,9 @@ use jiff::civil::Date;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     data::{OptionGreekValues, OptionGreeks, QuoteTick, TradeTick},
-    enums::GreeksConvention,
+    enums::{GreeksConvention, OptionKind},
 };
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -31,7 +32,7 @@ use crate::{
     config::AlpacaDataClientConfig,
     http::{AlpacaHttpClient, PageTokens},
     market_data::{HistoricalOptionTrade, OPTION_PRICE_PRECISION, StockQuote},
-    option_provider::{is_option_symbol, underlying_and_root},
+    option_provider::{append_option_filters, is_option_symbol, underlying_and_root},
     provider::instrument_id,
 };
 
@@ -185,40 +186,140 @@ pub async fn request_option_chain_snapshot(
     root: Option<&str>,
     expiration_date: Option<&str>,
 ) -> Result<BTreeMap<String, AlpacaOptionSnapshot>> {
-    let (_, alias) = underlying_and_root(underlying);
-    ensure!(
-        underlying.starts_with(|c: char| c.is_ascii_uppercase())
-            && underlying
-                .bytes()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-')),
-        "Expected one underlying symbol"
-    );
-    ensure!(
-        root.is_none() || alias.is_none() || root == alias,
-        "Conflicting Alpaca option root filters"
-    );
-    let root = root.or(alias);
-    let mut query = Vec::new();
-    if let Some(root) = root {
+    AlpacaOptionChainFilter {
+        root,
+        expiration_date,
+        ..Default::default()
+    }
+    .request(config, underlying)
+    .await
+}
+
+/// Server-side filters for one Alpaca option chain. All bounds are inclusive.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AlpacaOptionChainFilter<'a> {
+    /// Exact OCC root, for example `SPXW` under `SPX`.
+    pub root: Option<&'a str>,
+    /// Exact ISO expiry, mutually exclusive with an expiry range.
+    pub expiration_date: Option<&'a str>,
+    /// Earliest ISO expiry.
+    pub expiration_date_gte: Option<&'a str>,
+    /// Latest ISO expiry.
+    pub expiration_date_lte: Option<&'a str>,
+    /// Restricts results to calls or puts.
+    pub option_kind: Option<OptionKind>,
+    /// Minimum strike price.
+    pub strike_price_gte: Option<Decimal>,
+    /// Maximum strike price.
+    pub strike_price_lte: Option<Decimal>,
+}
+
+impl AlpacaOptionChainFilter<'_> {
+    /// Requests all pages with the same filters, including for a direct series such as SPXW.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid filters, credentials, feed access, pagination or response data.
+    pub async fn request(
+        self,
+        config: &AlpacaDataClientConfig,
+        underlying: &str,
+    ) -> Result<BTreeMap<String, AlpacaOptionSnapshot>> {
+        let (_, alias) = underlying_and_root(underlying);
         ensure!(
-            !root.is_empty() && !root.contains(','),
-            "Expected one option root"
+            underlying.starts_with(|c: char| c.is_ascii_uppercase())
+                && underlying.bytes().all(|c| c.is_ascii_uppercase()
+                    || c.is_ascii_digit()
+                    || matches!(c, b'.' | b'-')),
+            "Expected one underlying symbol"
         );
-        query.push(("root_symbol", root));
-    }
-    if let Some(date) = expiration_date {
-        date.parse::<Date>()?;
-        query.push(("expiration_date", date));
-    }
-    let rows = fetch(config, &format!("{SNAPSHOTS}/{underlying}"), query).await?;
-    if let Some(root) = root {
-        // All keys have already passed the OCC format check in into_snapshot.
         ensure!(
-            rows.keys().all(|s| &s[..s.len() - 15] == root),
-            "Unexpected root in Alpaca option chain"
+            self.root.is_none() || alias.is_none() || self.root == alias,
+            "Conflicting Alpaca option root filters"
         );
+        let root = self.root.or(alias);
+        let mut query = Vec::new();
+        let (mut start, mut end) = append_option_filters(
+            &mut query,
+            root,
+            self.expiration_date_gte,
+            self.expiration_date_lte,
+        )?;
+        if let Some(date) = self.expiration_date {
+            ensure!(
+                self.expiration_date_gte.is_none() && self.expiration_date_lte.is_none(),
+                "Cannot combine an exact expiration date with an expiration range"
+            );
+            start = Some(date.parse::<Date>()?);
+            end = start;
+            query.push(("expiration_date", date));
+        }
+
+        let right = self.option_kind.map(|kind| match kind {
+            OptionKind::Call => ("call", b'C'),
+            OptionKind::Put => ("put", b'P'),
+        });
+        if let Some((kind, _)) = right {
+            query.push(("type", kind));
+        }
+        ensure!(
+            self.strike_price_gte.is_none_or(|min| min >= Decimal::ZERO)
+                && self.strike_price_lte.is_none_or(|max| max >= Decimal::ZERO)
+                && self
+                    .strike_price_gte
+                    .zip(self.strike_price_lte)
+                    .is_none_or(|(min, max)| min <= max),
+            "Expected a nonnegative, ordered Alpaca strike price range"
+        );
+        let min = self
+            .strike_price_gte
+            .map(|price| price.normalize().to_string());
+        let max = self
+            .strike_price_lte
+            .map(|price| price.normalize().to_string());
+        if let Some(price) = &min {
+            query.push(("strike_price_gte", price.as_str()));
+        }
+        if let Some(price) = &max {
+            query.push(("strike_price_lte", price.as_str()));
+        }
+
+        let rows = fetch(config, &format!("{SNAPSHOTS}/{underlying}"), query).await?;
+        for symbol in rows.keys() {
+            // All keys have already passed the OCC format check in into_snapshot
+            let (series, suffix) = symbol.split_at(symbol.len() - 15);
+            ensure!(
+                root.is_none_or(|r| r == series),
+                "Unexpected root in Alpaca option chain: {symbol}"
+            );
+            if start.is_some() || end.is_some() {
+                // Current OCC series encode a 20xx expiry. Keep the full year of each bound.
+                let expiry = Date::new(
+                    2000 + suffix[..2].parse::<i16>()?,
+                    suffix[2..4].parse()?,
+                    suffix[4..6].parse()?,
+                )?;
+                ensure!(
+                    start.is_none_or(|date| expiry >= date)
+                        && end.is_none_or(|date| expiry <= date),
+                    "Unexpected expiration date in Alpaca option chain: {symbol}"
+                );
+            }
+            ensure!(
+                right.is_none_or(|(_, code)| suffix.as_bytes()[6] == code),
+                "Unexpected option type in Alpaca option chain: {symbol}"
+            );
+            if self.strike_price_gte.is_some() || self.strike_price_lte.is_some() {
+                let price = Decimal::new(suffix[7..].parse()?, 3);
+                ensure!(
+                    self.strike_price_gte.is_none_or(|min| price >= min)
+                        && self.strike_price_lte.is_none_or(|max| price <= max),
+                    "Unexpected strike price in Alpaca option chain: {symbol}"
+                );
+            }
+        }
+        Ok(rows)
     }
-    Ok(rows)
 }
 
 async fn fetch(

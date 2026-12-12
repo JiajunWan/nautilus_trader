@@ -52,6 +52,13 @@ impl From<&OrderAny> for ComboIdentity {
     }
 }
 
+fn leg_intents(side: OrderSide) -> (&'static str, &'static str) {
+    match side {
+        OrderSide::Buy => ("buy_to_open", "buy_to_close"),
+        OrderSide::Sell => ("sell_to_open", "sell_to_close"),
+    }
+}
+
 /// Only working parents that can subsequently use the native one-lot execution path.
 /// Alpaca's leg sides describe the transaction. Either orientation can name the spread.
 pub(super) fn claimed_parent(order: &BrokerOrder, cache: &Cache) -> Option<ComboIdentity> {
@@ -81,13 +88,11 @@ pub(super) fn claimed_parent(order: &BrokerOrder, cache: &Cache) -> Option<Combo
         {
             return None;
         }
-        let side = order_side(&leg.side).ok()?;
-        match (side, leg.position_intent.as_deref()) {
-            (OrderSide::Buy, Some("buy_to_close")) | (OrderSide::Sell, Some("sell_to_close")) => {}
-            (OrderSide::Buy, Some("buy_to_open"))
-            | (OrderSide::Sell, Some("sell_to_open"))
-            | (_, None) => reduce_only = false,
-            _ => return None,
+        let (open, close) = leg_intents(order_side(&leg.side).ok()?);
+        match leg.position_intent.as_deref() {
+            Some(intent) if intent == close => {}
+            Some(intent) if intent != open => return None,
+            _ => reduce_only = false,
         }
     }
     let (instrument, side) = match (
@@ -187,6 +192,7 @@ pub(super) fn limit_price(price: Price, side: OrderSide) -> anyhow::Result<Decim
 
 pub(super) fn request(
     order: &OrderAny,
+    legs: &[(InstrumentId, i64)],
     params: Option<&Params>,
     extended: bool,
 ) -> anyhow::Result<Value> {
@@ -213,32 +219,56 @@ pub(super) fn request(
         AdvancedInstructions::from_params(params)?.is_none(),
         "Alpaca option combos do not support equity routing instructions",
     );
-    let direction = match order.order_side() {
-        OrderSide::Buy => 1,
-        OrderSide::Sell => -1,
-    };
+    ensure!(
+        !params.is_some_and(|p| p.contains_key("position_intent")),
+        "Alpaca combos take leg_position_intents instead of a single position_intent",
+    );
+    let intents = params
+        .and_then(|p| p.get("leg_position_intents"))
+        .map(|value| {
+            value.as_object().filter(|m| m.len() == legs.len()).context(
+                "Alpaca leg_position_intents must map every OCC symbol to exactly one intent",
+            )
+        })
+        .transpose()?;
     let limit = order
         .price()
         .context("Alpaca combo missing a net limit price")?;
     let limit = limit_price(limit, order.order_side())?;
-    let legs = option_spread::legs(order.instrument_id())?
-        .into_iter()
-        .map(|(id, ratio)| {
-            let buy = ratio.signum() == direction;
-            let position_intent = match (buy, order.is_reduce_only()) {
-                (true, false) => "buy_to_open",
-                (true, true) => "buy_to_close",
-                (false, false) => "sell_to_open",
-                (false, true) => "sell_to_close",
-            };
-            json!({
-                "symbol": id.symbol.as_str(),
-                "ratio_qty": ratio.unsigned_abs().to_string(),
-                "side": if buy { "buy" } else { "sell" },
-                "position_intent": position_intent,
-            })
-        })
-        .collect::<Vec<_>>();
+    let mut wire_legs = Vec::with_capacity(legs.len());
+    let mut all_closing = true;
+    for (id, ratio) in legs {
+        let side = if *ratio > 0 {
+            order.order_side()
+        } else {
+            order.order_side().opposite()
+        };
+        let (open, close) = leg_intents(side);
+        let symbol = id.symbol.as_str();
+        // Generic spread IDs sort the legs, so match each instruction by contract
+        let intent = match intents {
+            Some(map) => map.get(symbol).and_then(Value::as_str).with_context(|| {
+                format!("Alpaca leg_position_intents requires a string for {symbol}")
+            })?,
+            None if order.is_reduce_only() => close,
+            None => open,
+        };
+        ensure!(
+            intent == open || intent == close,
+            "Alpaca leg {symbol} requires {open} or {close}"
+        );
+        all_closing &= intent == close;
+        wire_legs.push(json!({
+            "symbol": symbol,
+            "ratio_qty": ratio.unsigned_abs().to_string(),
+            "side": if side == OrderSide::Buy { "buy" } else { "sell" },
+            "position_intent": intent,
+        }));
+    }
+    ensure!(
+        all_closing == order.is_reduce_only(),
+        "Alpaca combo reduce_only must be true exactly when every leg closes",
+    );
     let mut request = json!({
         "order_class": "mleg",
         "type": "limit",
@@ -246,7 +276,7 @@ pub(super) fn request(
         "qty": "1",
         "limit_price": limit.normalize().to_string(),
         "client_order_id": order.client_order_id().as_str(),
-        "legs": legs,
+        "legs": wire_legs,
     });
     if extended {
         request["extended_hours"] = json!(true);

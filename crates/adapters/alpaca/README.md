@@ -248,11 +248,15 @@ and [real-time option data](https://docs.alpaca.markets/us/docs/real-time-option
 ### On-demand option snapshots
 
 Use the Market Data REST snapshot to select contracts by delta or IV. Both
-async calls return a dictionary keyed by full OCC symbol. A chain request
-follows all pages and accepts an exact expiry and root. A contract request
-accepts one to 100 OCC symbols, including the legs of a spread.
+async calls return a dictionary keyed by full OCC symbol. Each chain page
+uses the same server-side filters. You can specify an OCC root, an option
+type (`call` or `put`), inclusive strike bounds and either an exact ISO
+`expiration_date` or inclusive expiry bounds. Both ranges allow one-sided
+bounds. A contract request accepts one to 100 OCC symbols, including spread legs.
 
 ```python
+from decimal import Decimal
+
 from nautilus_trader.adapters.alpaca import (
     AlpacaDataClientConfig,
     request_option_chain_snapshot,
@@ -260,11 +264,24 @@ from nautilus_trader.adapters.alpaca import (
 )
 
 config = AlpacaDataClientConfig()
-chain = await request_option_chain_snapshot(config, "SPXW", expiration_date="2026-12-04")
+chain = await request_option_chain_snapshot(
+    config,
+    "SPXW",
+    option_type="call",
+    strike_price_gte=Decimal("6800"),
+    strike_price_lte=Decimal("7300"),
+    expiration_date_gte="2026-12-14",
+    expiration_date_lte="2026-12-18",
+)
 selected = [s for s, row in chain.items() if row.greeks and 0.25 <= row.greeks.delta <= 0.35]
 if selected:
     contract = await request_option_snapshots(config, selected[:1])
 ```
+
+Rust callers can use `AlpacaOptionChainFilter` with `option_kind` set to
+`Some(OptionKind::Call)` or `Some(OptionKind::Put)` and call
+`filter.request(&config, "SPXW").await?`. The original
+`request_option_chain_snapshot` signature still accepts an exact expiry and root.
 
 The default snapshot feed is OPRA. Set `option_feed=AlpacaOptionFeed.INDICATIVE`
 for indicative data. Each observation identifies the requested feed. Trades
@@ -500,11 +517,35 @@ underlyings. Alpaca checks underlying and account eligibility against its
 current list. Index spreads use regular hours, and their legs must share
 the same expiration and settlement session.
 
-A non-reduce-only order opens the legs. Set
+By default a non-reduce-only order opens all legs. Set
 `reduce_only=True` and reverse the side on the same spread ID to close them.
 For example, a Buy at 0.47 limits the debit to 0.47 for a long call spread.
 A reduce-only Sell at 0.35 limits the credit to at least 0.35. The adapter
 translates the Sell limit to Alpaca's signed cash-flow price of -0.35.
+
+For a one-lot roll, submit a Limit DAY order with `reduce_only=False`
+and pass `leg_position_intents` in the submit parameters. For example, a Buy
+on a spread with the old short leg at `+1` and the new leg at `-1` buys back
+the old contract and sells the new contract:
+
+```python
+params = {
+    "leg_position_intents": {
+        "AAPL261218C00245000": "buy_to_close",
+        "AAPL270115C00250000": "sell_to_open",
+    },
+}
+self.submit_order(roll_order, params=params)
+```
+
+Use each exact OCC symbol once. Match the intent to the effective leg side
+after applying the parent direction and signed ratio. A four-leg roll can
+also include `sell_to_close` and `buy_to_open`. Only an order closing every leg
+can use `reduce_only=True`, and all-close orders require it. The adapter rejects
+incomplete maps, mismatched sides, a single parent `position_intent`, and
+changes to leg intents on replacement. Each leg fill uses its own contract
+and a venue order ID derived from the leg UUID, even if Alpaca returns the
+legs in a different order.
 
 The adapter submits one Alpaca `mleg` order and cancels it by parent UUID.
 It uses the parent net fill to update the combo order and the broker's leg
