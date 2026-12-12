@@ -96,10 +96,6 @@ impl DataActor for ResumeStrategy {
     }
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "tungstenite fixes the handshake callback error type"
-)]
 pub(super) async fn subscribed_sip(
     listener: &TcpListener,
     channel: &str,

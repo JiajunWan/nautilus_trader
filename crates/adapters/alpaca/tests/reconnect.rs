@@ -533,10 +533,6 @@ async fn exercise_group_recovery() {
     server.abort();
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "tungstenite fixes the handshake callback error type"
-)]
 async fn accept_private(listener: &TcpListener) -> WebSocketStream<TcpStream> {
     let mut ws = accept_hdr_async(
         listener.accept().await.unwrap().0,

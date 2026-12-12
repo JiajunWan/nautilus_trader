@@ -230,7 +230,7 @@ impl OptionCatalogEntry {
         &self.contract.expiration_date
     }
 
-    /// Instrument qualification: ready, unknown_series or unsupported_contract.
+    /// Returns `ready`, `unknown_series`, or `unsupported_contract`.
     pub fn instrument_status(&self) -> &'static str {
         self.qualification.status()
     }

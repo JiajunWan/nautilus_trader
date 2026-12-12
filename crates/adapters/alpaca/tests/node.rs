@@ -60,8 +60,7 @@ fn live_node_requires_retention_with_alpaca_execution() {
         } else {
             let error = builder
                 .build()
-                .err()
-                .expect("Expected policy validation to fail");
+                .expect_err("Expected policy validation to fail");
             assert_eq!(
                 error.to_string(),
                 "Execution client 'ALPACA-EXEC' requires submission_recovery_policy=RetainUnresolved, configured ResolveLocally"

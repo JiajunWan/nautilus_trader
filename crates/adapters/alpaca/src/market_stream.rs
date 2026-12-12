@@ -1227,10 +1227,6 @@ mod tests {
         socket
     }
 
-    #[expect(
-        clippy::result_large_err,
-        reason = "tungstenite fixes the handshake callback error type"
-    )]
     async fn accept_market_socket(
         listener: &TcpListener,
         format: WireFormat,

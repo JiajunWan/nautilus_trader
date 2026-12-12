@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Drives the initial account event as LiveNode does for standalone client tests.
+//! Drives the initial account event as `LiveNode` does for standalone client tests.
 
 use std::cell::RefCell;
 
