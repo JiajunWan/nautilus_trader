@@ -202,12 +202,19 @@ subscriptions and broker reconciliation. For SPX, the directory exposes
 `asset_class="index"`, `underlying_symbol="SPX"` and the optional display name
 `underlying_name="S&P 500 Index"`.
 
-For example, SPX, SPXO and SPXW share the index underlying `SPX`. SPX and
-SPXO use AM settlement and SPXW uses PM settlement. The adapter uses 09:30
-or 16:00 New York time as the nominal expiry for these known series. The
-broker calendar and series rules determine the actual last trading time and
-settlement, including early closes. SPX index spot data requires a separate
-provider. For direct OPRA chain snapshots of SPXO, use
+SPX, SPXO and SPXW share the index underlying `SPX`. SPX and SPXO use AM
+settlement and retain a nominal expiry of 09:30 New York time. For PM-settled
+SPXW, `expiration_ns` follows the [expiration-day close](https://www.cboe.com/tradable-products/sp-500/spx-options/spx-specifications/)
+in New York, normally 16:00 or 13:00 on a half day. This timestamp describes
+the expiring series. Broker order cutoffs and settlement posting times can differ.
+
+Single-contract and chain requests share the [Alpaca trading calendar](https://docs.alpaca.markets/us/reference/legacycalendar)
+within each client. A chain loads missing dates in one `/v2/calendar` request
+across all contract pages. If the calendar request fails or omits a required
+date, the instrument or chain request fails and can be retried. Directory
+queries only return expiry dates and do not fetch the calendar.
+
+SPX index spot data requires a separate provider. For direct OPRA chain snapshots of SPXO, use
 `/v1beta1/options/snapshots/SPXO`.
 
 Options support instrument definitions and streaming quote and trade ticks.

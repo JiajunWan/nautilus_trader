@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, ensure};
-use jiff::civil::Date;
+use jiff::civil::{Date, Time};
 use nautilus_core::{Params, UnixNanos, datetime::get_timezone};
 use nautilus_model::{
     enums::{AssetClass, ExerciseStyle, OptionKind, SettlementType},
@@ -362,7 +362,12 @@ impl AlpacaOptionContract {
         Ok((expiration_date, option_kind, strike_price))
     }
 
-    fn instrument(&self, kind: ContractKind, ts_init: UnixNanos) -> anyhow::Result<InstrumentAny> {
+    fn instrument(
+        &self,
+        kind: ContractKind,
+        closes: &BTreeMap<Date, Time>,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<InstrumentAny> {
         let id = instrument_id(&self.symbol)?;
         let (expiration_date, option_kind, strike_price) = self.terms()?;
         let (asset_class, exercise_style, settlement_type, underlying_id, price_increment) =
@@ -383,18 +388,19 @@ impl AlpacaOptionContract {
                 ),
             };
         let qualification = Qualification::Ready(kind);
-        // The API provides an expiry date only. Use the regular New York close or
-        // open as the date's expiry timestamp, independent of the broker's trading cutoff.
-        let expiration_time = if matches!(
-            kind,
+        // Expiring SPXW contracts stop at the underlying market close, including half days.
+        let expiration_time = match kind {
             ContractKind::Index {
                 session: ExpirationSession::Am,
                 ..
-            }
-        ) {
-            expiration_date.at(9, 30, 0, 0)
-        } else {
-            expiration_date.at(16, 0, 0, 0)
+            } => expiration_date.at(9, 30, 0, 0),
+            ContractKind::Index {
+                session: ExpirationSession::Pm,
+                ..
+            } => expiration_date.to_datetime(*closes.get(&expiration_date).with_context(|| {
+                format!("Missing Alpaca market close for {id} on {expiration_date}")
+            })?),
+            ContractKind::Equity => expiration_date.at(16, 0, 0, 0),
         };
         let expiry = expiration_time
             .to_zoned(get_timezone("America/New_York")?)?
@@ -481,7 +487,28 @@ pub(crate) async fn load_option_contract(
             qualification.status()
         )
     })?;
-    contract.instrument(kind, ts_init)
+    let closes = expiration_closes(http, &[(&contract, kind)]).await?;
+    contract.instrument(kind, &closes, ts_init)
+}
+
+async fn expiration_closes(
+    http: &AlpacaHttpClient,
+    contracts: &[(&AlpacaOptionContract, ContractKind)],
+) -> anyhow::Result<BTreeMap<Date, Time>> {
+    let dates = contracts
+        .iter()
+        .filter(|(_, kind)| {
+            matches!(
+                kind,
+                ContractKind::Index {
+                    session: ExpirationSession::Pm,
+                    ..
+                }
+            )
+        })
+        .map(|(contract, _)| contract.expiration_date.parse::<Date>())
+        .collect::<Result<_, _>>()?;
+    http.market_closes(dates).await
 }
 
 async fn fetch_contract(
@@ -584,24 +611,25 @@ pub(crate) async fn load_option_chain(
         expiration_date_lte,
     )
     .await?;
-    project_instruments(listings, ts_init)
+    let contracts = qualified_contracts(&listings);
+    let closes = expiration_closes(http, &contracts).await?;
+    contracts
+        .into_iter()
+        .map(|(contract, kind)| {
+            contract
+                .instrument(kind, &closes, ts_init)
+                .with_context(|| format!("Parsing Alpaca option contract {}", contract.symbol))
+        })
+        .collect()
 }
 
-fn project_instruments(
-    listings: Vec<AlpacaOptionContract>,
-    ts_init: UnixNanos,
-) -> anyhow::Result<Vec<InstrumentAny>> {
-    let mut instruments = Vec::new();
-    for contract in listings {
-        if let Some(kind) = contract.qualification().kind() {
-            instruments.push(
-                contract.instrument(kind, ts_init).with_context(|| {
-                    format!("Parsing Alpaca option contract {}", contract.symbol)
-                })?,
-            );
-        }
-    }
-    Ok(instruments)
+fn qualified_contracts(
+    listings: &[AlpacaOptionContract],
+) -> Vec<(&AlpacaOptionContract, ContractKind)> {
+    listings
+        .iter()
+        .filter_map(|contract| Some((contract, contract.qualification().kind()?)))
+        .collect()
 }
 
 pub(crate) async fn load_option_catalog(
@@ -742,7 +770,9 @@ mod tests {
         let contract: AlpacaOptionContract = serde_json::from_value(equity_fixture()).unwrap();
         let kind = contract.qualification().kind().unwrap();
         let ts_init = UnixNanos::from(1_000);
-        let InstrumentAny::OptionContract(option) = contract.instrument(kind, ts_init).unwrap()
+        let InstrumentAny::OptionContract(option) = contract
+            .instrument(kind, &BTreeMap::new(), ts_init)
+            .unwrap()
         else {
             panic!("Expected a Nautilus option contract");
         };
@@ -781,8 +811,9 @@ mod tests {
         fixture["deliverables"][0]["symbol"] = json!("BRK.B");
         let contract: AlpacaOptionContract = serde_json::from_value(fixture).unwrap();
         let kind = contract.qualification().kind().unwrap();
-        let InstrumentAny::OptionContract(option) =
-            contract.instrument(kind, UnixNanos::default()).unwrap()
+        let InstrumentAny::OptionContract(option) = contract
+            .instrument(kind, &BTreeMap::new(), UnixNanos::default())
+            .unwrap()
         else {
             panic!("Expected a Nautilus option contract");
         };
@@ -822,7 +853,7 @@ mod tests {
 
         assert!(
             contract
-                .instrument(ContractKind::Equity, UnixNanos::default())
+                .instrument(ContractKind::Equity, &BTreeMap::new(), UnixNanos::default())
                 .is_err()
         );
     }
@@ -875,15 +906,35 @@ mod tests {
         let mut known = unknown_series_fixture();
         known["root_symbol"] = json!("SPXW");
         known["symbol"] = json!("SPXW261218C00170125");
-        let entries = [unknown, known]
-            .into_iter()
-            .map(|wire| serde_json::from_value(wire).unwrap())
-            .collect();
-        let instruments = project_instruments(entries, UnixNanos::default()).unwrap();
-        let [InstrumentAny::OptionContract(option)] = instruments.as_slice() else {
+        let entries = [unknown, known].map(|wire| serde_json::from_value(wire).unwrap());
+        let contracts = qualified_contracts(&entries);
+        let [(contract, kind)] = contracts.as_slice() else {
             panic!("Expected the single verified sibling");
         };
+        let closes = BTreeMap::from([("2026-12-18".parse().unwrap(), Time::constant(16, 0, 0, 0))]);
+        let option = contract
+            .instrument(*kind, &closes, UnixNanos::default())
+            .unwrap();
+        let InstrumentAny::OptionContract(option) = option else {
+            panic!("Expected an option contract");
+        };
         assert_eq!(option.id, instrument_id("SPXW261218C00170125").unwrap());
+    }
+
+    #[rstest]
+    fn test_spxw_rejects_a_missing_expiration_date_in_the_calendar() {
+        let mut data = unknown_series_fixture();
+        data["root_symbol"] = json!("SPXW");
+        data["symbol"] = json!("SPXW261218C00170125");
+        let contract: AlpacaOptionContract = serde_json::from_value(data).unwrap();
+        let kind = contract.qualification().kind().unwrap();
+        let other_day =
+            BTreeMap::from([("2026-12-17".parse().unwrap(), Time::constant(16, 0, 0, 0))]);
+        let err = contract
+            .instrument(kind, &other_day, UnixNanos::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("Missing Alpaca market close"));
+        assert!(err.to_string().contains("2026-12-18"));
     }
 
     #[rstest]
@@ -914,13 +965,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case("SPX", "SPX261120P07350000", "AM", "2026-11-20T14:30:00Z")]
-    #[case("SPXO", "SPXO261216P07350000", "AM", "2026-12-16T14:30:00Z")]
-    #[case("SPXW", "SPXW261216P07350000", "PM", "2026-12-16T21:00:00Z")]
+    #[case("SPX", "SPX261120P07350000", "AM", None, "2026-11-20T14:30:00Z")]
+    #[case("SPXO", "SPXO261216P07350000", "AM", None, "2026-12-16T14:30:00Z")]
+    #[case("SPXW", "SPXW261216P07350000", "PM", Some(16), "2026-12-16T21:00:00Z")]
+    #[case("SPXW", "SPXW261127P07350000", "PM", Some(13), "2026-11-27T18:00:00Z")]
+    #[case("SPXW", "SPXW261224P07350000", "PM", Some(13), "2026-12-24T18:00:00Z")]
+    #[case("SPXW", "SPXW280703P07350000", "PM", Some(13), "2028-07-03T17:00:00Z")]
     fn test_spx_uses_index_metadata(
         #[case] root: &str,
         #[case] symbol: &str,
         #[case] session: &str,
+        #[case] close_hour: Option<i8>,
         #[case] expiration_utc: &str,
     ) {
         let contract: AlpacaOptionContract = serde_json::from_value(json!({
@@ -948,8 +1003,16 @@ mod tests {
         .unwrap();
         let kind = contract.qualification().kind().unwrap();
 
-        let InstrumentAny::OptionContract(option) =
-            contract.instrument(kind, UnixNanos::default()).unwrap()
+        let mut closes = BTreeMap::new();
+        if let Some(hour) = close_hour {
+            closes.insert(
+                contract.expiration_date.parse().unwrap(),
+                Time::constant(hour, 0, 0, 0),
+            );
+        }
+        let InstrumentAny::OptionContract(option) = contract
+            .instrument(kind, &closes, UnixNanos::default())
+            .unwrap()
         else {
             panic!("Expected a Nautilus option contract");
         };

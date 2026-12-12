@@ -563,6 +563,14 @@ async fn option_chain_query_and_subscription_lifetimes_have_distinct_scopes() {
     reply
         .send((StatusCode::OK, Json(json!({"option_contracts":[contract]}))))
         .unwrap();
+    let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(uri.path(), "/v2/calendar");
+    reply
+        .send((
+            StatusCode::OK,
+            Json(json!([{"date":"2026-12-16","open":"09:30","close":"16:00"}])),
+        ))
+        .unwrap();
     assert_eq!(next_instrument(&mut events).await.id(), option);
     let Some(DataEvent::Response(DataResponse::Instruments(response))) =
         timeout(WAIT, events.recv()).await.unwrap()

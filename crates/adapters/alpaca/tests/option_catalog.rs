@@ -13,25 +13,46 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Discovery across Trading API pages using a previously unknown option root.
+//! Option discovery and instrument definitions across Trading API pages.
 
-use std::{collections::BTreeMap, process::Command};
+use std::{collections::BTreeMap, process::Command, time::Duration};
 
-use nautilus_alpaca::{config::AlpacaDataClientConfig, request_option_catalog};
+use axum::{Json, Router, extract::Query, routing::get};
+use jiff::Timestamp;
+use nautilus_alpaca::{
+    common::ALPACA, config::AlpacaDataClientConfig, data::AlpacaDataClient, request_option_catalog,
+};
+use nautilus_common::{
+    clients::DataClient,
+    live::runner::set_data_event_sender,
+    messages::{
+        DataEvent,
+        data::{DataResponse, RequestInstrument, RequestInstruments},
+    },
+};
+use nautilus_core::{UUID4, datetime::iso8601_to_unix_nanos};
+use nautilus_model::{identifiers::InstrumentId, instruments::Instrument};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
+    sync::mpsc,
+    time::timeout,
 };
 use url::Url;
 
 fn contract(root: &str) -> Value {
+    dated_contract(root, "2026-12-16")
+}
+
+fn dated_contract(root: &str, expiry: &str) -> Value {
+    let yymmdd = expiry[2..].replace('-', "");
     json!({
-        "symbol": format!("{root}261216C07350000"),
+        "symbol": format!("{root}{yymmdd}C07350000"),
         "underlying_symbol": "SPX",
         "root_symbol": root,
-        "expiration_date": "2026-12-16",
+        "expiration_date": expiry,
         "type": "call",
         "style": "european",
         "strike_price": "7350",
@@ -47,6 +68,102 @@ fn contract(root: &str) -> Value {
             "delayed_settlement": false
         }]
     })
+}
+
+#[tokio::test]
+async fn spxw_chain_and_single_contract_share_calendar_closes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = AlpacaDataClientConfig::builder()
+        .api_key("fixture-key".into())
+        .api_secret("fixture-secret".into())
+        .base_url_http_trading(format!("http://{}", listener.local_addr().unwrap()))
+        .build();
+    let (tx, mut calendars) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v2/options/contracts",
+            get(async |Query(params): Query<BTreeMap<String, String>>| {
+                if params.contains_key("page_token") {
+                    // An AM series in another year should not extend the calendar lookup.
+                    Json(json!({
+                        "option_contracts": [contract("SPXW"), dated_contract("SPXO", "2027-01-15")]
+                    }))
+                } else {
+                    Json(json!({
+                        "option_contracts": [dated_contract("SPXW", "2026-11-27")],
+                        "next_page_token": "2"
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v2/options/contracts/SPXW261127C07350000",
+            get(async || Json(dated_contract("SPXW", "2026-11-27"))),
+        )
+        .route(
+            "/v2/calendar",
+            get(move |Query(params): Query<BTreeMap<String, String>>| {
+                tx.send(params).unwrap();
+                async {
+                    Json(json!([
+                        {"date": "2026-11-27", "open": "09:30", "close": "13:00"},
+                        {"date": "2026-12-16", "open": "09:30", "close": "16:00"}
+                    ]))
+                }
+            }),
+        );
+    tokio::spawn(axum::serve(listener, app).into_future());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let client = AlpacaDataClient::new("ALPACA".into(), &config).unwrap();
+    let params = serde_json::from_value(json!({"option_underlying": "SPX"})).unwrap();
+    let start = Some(Timestamp::UNIX_EPOCH);
+    client
+        .request_instruments(RequestInstruments::new(
+            start,
+            None,
+            None,
+            Some(*ALPACA),
+            UUID4::new(),
+            0.into(),
+            Some(params),
+        ))
+        .unwrap();
+    let wait = Duration::from_secs(5);
+    let Some(DataEvent::Response(DataResponse::Instruments(chain))) =
+        timeout(wait, events.recv()).await.unwrap()
+    else {
+        panic!("expected SPX chain");
+    };
+    let early = iso8601_to_unix_nanos("2026-11-27T18:00:00Z").unwrap();
+    let pm = iso8601_to_unix_nanos("2026-12-16T21:00:00Z").unwrap();
+    let am = iso8601_to_unix_nanos("2027-01-15T14:30:00Z").unwrap();
+    assert_eq!(chain.data.len(), 3);
+    assert_eq!(chain.data[0].expiration_ns(), Some(early));
+    assert_eq!(chain.data[1].expiration_ns(), Some(pm));
+    assert_eq!(chain.data[2].expiration_ns(), Some(am));
+
+    client
+        .request_instrument(RequestInstrument::new(
+            InstrumentId::from("SPXW261127C07350000.ALPACA"),
+            start,
+            None,
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        ))
+        .unwrap();
+    let Some(DataEvent::Response(DataResponse::Instrument(single))) =
+        timeout(wait, events.recv()).await.unwrap()
+    else {
+        panic!("expected SPXW contract");
+    };
+    assert_eq!(single.data.expiration_ns(), Some(early));
+    let query = calendars.try_recv().unwrap();
+    assert_eq!(query["start"], "2026-11-27");
+    assert_eq!(query["end"], "2026-12-16");
+    assert!(calendars.try_recv().is_err());
 }
 
 #[rstest]

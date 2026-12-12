@@ -15,15 +15,20 @@
 
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     sync::Arc,
 };
 
-use jiff::Timestamp;
+use anyhow::Context;
+use jiff::{
+    Timestamp,
+    civil::{Date, Time},
+};
 use nautilus_core::string::secret::{REDACTED, SecretString};
 use nautilus_network::http::{HttpClient, HttpRedirectPolicy, HttpResponse, Method};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::sync::Mutex;
 use url::Url;
 
 use crate::{
@@ -94,6 +99,7 @@ pub(crate) struct AlpacaHttpClient {
     client: HttpClient,
     base_url: String,
     credentials: Arc<AlpacaCredentials>,
+    market_closes: Arc<Mutex<BTreeMap<Date, Time>>>,
 }
 
 impl fmt::Debug for AlpacaHttpClient {
@@ -158,11 +164,48 @@ impl AlpacaHttpClient {
             client,
             base_url: base_url.as_str().trim_end_matches('/').to_owned(),
             credentials: Arc::new(credentials.clone()),
+            market_closes: Arc::default(),
         })
     }
 
     pub(crate) fn credentials(&self) -> &AlpacaCredentials {
         &self.credentials
+    }
+
+    /// Loads the missing range once, including for concurrent lookups of spread legs.
+    pub(crate) async fn market_closes(
+        &self,
+        dates: BTreeSet<Date>,
+    ) -> anyhow::Result<BTreeMap<Date, Time>> {
+        #[derive(Deserialize)]
+        struct TradingDay {
+            date: Date,
+            close: Time,
+        }
+
+        if dates.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+
+        let mut closes = self.market_closes.lock().await;
+        let mut missing = dates
+            .iter()
+            .copied()
+            .filter(|date| !closes.contains_key(date));
+        if let Some(start) = missing.next() {
+            let end = missing.next_back().unwrap_or(start);
+            let days: Vec<TradingDay> = self
+                .get("/v2/calendar", &[("start", start), ("end", end)])
+                .await
+                .with_context(|| {
+                    format!("Loading Alpaca trading calendar from {start} to {end}")
+                })?;
+            closes.extend(days.into_iter().map(|day| (day.date, day.close)));
+        }
+        Ok(dates
+            .into_iter()
+            .filter_map(|date| closes.get(&date).map(|&close| (date, close)))
+            .collect())
     }
 
     pub(crate) async fn get<T: DeserializeOwned, Q: Serialize>(
