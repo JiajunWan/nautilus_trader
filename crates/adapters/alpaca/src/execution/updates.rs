@@ -63,8 +63,12 @@ impl TradeUpdate {
         matches!(self.event.as_str(), "fill" | "partial_fill")
     }
 
+    fn is_cancel_or_expiry(&self) -> bool {
+        matches!(self.event.as_str(), "canceled" | "expired")
+    }
+
     pub(super) fn carries_fill_evidence(&self) -> bool {
-        self.is_fill() || matches!(self.event.as_str(), "canceled" | "expired")
+        self.is_fill() || self.is_cancel_or_expiry()
     }
 
     pub(super) fn affects_account(&self) -> bool {
@@ -1140,9 +1144,9 @@ impl OrderState {
             return Ok(false);
         }
         let needs_fills = self.handle_update(update, emitter)?;
-        if !needs_fills {
-            self.observe_cancel(&update.order)?;
-        }
+
+        // A broker close ends a waiting cancel even while its fills are outstanding
+        self.observe_cancel(&update.order)?;
         Ok(needs_fills)
     }
 
@@ -1252,17 +1256,23 @@ impl OrderState {
             return Ok(false);
         }
 
-        if (tracked.active_venue_id.is_none()
+        let recoverable = update.order.supports_fill_recovery() && can_compact(&tracked.order);
+        let awaiting_acceptance = tracked.active_venue_id.is_none()
             || matches!(
                 tracked.status,
                 OrderStatus::Initialized | OrderStatus::Submitted
-            ))
-            && matches!(
-                update.event.as_str(),
-                "new" | "accepted" | "fill" | "partial_fill"
-            )
-        {
-            tracked.accept(venue_id, ts_event, emitter);
+            );
+        let confirms_acceptance = matches!(update.event.as_str(), "new" | "accepted")
+            || update.is_fill()
+            || (recoverable && update.is_cancel_or_expiry());
+        if awaiting_acceptance && confirms_acceptance {
+            // The closing timestamp can be later than the executions we still need to recover
+            let ts_accepted = if update.is_cancel_or_expiry() {
+                update.order.accepted_time()?
+            } else {
+                ts_event
+            };
+            tracked.accept(venue_id, ts_accepted, emitter);
             tracked.set_venue_id(venue_id, &mut self.active);
         }
 
@@ -1283,13 +1293,10 @@ impl OrderState {
             );
             tracked.set_status(OrderStatus::PartiallyFilled, &mut self.active);
         }
-        if matches!(update.event.as_str(), "fill" | "canceled" | "expired")
+        if (update.event == "fill" || update.is_cancel_or_expiry())
             && tracked.filled_qty < update.order.filled_qty
         {
-            if tracked.active_venue_id == Some(venue_id)
-                && update.order.supports_fill_recovery()
-                && can_compact(&tracked.order)
-            {
+            if recoverable && tracked.active_venue_id == Some(venue_id) {
                 return Ok(true);
             }
             if update.order.replaces.is_some() {

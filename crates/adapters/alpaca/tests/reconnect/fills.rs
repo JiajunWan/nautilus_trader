@@ -654,13 +654,20 @@ fn apply_recovered_fill(order: &mut OrderAny, report: &FillReport) {
 #[case::short_final_fill("fill", "rest")]
 #[case::late_fill_after_timeout("canceled", "timeout")]
 #[tokio::test]
-async fn live_terminal_waits_for_real_executions(#[case] event: &str, #[case] source: &str) {
-    tokio::time::timeout(Duration::from_secs(45), live_terminal(event, source))
-        .await
-        .expect("live fill recovery stalled");
+async fn live_terminal_waits_for_real_executions(
+    #[case] event: &str,
+    #[case] source: &str,
+    #[values(OrderStatus::Submitted, OrderStatus::Accepted)] initial: OrderStatus,
+) {
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        live_terminal(event, source, initial),
+    )
+    .await
+    .expect("live fill recovery stalled");
 }
 
-async fn live_terminal(event: &str, source: &str) {
+async fn live_terminal(event: &str, source: &str, initial: OrderStatus) {
     use nautilus_model::events::OrderEventType;
 
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -724,13 +731,15 @@ async fn live_terminal(event: &str, source: &str) {
     cached
         .apply(TestOrderEventStubs::submitted(&cached, config.account_id))
         .unwrap();
-    cached
-        .apply(TestOrderEventStubs::accepted(
-            &cached,
-            config.account_id,
-            VENUE.into(),
-        ))
-        .unwrap();
+    if initial == OrderStatus::Accepted {
+        cached
+            .apply(TestOrderEventStubs::accepted(
+                &cached,
+                config.account_id,
+                VENUE.into(),
+            ))
+            .unwrap();
+    }
     cache
         .borrow_mut()
         .add_order(cached, None, Some(client_id), false)
@@ -750,6 +759,7 @@ async fn live_terminal(event: &str, source: &str) {
         row["qty"] = json!("4");
         row["status"] = json!(status);
         row["filled_qty"] = json!(cumulative);
+        row["submitted_at"] = json!(first.to_rfc3339());
         row["updated_at"] = json!(time.to_rfc3339());
         Message::text(
             json!({"stream":"trade_updates","data":{"event":event,"order":row,
@@ -793,6 +803,17 @@ async fn live_terminal(event: &str, source: &str) {
             .reconcile_execution_report(&report),
         other => panic!("Unexpected order event {other:?}"),
     };
+    let mut sequence = Vec::new();
+    if initial == OrderStatus::Submitted {
+        let accepted = next_order_event(&mut events).await;
+        let expected_time = if short { last } else { first };
+        assert!(
+            matches!(&accepted, ExecutionEvent::Order(OrderEventAny::Accepted(e))
+            if e.venue_order_id.as_str() == VENUE && e.ts_event == expected_time)
+        );
+        apply(accepted);
+        sequence.push(OrderEventType::Accepted);
+    }
     if short {
         apply(next_order_event(&mut events).await);
         let cache = cache.borrow();
@@ -874,6 +895,10 @@ async fn live_terminal(event: &str, source: &str) {
             OrderEventAny::Canceled(_) | OrderEventAny::Expired(_) | OrderEventAny::Filled(_)
         ));
     }
+    socket
+        .send(frame("new", "new", "0", "0", "0", first))
+        .await
+        .unwrap();
     socket.send(closing).await.unwrap();
     if source != "zero" {
         socket.send(real).await.unwrap();
@@ -881,7 +906,6 @@ async fn live_terminal(event: &str, source: &str) {
     stream_update(&mut socket, "REPLAY-BARRIER", false).await;
     assert!(matches!(next_order_event(&mut events).await,
         ExecutionEvent::Report(ExecutionReport::Order(r)) if r.venue_order_id.as_str()=="REPLAY-BARRIER"));
-    let mut sequence = Vec::new();
     if short {
         sequence.push(OrderEventType::Filled);
     }

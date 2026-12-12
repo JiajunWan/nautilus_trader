@@ -38,6 +38,7 @@ mod rejections;
 #[case::submit_ws("submit-ws", Some("ORIGINAL"))]
 #[case::submit_batch("submit-batch", Some("ORIGINAL"))]
 #[case::submit_filled("submit-filled", None)]
+#[case::submit_canceled_before_fill("submit-canceled-before-fill", None)]
 #[case::replace_ws("replace-ws", Some("SUCCESSOR"))]
 #[case::replace_refused("replace-refused", Some("ORIGINAL"))]
 #[case::replace_rest_then_stream_rejection("replace-rest-first", Some("SUCCESSOR"))]
@@ -136,6 +137,10 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
     let queries_by_id = queries.clone();
     let app = Router::new()
         .route(
+            "/v2/account/activities/FILL",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
             "/v2/account",
             get(|| async {
                 Json(json!({"account_number": "TEST", "currency": "USD", "cash": "10000"}))
@@ -197,13 +202,18 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
     let client_id = ClientId::from("ALPACA");
     let instrument = InstrumentId::from("SPY.ALPACA");
     let id = ClientOrderId::from("LOCAL");
+    let quantity = if scenario == "submit-canceled-before-fill" {
+        2
+    } else {
+        1
+    };
     let local = OrderTestBuilder::new(OrderType::Limit)
         .trader_id(trader)
         .instrument_id(instrument)
         .client_order_id(id)
         .time_in_force(TimeInForce::Day)
         .side(OrderSide::Buy)
-        .quantity(Quantity::from(1))
+        .quantity(Quantity::from(quantity))
         .price(Price::from("500.00"))
         .build();
     let strategy = local.strategy_id();
@@ -223,6 +233,7 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
     let submit_reply = post.recv().await.unwrap();
 
     let mut original = order("ORIGINAL", false);
+    original["qty"] = json!(quantity.to_string());
     original["client_order_id"] = json!(id.as_str());
     original["type"] = json!("limit");
     original["limit_price"] = json!("500.00");
@@ -570,6 +581,21 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
                     events.recv().await,
                     Some(ExecutionEvent::Order(OrderEventAny::Filled(_)))
                 ));
+                submit_reply.send(original).unwrap();
+            }
+            "submit-canceled-before-fill" => {
+                let mut row = original.clone();
+                row["status"] = json!("pending_new");
+                update(&mut socket, "pending_new", &row).await;
+                row["status"] = json!("canceled");
+                row["filled_qty"] = json!("1");
+                update(&mut socket, "canceled", &row).await;
+                assert!(matches!(
+                    events.recv().await,
+                    Some(ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+                ));
+
+                // The delayed POST must not release a DELETE while the fill is missing
                 submit_reply.send(original).unwrap();
             }
             _ => unreachable!(),
