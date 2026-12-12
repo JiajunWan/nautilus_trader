@@ -817,9 +817,16 @@ impl OrderState {
             OrderStatus::Initialized | OrderStatus::Submitted
         ) && matches!(
             status,
-            OrderStatus::Accepted | OrderStatus::PendingCancel | OrderStatus::Filled
+            OrderStatus::Accepted
+                | OrderStatus::PendingCancel
+                | OrderStatus::Filled
+                | OrderStatus::Expired
         ) {
-            let ts_accepted = stream_time.map_or_else(|| snapshot.accepted_time(), Ok)?;
+            // An expiry can be the first confirmation, but its timestamp is the close time
+            let ts_accepted = match stream_time {
+                Some(ts) if status != OrderStatus::Expired => ts,
+                _ => snapshot.accepted_time()?,
+            };
             tracked.accept(venue_id, ts_accepted, emitter);
         }
         let order = &tracked.order;

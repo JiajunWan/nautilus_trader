@@ -34,11 +34,11 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 use rstest::rstest;
-use tokio::time::timeout;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     sync::oneshot,
+    time::timeout,
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use ustr::Ustr;
@@ -544,6 +544,87 @@ async fn acknowledge(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net:
         .unwrap();
 }
 
+fn combo_emitter() -> (
+    ExecutionEventEmitter,
+    mpsc::UnboundedReceiver<ExecutionEvent>,
+) {
+    let (tx, events) = mpsc::unbounded_channel();
+    let mut emitter = ExecutionEventEmitter::new(
+        get_atomic_clock_realtime(),
+        TraderId::from("TEST-001"),
+        AccountId::from("ALPACA-001"),
+        AccountType::Margin,
+        Some(Currency::USD()),
+    );
+    emitter.set_sender(tx);
+    (emitter, events)
+}
+
+#[rstest]
+#[case::expiry_first("pending_new", "expired", OrderStatus::Expired, Some(SUBMITTED))]
+#[case::expired_in_post("expired", "expired", OrderStatus::Expired, Some(TS))]
+#[case::already_accepted("new", "expired", OrderStatus::Expired, Some(TS))]
+#[case::rejected("pending_new", "rejected", OrderStatus::Rejected, None)]
+fn combo_parent_closes_once(
+    #[case] initial: &str,
+    #[case] terminal: &str,
+    #[case] expected: OrderStatus,
+    #[case] accepted_at: Option<&str>,
+) {
+    let name = "COMBO-OPEN";
+    let mut post: BrokerOrder =
+        serde_json::from_value(response(name, initial, INDEX_LEGS)).unwrap();
+    post.updated_at = Some(UPDATED.into());
+    let (emitter, mut events) = combo_emitter();
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(post.spread_ids().unwrap().0)
+        .client_order_id(post.client_id().unwrap())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .price(Price::from("1.95"))
+        .time_in_force(TimeInForce::Day)
+        .submit(true)
+        .build();
+    let mut state = OrderState::default();
+    state.register(&order);
+    assert_eq!(order.status(), OrderStatus::Submitted);
+    state.handle_combo(&post, &emitter, None).unwrap();
+    assert_eq!(events.is_empty(), initial == "pending_new");
+    assert_eq!(state.active_orders().is_empty(), initial == "expired");
+
+    for event in [terminal, "new", "accepted", terminal] {
+        let mut row = response(name, event, INDEX_LEGS);
+        row["submitted_at"] = json!(SUBMITTED);
+        let update = serde_json::from_value(json!({
+            "event": event, "order": row, "timestamp": UPDATED,
+        }))
+        .unwrap();
+        state.handle(&update, &emitter).unwrap();
+    }
+
+    let mut next_event = || {
+        let ExecutionEvent::Order(event) = events.try_recv().unwrap() else {
+            panic!("Expected a combo parent event");
+        };
+        assert_eq!(event.client_order_id(), post.client_id().unwrap());
+        event
+    };
+    if let Some(ts) = accepted_at {
+        order.apply(next_event()).unwrap();
+        assert_eq!(order.status(), OrderStatus::Accepted);
+        assert_eq!(order.ts_accepted(), Some(reports::timestamp(ts).unwrap()));
+        assert_eq!(order.venue_order_id(), Some(post.venue_id().unwrap()));
+    }
+    order.apply(next_event()).unwrap();
+    assert_eq!(order.status(), expected);
+    assert_eq!(
+        order.ts_closed(),
+        Some(reports::timestamp(UPDATED).unwrap())
+    );
+    assert!(events.is_empty());
+    assert!(state.active_orders().is_empty());
+}
+
 async fn order_event(events: &mut mpsc::UnboundedReceiver<ExecutionEvent>) -> OrderEventAny {
     timeout(Duration::from_secs(5), async {
         loop {
@@ -927,15 +1008,7 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
         .base_url_http(rest_url)
         .build();
     let http = AlpacaHttpClient::for_execution(&config).unwrap();
-    let (tx, mut events) = mpsc::unbounded_channel();
-    let mut emitter = ExecutionEventEmitter::new(
-        get_atomic_clock_realtime(),
-        TraderId::from("TEST-001"),
-        AccountId::from("ALPACA-001"),
-        AccountType::Margin,
-        Some(Currency::USD()),
-    );
-    emitter.set_sender(tx);
+    let (emitter, mut events) = combo_emitter();
     let leg_ids = [LONG, SHORT].map(|symbol| crate::provider::instrument_id(symbol).unwrap());
     let spread = new_generic_spread_id(&[(leg_ids[0], 1), (leg_ids[1], -1)]).unwrap();
     let order = OrderTestBuilder::new(OrderType::Limit)

@@ -375,6 +375,11 @@ order closes immediately. Otherwise, the client recovers any missing executions
 before delivering the terminal event. A later `pending_new` snapshot for the same
 broker ID preserves the earlier acceptance.
 
+If a tracked multi-leg parent expires before the client sees an acknowledgement,
+the client emits `OrderAccepted` once using `submitted_at` (or `created_at`),
+then `OrderExpired` at the expiry event time. Late acknowledgements and repeated
+expiries emit no further order events. A rejection alone emits only `OrderRejected`.
+
 After confirmation, a delayed REST snapshot of the previous ID cannot change
 the working order or its command target. Fills on a previous ID retain that
 ID and reconcile against the same strategy order.
