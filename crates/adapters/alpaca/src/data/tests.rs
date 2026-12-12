@@ -743,6 +743,114 @@ async fn historical_quotes_skip_withdrawals_before_the_global_limit() {
 }
 
 #[rstest]
+#[case::stock("SPY")]
+#[case::option("SPY261127C00690000")]
+#[tokio::test]
+async fn historical_bar_windows_match_a_single_request(#[case] symbol: &str) {
+    let (mut cfg, mut requests, mut events) = fixture().await;
+    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
+    let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    let bar_type = nautilus_model::data::BarType::from(
+        format!("{symbol}.ALPACA-1-MINUTE-LAST-EXTERNAL").as_str(),
+    );
+    let open: Timestamp = "2026-11-25T09:30:00-05:00".parse().unwrap();
+    let first = open + jiff::SignedDuration::from_mins(1);
+    let last = open + jiff::SignedDuration::from_mins(2);
+    let mut fetch = async |start: Timestamp, end: Timestamp| {
+        client
+            .request_bars(RequestBars::new(
+                bar_type,
+                Some(start),
+                Some(end),
+                None,
+                None,
+                UUID4::new(),
+                0.into(),
+                None,
+            ))
+            .unwrap();
+        let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        let query: std::collections::HashMap<_, _> =
+            url::form_urlencoded::parse(uri.query().unwrap().as_bytes()).collect();
+        let from = query["start"].parse::<Timestamp>().unwrap();
+        let to = query["end"].parse::<Timestamp>().unwrap();
+        let rows: Vec<_> = [open, first, last]
+            .into_iter()
+            .filter(|time| (from..=to).contains(time))
+            .map(|time| json!({"t":time.to_string(),"o":1,"h":1,"l":1,"c":1,"v":1}))
+            .collect();
+        let body = match uri.path() {
+            "/v2/stocks/SPY/bars" => json!({"bars": rows}),
+            "/v1beta1/options/bars" => json!({"bars": {(symbol): rows}}),
+            path => panic!("unexpected path {path}"),
+        };
+        reply.send((StatusCode::OK, Json(body))).unwrap();
+        let Some(DataEvent::Response(mut response)) = timeout(WAIT, events.recv()).await.unwrap()
+        else {
+            panic!("expected historical bars");
+        };
+        let count = response.record_count();
+        response.trim_to_bounds();
+        assert_eq!(response.record_count(), count);
+        let DataResponse::Bars(response) = response else {
+            panic!("expected historical bars");
+        };
+        assert_eq!(response.start, Some(start.into()));
+        assert_eq!(response.end, Some(end.into()));
+        response.data.to_vec()
+    };
+
+    let whole = fetch(first, last).await;
+    let mut parts = fetch(first, first).await;
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].ts_event, UnixNanos::from(open));
+    assert_eq!(parts[0].ts_init, UnixNanos::from(first));
+    parts.extend(fetch(first + jiff::SignedDuration::from_nanos(1), last).await);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[1].ts_init, UnixNanos::from(last));
+    assert_eq!(parts, whole);
+}
+
+#[tokio::test]
+async fn historical_bars_clip_each_page_before_counting_the_limit() {
+    let (mut cfg, mut requests, mut events) = fixture().await;
+    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
+    let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    let bar_type = nautilus_model::data::BarType::from("SPY.ALPACA-1-MINUTE-LAST-EXTERNAL");
+    let start = "2026-11-25T14:31:00.000000001Z".parse().unwrap();
+    let end = "2026-11-25T14:32:00Z".parse().unwrap();
+    client
+        .request_bars(RequestBars::new(
+            bar_type,
+            Some(start),
+            Some(end),
+            NonZeroUsize::new(1),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        ))
+        .unwrap();
+
+    let bar = |time| json!({"t":time,"o":1,"h":1,"l":1,"c":1,"v":1});
+    let (_, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let early = json!({"bars":[bar("2026-11-25T14:30:00Z")],"next_page_token":"next"});
+    reply.send((StatusCode::OK, Json(early))).unwrap();
+    let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert!(uri.query().unwrap().contains("page_token=next"));
+    let body = json!({"bars":[bar("2026-11-25T14:31:00Z")],"next_page_token":"unused"});
+    reply.send((StatusCode::OK, Json(body))).unwrap();
+    let Some(DataEvent::Response(DataResponse::Bars(response))) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("expected historical bars");
+    };
+    assert_eq!(response.data.len(), 1);
+    assert_eq!(response.data[0].ts_init, UnixNanos::from(end));
+    assert!(requests.try_recv().is_err());
+}
+
+#[rstest]
 #[case::dual_source(None)]
 #[case::explicit_boats(Some("boats"))]
 #[tokio::test]
@@ -758,8 +866,8 @@ async fn historical_stock_bars_select_feeds_before_counting_the_limit(
     client
         .request_bars(RequestBars::new(
             bar_type,
-            None,
-            None,
+            Some("2026-12-06T21:00:00-05:00".parse().unwrap()),
+            Some("2026-12-06T21:01:00-05:00".parse().unwrap()),
             NonZeroUsize::new(2),
             None,
             UUID4::new(),
@@ -776,6 +884,8 @@ async fn historical_stock_bars_select_feeds_before_counting_the_limit(
         assert_eq!(uri.path(), "/v2/stocks/SPY/bars");
         let query: std::collections::HashMap<_, _> =
             url::form_urlencoded::parse(uri.query().unwrap().as_bytes()).collect();
+        assert_eq!(query["start"], "2026-12-07T01:59:00Z");
+        assert_eq!(query["end"], "2026-12-07T02:01:00Z");
         let expected_limit = if query.contains_key("page_token") {
             "10000"
         } else {

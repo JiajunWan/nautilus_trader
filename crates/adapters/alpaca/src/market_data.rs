@@ -22,13 +22,16 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use jiff::{civil, tz::TimeZone};
+use jiff::{Span, Timestamp, civil, tz::TimeZone};
 use nautilus_core::{
     UnixNanos,
     datetime::{get_timezone, iso8601_to_unix_nanos},
 };
 use nautilus_model::{
-    data::{Bar, BarType, InstrumentStatus, QuoteTick, TradeTick, bar::get_bar_interval_ns},
+    data::{
+        Bar, BarType, InstrumentStatus, QuoteTick, TradeTick,
+        bar::{get_bar_interval, get_bar_interval_ns},
+    },
     enums::{AggressorSide, BarAggregation, MarketStatusAction, PriceType},
     identifiers::{InstrumentId, TradeId},
     types::{Price, Quantity},
@@ -404,18 +407,39 @@ impl StockBar {
     }
 }
 
-// Alpaca historical bars are timestamped at the start of their window.
-fn historical_bar_close(start: UnixNanos, bar_type: BarType) -> anyhow::Result<UnixNanos> {
+fn calendar_interval(bar_type: BarType) -> Option<Span> {
     let spec = bar_type.spec();
-    let step = i64::try_from(spec.step.get())?;
-    let span = match spec.aggregation {
-        BarAggregation::Day => jiff::Span::new().days(step),
-        BarAggregation::Week => jiff::Span::new().weeks(step),
-        BarAggregation::Month => jiff::Span::new().months(step),
-        _ => return Ok(start + get_bar_interval_ns(&bar_type)),
-    };
-    let start = jiff::Timestamp::from(start).in_tz("America/New_York")?;
-    Ok(start.checked_add(span)?.timestamp().into())
+    let step = spec.step.get() as i64;
+    match spec.aggregation {
+        BarAggregation::Day => Some(Span::new().days(step)),
+        BarAggregation::Week => Some(Span::new().weeks(step)),
+        BarAggregation::Month => Some(Span::new().months(step)),
+        _ => None,
+    }
+}
+
+// Alpaca selects bars by open, while Nautilus requests their close (ts_init).
+pub(crate) fn historical_bar_open(
+    close: Timestamp,
+    bar_type: BarType,
+) -> anyhow::Result<Timestamp> {
+    match calendar_interval(bar_type) {
+        Some(span) => Ok(close
+            .to_zoned(NEW_YORK.clone())
+            .checked_sub(span)?
+            .timestamp()),
+        None => Ok(close.checked_sub(get_bar_interval(&bar_type))?),
+    }
+}
+
+fn historical_bar_close(start: UnixNanos, bar_type: BarType) -> anyhow::Result<UnixNanos> {
+    match calendar_interval(bar_type) {
+        Some(span) => {
+            let start = Timestamp::from(start).to_zoned(NEW_YORK.clone());
+            Ok(start.checked_add(span)?.timestamp().into())
+        }
+        None => Ok(start + get_bar_interval_ns(&bar_type)),
+    }
 }
 
 pub(crate) fn timeframe(bar_type: BarType) -> anyhow::Result<String> {
@@ -480,13 +504,14 @@ pub(crate) struct HistoryRequest {
     pub(crate) feeds: Vec<&'static str>,
 }
 
-pub(crate) async fn historical<T: DeserializeOwned>(
+pub(crate) async fn historical<W: DeserializeOwned, T>(
     http: &AlpacaHttpClient,
     id: InstrumentId,
     kind: HistoryKind,
     spec: &HistoryRequest,
     feed: &'static str,
-    event_time: impl Fn(&T) -> anyhow::Result<UnixNanos>,
+    event_time: impl Fn(&W) -> anyhow::Result<UnixNanos>,
+    parse: impl Fn(W) -> anyhow::Result<Option<T>>,
 ) -> anyhow::Result<Vec<T>> {
     let sip_with_overnight = spec.feeds.contains(&"sip") && spec.feeds.contains(&"boats");
     let route = StockFeedRoute::for_feed(feed, sip_with_overnight);
@@ -500,30 +525,24 @@ pub(crate) async fn historical<T: DeserializeOwned>(
         spec,
         &path,
         &[("feed", feed)],
-        |rows: Vec<T>| {
-            if route == StockFeedRoute::All {
-                return Ok((rows, false));
-            }
-
-            let count = rows.len();
-            let mut selected = Vec::with_capacity(count);
-            for row in rows {
-                if route.accepts(event_time(&row)?) {
-                    selected.push(row);
+        |rows: Vec<W>| {
+            rows.into_iter().map(|row| {
+                if route != StockFeedRoute::All && !route.accepts(event_time(&row)?) {
+                    return Ok(None);
                 }
-            }
-            let filtered = selected.len() != count;
-            Ok((selected, filtered))
+                parse(row)
+            })
         },
     )
     .await
 }
 
-pub(crate) async fn option_history<T: DeserializeOwned>(
+pub(crate) async fn option_history<W: DeserializeOwned, T>(
     http: &AlpacaHttpClient,
     id: InstrumentId,
     kind: HistoryKind,
     spec: &HistoryRequest,
+    parse: impl Fn(W) -> anyhow::Result<Option<T>>,
 ) -> anyhow::Result<Vec<T>> {
     let path = format!("/v1beta1/options/{}", kind.path());
     let symbol = id.symbol.as_str();
@@ -534,20 +553,28 @@ pub(crate) async fn option_history<T: DeserializeOwned>(
         spec,
         &path,
         &[("symbols", symbol)],
-        |mut rows: BTreeMap<String, Vec<T>>| Ok((rows.remove(symbol).unwrap_or_default(), false)),
+        |mut rows: BTreeMap<String, Vec<W>>| {
+            rows.remove(symbol)
+                .unwrap_or_default()
+                .into_iter()
+                .map(&parse)
+        },
     )
     .await
 }
 
-async fn history_pages<T, Page: DeserializeOwned>(
+async fn history_pages<T, Page: DeserializeOwned, Rows>(
     http: &AlpacaHttpClient,
     id: InstrumentId,
     kind: HistoryKind,
     spec: &HistoryRequest,
     path: &str,
     selectors: &[(&str, &str)],
-    rows_for_symbol: impl Fn(Page) -> anyhow::Result<(Vec<T>, bool)>,
-) -> anyhow::Result<Vec<T>> {
+    rows_for_symbol: impl Fn(Page) -> Rows,
+) -> anyhow::Result<Vec<T>>
+where
+    Rows: IntoIterator<Item = anyhow::Result<Option<T>>>,
+{
     let mut data = Vec::new();
     let mut token: Option<String> = None;
     let mut seen = PageTokens::default();
@@ -559,7 +586,7 @@ async fn history_pages<T, Page: DeserializeOwned>(
             break;
         }
 
-        // Read full pages after a feed mismatch to avoid small requests across inactive hours.
+        // Read full pages after filtering rows to avoid small requests across inactive hours.
         let limit = if filtered {
             MAX_PAGE
         } else {
@@ -588,9 +615,16 @@ async fn history_pages<T, Page: DeserializeOwned>(
             .with_context(|| format!("Fetching Alpaca history for {id} at {path}"))?;
         let (rows, next_token) = kind.rows(page);
         if let Some(rows) = rows {
-            let (selected, dropped) = rows_for_symbol(rows)?;
-            filtered |= dropped;
-            data.extend(selected.into_iter().take(remaining));
+            for row in rows_for_symbol(rows) {
+                let Some(value) = row? else {
+                    filtered = true;
+                    continue;
+                };
+                data.push(value);
+                if spec.limit == Some(data.len()) {
+                    return Ok(data);
+                }
+            }
         }
         let Some(next_token) = next_token else {
             break;
@@ -705,7 +739,27 @@ mod tests {
         "2026-03-08T05:00:00Z",
         "2026-03-09T04:00:00Z"
     )]
-    fn historical_bar_init_is_at_the_end_of_its_window(
+    #[case::fall_back(
+        "SPY.ALPACA-1-DAY-LAST-EXTERNAL",
+        "2026-11-01T04:00:00Z",
+        "2026-11-02T05:00:00Z"
+    )]
+    #[case::week(
+        "SPY.ALPACA-1-WEEK-LAST-EXTERNAL",
+        "2026-03-02T05:00:00Z",
+        "2026-03-09T04:00:00Z"
+    )]
+    #[case::quarter(
+        "SPY.ALPACA-3-MONTH-LAST-EXTERNAL",
+        "2026-10-01T04:00:00Z",
+        "2027-01-01T05:00:00Z"
+    )]
+    #[case::intraday(
+        "SPY.ALPACA-2-HOUR-LAST-EXTERNAL",
+        "2026-03-08T06:00:00Z",
+        "2026-03-08T08:00:00Z"
+    )]
+    fn historical_bar_open_and_close_round_trip(
         #[case] bar_type: &str,
         #[case] start: &str,
         #[case] end: &str,
@@ -714,6 +768,10 @@ mod tests {
         let start = iso8601_to_unix_nanos(start).unwrap();
         let end = iso8601_to_unix_nanos(end).unwrap();
         assert_eq!(historical_bar_close(start, bar_type).unwrap(), end);
+        assert_eq!(
+            historical_bar_open(end.into(), bar_type).unwrap(),
+            Timestamp::from(start)
+        );
     }
 
     #[rstest]

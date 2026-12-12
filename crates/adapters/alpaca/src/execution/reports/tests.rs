@@ -472,13 +472,14 @@ async fn history_checks_only_cursors_needed_to_serve_the_request(#[case] limit: 
         timeframe: None,
         feeds: vec!["sip"],
     };
-    let result = historical::<u8>(
+    let result = historical::<u8, _>(
         &http,
         InstrumentId::from("SPY.ALPACA"),
         HistoryKind::Quotes,
         &spec,
         "sip",
         |_| unreachable!("Single-feed history does not inspect timestamps"),
+        |row| Ok(Some(row)),
     )
     .await;
     if limit.is_some() {

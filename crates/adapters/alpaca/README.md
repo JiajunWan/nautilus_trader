@@ -73,7 +73,12 @@ To query an individual historical source directly, set `params["feed"]` to
 
 External live bars use one-minute LAST aggregation. Historical bars retain the
 Alpaca opening timestamp as `ts_event` and use the bar-window close for
-`ts_init`. Historical quotes and trades use the event timestamp for both fields.
+`ts_init`. Historical equity and option bar requests include both bounds on
+`ts_init`. The adapter starts one period earlier and counts only bars closing
+inside the requested window toward `limit`. Daily, weekly and monthly bars use
+the New York calendar. For example, a request for the 09:31 and 09:32 closes
+of one-minute bars returns the bars that opened at 09:30 and 09:31.
+Historical quotes and trades use the event timestamp for both fields.
 
 Streamed stock and option quotes and historical stock `QuoteTick` responses
 require a positive price and size on both sides. Valid locked quotes are
