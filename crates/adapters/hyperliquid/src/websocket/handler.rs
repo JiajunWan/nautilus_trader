@@ -67,7 +67,7 @@ use super::{
     trades::TradeStreamUses,
 };
 use crate::{
-    common::{consts::HEARTBEAT_INTERVAL, parse::millis_to_nanos},
+    common::{consts::HEARTBEAT_INTERVAL, enums::HyperliquidFillDirection, parse::millis_to_nanos},
     data_types::{
         HyperliquidAllDexsAssetCtxs, HyperliquidAllMids, HyperliquidDexAssetCtx,
         HyperliquidImpactPrices,
@@ -247,10 +247,11 @@ pub(super) struct FeedHandler {
     signal: Arc<AtomicBool>,
     client: Option<WebSocketClient>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
-    raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
     cmd_closed: bool,
     raw_closed: bool,
-    out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
+    reconnect_epoch: Option<u64>,
+    out_tx: tokio::sync::mpsc::UnboundedSender<(NautilusWsMessage, Option<u64>)>,
     account_id: Option<AccountId>,
     subscriptions: SubscriptionState,
     all_mids_data_types: AllMidsDataTypeCache,
@@ -284,8 +285,8 @@ impl FeedHandler {
     pub(super) fn new(
         signal: Arc<AtomicBool>,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
-        raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
-        out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
+        raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
+        out_tx: tokio::sync::mpsc::UnboundedSender<(NautilusWsMessage, Option<u64>)>,
         account_id: Option<AccountId>,
         subscriptions: SubscriptionState,
         cloid_cache: CloidCache,
@@ -305,6 +306,7 @@ impl FeedHandler {
             raw_rx,
             cmd_closed: false,
             raw_closed: false,
+            reconnect_epoch: None,
             out_tx,
             account_id,
             subscriptions,
@@ -332,9 +334,9 @@ impl FeedHandler {
     }
 
     /// Send a message to the output channel.
-    pub(super) fn send(&self, msg: NautilusWsMessage) -> Result<(), String> {
+    pub(super) fn send(&mut self, msg: NautilusWsMessage) -> Result<(), String> {
         self.out_tx
-            .send(msg)
+            .send((msg, self.reconnect_epoch.take()))
             .map_err(|e| format!("Failed to send message: {e}"))
     }
 
@@ -559,7 +561,7 @@ impl FeedHandler {
                 }
 
                 raw_msg = self.raw_rx.recv(), if !self.raw_closed => {
-                    let Some(raw_msg) = raw_msg else {
+                    let Some((epoch, raw_msg)) = raw_msg else {
                         self.raw_closed = true;
                         continue;
                     };
@@ -571,6 +573,7 @@ impl FeedHandler {
                         Message::Text(text) => {
                             if text == RECONNECTED {
                                 self.compact_books.clear();
+                                self.reconnect_epoch = Some(epoch);
                                 log::info!("Received RECONNECTED sentinel");
                                 return Some(NautilusWsMessage::Reconnected);
                             }
@@ -1251,44 +1254,43 @@ impl FeedHandler {
         let mut exec_reports = Vec::new();
 
         for fill in fills {
-            if processed_trade_ids.contains(&fill.tid) {
+            let is_settlement = matches!(fill.dir, HyperliquidFillDirection::Settlement);
+            if !is_settlement && processed_trade_ids.contains(&fill.tid) {
                 log::debug!("Skipping duplicate fill: tid={}", fill.tid);
                 continue;
             }
 
-            let instrument = instruments.get(&fill.coin);
-            if let Some(instrument) = instrument {
-                match parse_ws_fill_report(fill, instrument, account_id, ts_init) {
-                    Ok(mut report) => {
-                        // Mark processed only after successful parse
-                        processed_trade_ids.add(fill.tid);
-
-                        if let Some(cloid) = &fill.cloid {
-                            let cloid_ustr = Ustr::from(cloid.as_str());
-                            let resolved = cloid_cache.lock().get(&cloid_ustr).copied();
-
-                            if let Some(real_client_order_id) = resolved {
-                                log::debug!(
-                                    "Resolved fill cloid {cloid} -> {real_client_order_id}"
-                                );
-                                report.client_order_id = Some(real_client_order_id);
-                            }
-                        }
-                        log::debug!(
-                            "Parsed fill report: venue_order_id={:?}, trade_id={:?}",
-                            report.venue_order_id,
-                            report.trade_id
-                        );
-                        exec_reports.push(ExecutionReport::Fill(report));
-                    }
-                    Err(_) => {
-                        context.log_conversion_error("fill", log::Level::Error);
-                    }
-                }
-            } else {
-                // Not marked as processed so fill is retried if instrument loads later
+            let Some(instrument) = instruments.get(&fill.coin) else {
                 context.log_conversion_error("fill_instrument", log::Level::Warn);
+                continue;
+            };
+
+            let Ok(mut report) = parse_ws_fill_report(fill, instrument, account_id, ts_init) else {
+                context.log_conversion_error("fill", log::Level::Error);
+                continue;
+            };
+
+            // The engine deduplicates settlements after applying them
+            if !is_settlement {
+                processed_trade_ids.add(fill.tid);
+
+                if let Some(cloid) = &fill.cloid
+                    && let Some(client_order_id) = {
+                        let cloid_ustr = Ustr::from(cloid.as_str());
+                        cloid_cache.lock().get(&cloid_ustr).copied()
+                    }
+                {
+                    log::debug!("Resolved fill cloid {cloid} -> {client_order_id}");
+                    report.client_order_id = Some(client_order_id);
+                }
             }
+
+            log::debug!(
+                "Parsed fill report: venue_order_id={:?}, trade_id={:?}",
+                report.venue_order_id,
+                report.trade_id,
+            );
+            exec_reports.push(ExecutionReport::Fill(report));
         }
 
         if exec_reports.is_empty() {
@@ -2190,12 +2192,12 @@ pub(super) mod tests {
 
     use ahash::{AHashMap, AHashSet};
     use log::{Level, LevelFilter, Log, Metadata, Record};
-    use nautilus_common::cache::fifo::FifoCacheMap;
+    use nautilus_common::cache::fifo::{FifoCache, FifoCacheMap};
     use nautilus_core::{AtomicTime, nanos::UnixNanos};
     use nautilus_live::book::snapshot::SnapshotGate;
     use nautilus_model::{
         data::{Bar, BarType, Data},
-        identifiers::{ClientOrderId, InstrumentId, Symbol},
+        identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol},
         instruments::{CryptoPerpetual, Instrument, InstrumentAny},
         types::{Currency, Price, Quantity},
     };
@@ -2219,22 +2221,28 @@ pub(super) mod tests {
             client::{AssetContextDataType, CLOID_CACHE_CAPACITY, CloidCache},
             error::HyperliquidWsError,
             messages::{
-                CandleData, HyperliquidWsMessage, HyperliquidWsRequest, NautilusWsMessage,
-                PerpsAssetCtx, PostRequest, SharedAssetCtx, SpotAssetCtx, SubscriptionRequest,
-                WsActiveAssetCtxData, WsAllDexsAssetCtxsData, WsBookData, WsLevelData,
+                CandleData, ExecutionReport, HyperliquidWsMessage, HyperliquidWsRequest,
+                NautilusWsMessage, PerpsAssetCtx, PostRequest, SharedAssetCtx, SpotAssetCtx,
+                SubscriptionRequest, WsActiveAssetCtxData, WsAllDexsAssetCtxsData, WsBookData,
+                WsFillData, WsLevelData,
             },
             post::PostRouter,
             rate_limits::WebSocketRateLimits,
         },
         AllMidsDataTypeCache, AssetContextCaches, CandleExpiry, CandleStreams, FeedHandler,
-        HandlerCommand, PostSendError, send_post_before_deadline, send_post_with_retry,
-        should_retry_post_send,
+        FrameContext, HandlerCommand, PostSendError, send_post_before_deadline,
+        send_post_with_retry, should_retry_post_send,
     };
     use crate::{
-        common::consts::{
-            HYPERLIQUID_VENUE, HYPERLIQUID_WS_MESSAGES_PER_MINUTE, HYPERLIQUID_WS_SUBSCRIPTIONS_MAX,
+        common::{
+            consts::{
+                HYPERLIQUID_VENUE, HYPERLIQUID_WS_MESSAGES_PER_MINUTE,
+                HYPERLIQUID_WS_SUBSCRIPTIONS_MAX,
+            },
+            enums::{HyperliquidFillDirection, HyperliquidSide},
         },
         data_types::{HyperliquidAllDexsAssetCtxs, HyperliquidOpenInterest},
+        http::parse::{create_instrument_from_def, parse_outcome_instruments},
         websocket::book::BookStreamOptions,
     };
 
@@ -2282,6 +2290,88 @@ pub(super) mod tests {
         }
 
         fn flush(&self) {}
+    }
+
+    #[rstest]
+    #[case::order("Close Long", false)]
+    #[case::settlement("Settlement", true)]
+    fn test_user_fill_redelivery(
+        #[case] direction: HyperliquidFillDirection,
+        #[case] settlement: bool,
+    ) {
+        let meta =
+            serde_json::from_str(include_str!("../../test_data/http_outcome_meta.json")).unwrap();
+        let definitions = parse_outcome_instruments(&meta).unwrap();
+        let instrument = create_instrument_from_def(&definitions[0], UnixNanos::default()).unwrap();
+        let account_id = AccountId::from("HYPERLIQUID-001");
+
+        let fill = WsFillData {
+            coin: Ustr::from("#10"),
+            px: dec!(1),
+            sz: dec!(7),
+            side: HyperliquidSide::Sell,
+            time: 1_700_000_000_000,
+            start_position: dec!(7),
+            dir: direction,
+            closed_pnl: Decimal::ZERO,
+            hash: "0x0".to_string(),
+            oid: 123,
+            crossed: false,
+            fee: Decimal::ZERO,
+            tid: 456,
+            liquidation: None,
+            fee_token: Ustr::from("USDC"),
+            builder_fee: None,
+            cloid: None,
+            twap_id: None,
+        };
+
+        let instruments = AHashMap::from([(fill.coin, instrument)]);
+        let cloid_cache = Arc::new(Mutex::new(FifoCacheMap::new()));
+        let mut processed = FifoCache::new();
+
+        let context = FrameContext {
+            client_id: 0,
+            payload_bytes: 0,
+        };
+
+        let mut dispatch = || {
+            FeedHandler::handle_user_fills(
+                std::slice::from_ref(&fill),
+                context,
+                &instruments,
+                &cloid_cache,
+                account_id,
+                UnixNanos::default(),
+                &mut processed,
+            )
+        };
+
+        let Some(NautilusWsMessage::ExecutionReports(first)) = dispatch() else {
+            panic!("Expected a fill report");
+        };
+
+        let [ExecutionReport::Fill(first)] = first.as_slice() else {
+            panic!("Expected one fill report");
+        };
+
+        assert_eq!(first.is_settlement, settlement);
+
+        let duplicate = dispatch();
+        if settlement {
+            let Some(NautilusWsMessage::ExecutionReports(repeated)) = duplicate else {
+                panic!("Expected the settlement to be redelivered");
+            };
+
+            let [ExecutionReport::Fill(report)] = repeated.as_slice() else {
+                panic!("Expected one settlement report");
+            };
+
+            assert!(report.is_settlement);
+            assert_eq!(report.trade_id, first.trade_id);
+        } else {
+            assert!(duplicate.is_none());
+        }
     }
 
     #[rstest]
@@ -2607,9 +2697,11 @@ pub(super) mod tests {
         let mut revision: serde_json::Value = serde_json::from_str(CANDLE_FRAME).unwrap();
         revision["data"]["c"] = json!("60704.0");
         revision["data"]["v"] = json!("11.456");
-        raw_tx.send(Message::Text(CANDLE_FRAME.into())).unwrap();
         raw_tx
-            .send(Message::Text(revision.to_string().into()))
+            .send((0, Message::Text(CANDLE_FRAME.into())))
+            .unwrap();
+        raw_tx
+            .send((0, Message::Text(revision.to_string().into())))
             .unwrap();
 
         let message = tokio::time::timeout(Duration::from_secs(1), handler.next())
@@ -2626,7 +2718,7 @@ pub(super) mod tests {
         );
 
         for frame in [RECONNECTED, CANDLE_FRAME, RECONNECTED] {
-            raw_tx.send(Message::Text(frame.into())).unwrap();
+            raw_tx.send((0, Message::Text(frame.into()))).unwrap();
         }
 
         for _ in 0..2 {
@@ -2659,7 +2751,7 @@ pub(super) mod tests {
         let mut revision: serde_json::Value = serde_json::from_str(CANDLE_FRAME).unwrap();
         revision["data"]["c"] = json!("60704.0");
         raw_tx
-            .send(Message::Text(revision.to_string().into()))
+            .send((0, Message::Text(revision.to_string().into())))
             .unwrap();
         handler.candle_expiry = Some(CandleExpiry {
             through: deadline,
@@ -2668,7 +2760,7 @@ pub(super) mod tests {
 
         revision["data"]["c"] = json!("60706.0");
         raw_tx
-            .send(Message::Text(revision.to_string().into()))
+            .send((0, Message::Text(revision.to_string().into())))
             .unwrap();
 
         let message = tokio::time::timeout(Duration::from_secs(1), handler.next())
@@ -2700,7 +2792,9 @@ pub(super) mod tests {
             .register(CANDLE_KEY.to_string(), candle_bar_type());
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         handler.raw_rx = raw_rx;
-        raw_tx.send(Message::Text(CANDLE_FRAME.into())).unwrap();
+        raw_tx
+            .send((0, Message::Text(CANDLE_FRAME.into())))
+            .unwrap();
 
         let wake_at = tokio::time::Instant::now() + Duration::from_secs(2);
 
@@ -2910,14 +3004,14 @@ pub(super) mod tests {
 
         handler.prepare_compact_request(&subscribe);
         gate.open();
-        let NautilusWsMessage::CompactBook { output_gate, .. } = rx.recv().await.unwrap() else {
+        let NautilusWsMessage::CompactBook { output_gate, .. } = rx.recv().await.unwrap().0 else {
             panic!("expected compact book");
         };
         assert!(output_gate.lock().is_closed());
         let NautilusWsMessage::BookInvalid {
             output_gate: Some(error_gate),
             ..
-        } = rx.recv().await.unwrap()
+        } = rx.recv().await.unwrap().0
         else {
             panic!("expected compact conversion error");
         };
@@ -3357,7 +3451,9 @@ pub(super) mod tests {
                 "Error parsing WebSocket message: channel={channel}, client_id=937, payload_bytes={}, category={:?}, line={}, column={}",
                 text.len(), e.classify(), e.line(), e.column(),
             ));
-            raw_tx.send(Message::Text(text.to_owned().into())).unwrap();
+            raw_tx
+                .send((0, Message::Text(text.to_owned().into())))
+                .unwrap();
         }
 
         for case in fixtures["conversion"].as_array().unwrap() {
@@ -3368,11 +3464,11 @@ pub(super) mod tests {
                 "Error parsing WebSocket message: class={class}, client_id=937, payload_bytes={}, category=conversion",
                 text.len(),
             ));
-            raw_tx.send(Message::Text(text.into())).unwrap();
+            raw_tx.send((0, Message::Text(text.into()))).unwrap();
         }
 
         raw_tx
-            .send(Message::Text(nautilus_network::RECONNECTED.into()))
+            .send((0, Message::Text(nautilus_network::RECONNECTED.into())))
             .unwrap();
         drop(raw_tx);
         drop(cmd_tx);
@@ -3563,19 +3659,22 @@ pub(super) mod tests {
             1,
         );
         raw_tx
-            .send(Message::Text(
-                json!({
-                    "channel": "subscriptionResponse",
-                    "data": {
-                        "method": "unsubscribe",
-                        "subscription": {
-                            "type": "trades",
-                            "coin": "RELEASED",
+            .send((
+                0,
+                Message::Text(
+                    json!({
+                        "channel": "subscriptionResponse",
+                        "data": {
+                            "method": "unsubscribe",
+                            "subscription": {
+                                "type": "trades",
+                                "coin": "RELEASED",
+                            },
                         },
-                    },
-                })
-                .to_string()
-                .into(),
+                    })
+                    .to_string()
+                    .into(),
+                ),
             ))
             .unwrap();
         drop(raw_tx);

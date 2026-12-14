@@ -895,7 +895,7 @@ async fn submit_before_restart(
     dst::time::timeout(Duration::from_secs(5), async {
         let mut node = build_startup_node(world, None, false);
         let node = &mut node.0;
-        node.start().await.unwrap();
+        Box::pin(node.start()).await.unwrap();
 
         let client_order_id = ClientOrderId::from(UNACKNOWLEDGED_ORDER_ID);
         let order = OrderTestBuilder::new(OrderType::Limit)
@@ -1661,6 +1661,7 @@ fn reconciled_position(
     assert_eq!(positions.len(), 1);
     assert!(observation.orders_open.is_empty());
     let instrument_id = world.instrument().id();
+
     let position_id = if world.oms_type == OmsType::Netting {
         Cache::default()
             .external_netting_position_id(instrument_id, world.account_id())

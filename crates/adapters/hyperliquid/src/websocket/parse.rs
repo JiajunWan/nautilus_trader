@@ -42,8 +42,8 @@ use crate::{
         converters::hyperliquid_time_in_force_to_nautilus,
         enums::{HyperliquidFillDirection, HyperliquidTimeInForce},
         parse::{
-            is_conditional_order_data, make_fill_trade_id, millis_to_nanos,
-            parse_trigger_order_type,
+            is_conditional_order_data, make_fill_report_trade_id, millis_to_nanos,
+            parse_trigger_order_type, validate_settlement_terms,
         },
     },
     data_types::{
@@ -336,12 +336,21 @@ pub fn parse_ws_order_status_report(
         .order
         .tif
         .map_or(TimeInForce::Gtc, hyperliquid_time_in_force_to_nautilus);
-    let order_status = OrderStatus::from(order.status);
+    let venue_status = OrderStatus::from(order.status);
 
     // orig_sz is the original order quantity, sz is the remaining quantity
     let orig_qty = parse_quantity(order.order.orig_sz, instrument, "order.orig_sz")?;
     let remaining_qty = parse_quantity(order.order.sz, instrument, "order.sz")?;
     let filled_qty = orig_qty - orig_qty.min(remaining_qty);
+
+    // The venue marks an order `filled` once it stops executing, with `sz` holding any remainder
+    // it canceled (seen on IOC orders). A filled report would leave that remainder open.
+    let remainder_canceled = venue_status == OrderStatus::Filled && filled_qty < orig_qty;
+    let order_status = if remainder_canceled {
+        OrderStatus::Canceled
+    } else {
+        venue_status
+    };
 
     let price = parse_price(order.order.limit_px, instrument, "order.limitPx")?;
 
@@ -379,6 +388,8 @@ pub fn parse_ws_order_status_report(
 
     if let Some(reason) = order.status.rejection_reason() {
         report = report.with_cancel_reason(reason.to_string());
+    } else if remainder_canceled {
+        report = report.with_cancel_reason("Unfilled remainder canceled".to_string());
     }
 
     report = report.with_price(price);
@@ -393,7 +404,10 @@ pub fn parse_ws_order_status_report(
 
 /// Parses a WebSocket fill message into a [`FillReport`].
 ///
-/// This converts Hyperliquid fill data from WebSocket user events into Nautilus fill reports.
+/// # Errors
+///
+/// Returns an error if the price, quantity, timestamp, or fee is invalid, or a settlement
+/// does not cover the full position at instrument precision.
 pub fn parse_ws_fill_report(
     fill: &WsFillData,
     instrument: &InstrumentAny,
@@ -403,7 +417,9 @@ pub fn parse_ws_fill_report(
     let instrument_id = instrument.id();
 
     let venue_order_id = VenueOrderId::new(fill.oid.to_string());
-    let trade_id = make_fill_trade_id(
+    let is_settlement = matches!(fill.dir, HyperliquidFillDirection::Settlement);
+    let trade_id = make_fill_report_trade_id(
+        is_settlement,
         &fill.hash,
         fill.oid,
         fill.px,
@@ -415,6 +431,10 @@ pub fn parse_ws_fill_report(
     let order_side = OrderSide::from(fill.side);
     let last_qty = parse_quantity(fill.sz, instrument, "fill.sz")?;
     let last_px = parse_price(fill.px, instrument, "fill.px")?;
+    if is_settlement {
+        validate_settlement_terms(fill.px, fill.sz, fill.start_position, last_px, last_qty)?;
+    }
+
     let liquidity_side = if fill.crossed {
         LiquiditySide::Taker
     } else {
@@ -451,10 +471,7 @@ pub fn parse_ws_fill_report(
         );
     }
 
-    // No client order ID available in fill data directly
-    let client_order_id = None;
-
-    Ok(FillReport::new(
+    let mut report = FillReport::new(
         account_id,
         instrument_id,
         venue_order_id,
@@ -464,12 +481,15 @@ pub fn parse_ws_fill_report(
         last_px,
         commission,
         liquidity_side,
-        client_order_id,
+        None, // client_order_id
         None, // venue_position_id
         ts_event,
         ts_init,
         None, // report_id
-    ))
+    );
+
+    report.is_settlement = is_settlement;
+    Ok(report)
 }
 
 /// Parses a WebSocket `ActiveAssetCtx` message into mark price, index price, and funding rate updates.
@@ -796,6 +816,46 @@ mod tests {
 
         assert_eq!(report.order_status, OrderStatus::Rejected);
         assert_eq!(report.cancel_reason.as_deref(), Some(expected_reason));
+    }
+
+    #[rstest]
+    #[case("Ioc", "0.005", OrderStatus::Canceled, "0.010")]
+    #[case("Gtc", "0.005", OrderStatus::Canceled, "0.010")]
+    #[case("Ioc", "0.0", OrderStatus::Filled, "0.015")]
+    #[case("Ioc", "0.0001", OrderStatus::Filled, "0.015")]
+    fn test_parse_ws_order_status_report_filled_with_remainder(
+        #[case] tif: &str,
+        #[case] sz: &str,
+        #[case] expected_status: OrderStatus,
+        #[case] expected_filled: &str,
+    ) {
+        let order_data: WsOrderData = serde_json::from_value(serde_json::json!({
+            "order": {
+                "coin": "BTC", "side": "B", "limitPx": "50000.0", "sz": sz,
+                "oid": 12345, "timestamp": 1_704_470_400_000_u64, "origSz": "0.015",
+                "cloid": "test-ioc-partial", "tif": tif,
+            },
+            "status": "filled",
+            "statusTimestamp": 1_704_470_400_000_u64,
+        }))
+        .unwrap();
+
+        let report = parse_ws_order_status_report(
+            &order_data,
+            &create_test_instrument(),
+            AccountId::new("HYPERLIQUID-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.order_status, expected_status);
+        assert_eq!(report.quantity, Quantity::from("0.015"));
+        assert_eq!(report.filled_qty, Quantity::from(expected_filled));
+        assert_eq!(report.price, Some(Price::from("50000.00")));
+        assert_eq!(
+            report.cancel_reason.as_deref(),
+            (expected_status == OrderStatus::Canceled).then_some("Unfilled remainder canceled")
+        );
     }
 
     #[rstest]

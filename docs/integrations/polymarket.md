@@ -1633,10 +1633,10 @@ restart the node to clear it.
 
 **Quantity and cancellation**:
 
-A hard fault withholds the quantity normalization and FAK remainder cancellation that confirmation would
-authorize, including the fully matched `associate_trades` update. The confirmed venue outcome stays in place,
-and an applied fill keeps its quantity, price, and commission apart from that owed void. A cancellation,
-expiry, or rejection that the venue reports still applies. One inferred from a `MATCHED` underfill does not.
+A hard fault withholds the terminal quantity normalization and FAK remainder cancellation that
+confirmation would authorize. The confirmed venue outcome stays in place, and an applied fill keeps
+its quantity, price, and commission apart from that owed void. A cancellation, expiry, or rejection
+that the venue reports still applies. One inferred from a `MATCHED` underfill does not.
 
 **Settlement records**:
 
@@ -2049,37 +2049,34 @@ predecessor link, so an empty-cache restart loses chain identity. With default r
   `Filled` covers recovered fills only; original size, limit price, time in force, and cancellation
   status stay unknown.
 - **History limits**: A complete window can omit older predecessor fills because recovery follows each
-  live order's own trade references. Synthetic fills can restore exposure, but holdings cannot recover
+  live order's own venue order ID. Synthetic fills can restore exposure, but holdings cannot recover
   missing trade IDs, order terms, or historical commissions.
 
 #### Recovering fills outside the lookback
 
-For a bounded lookback, the adapter recovers unapplied trades referenced by each in-scope open
-order's `associate_trades`:
+1. When an order includes `associate_trades`, the adapter validates those references even if the
+   order reports zero matched shares. It reuses trades in the window, skips references already
+   applied to the cached venue order, and fetches missing references by trade ID without a time filter.
+1. If an open order was created at or before the lookback boundary and its matched quantity remains
+   unaccounted for, the adapter queries older authenticated trades for its market. The query spans
+   the earliest such order's creation time and the lookback boundary. The adapter matches maker and
+   taker legs by venue order ID and validates ownership, instrument, side, and settlement.
 
-- Reuses trades returned within the window and fetches missing references by trade ID without a
-  time filter.
-- Validates the trade ID, order leg, ownership, instrument, and side before admitting a confirmed
-  fill. Duplicate references and overlapping history produce one fill per order leg and trade ID.
-- Skips lookups for references already applied to the cached venue order. Their quantities, trade
-  IDs, and commissions remain in its history and are not appended again. Applied fills returned
-  within the window still pass through position reconciliation.
+Repeated observations contribute one fill per order leg and trade ID. Applied fills returned within
+the window still pass through position reconciliation.
 
-Missing uncached references require serial requests and can exceed the node's `timeout_reconciliation`
-(30 seconds by default), failing startup. Increase the timeout when restoring orders with many
-older references.
+Both recovery steps issue requests in sequence. If they exceed the node's
+`timeout_reconciliation` (30 seconds by default), startup fails. Increase the timeout when
+restoring orders with extensive older history.
 
-Missing unapplied references, contradictory evidence, and request failures fail mass status rather
-than publish incomplete recovery.
-
-References require validation regardless of the matched counter. Before capping a bounded
-open-order report, the adapter rejects a matched quantity below its
-combined confirmed and cached fill evidence, counting each fill once.
+Mass status fails on missing unapplied references, failed trade ID lookups, or contradictory
+evidence. It also fails if confirmed and cached fills exceed an open order's matched quantity.
+If an older market query fails or the fill history remains short, mass status preserves the active
+orders and recovered fills and marks the window [incomplete](#completeness-checks).
 
 Recovery restores a resting BUY or SELL order's older partial fill with the same [trade ID as live
 fills](#trade-id-derivation), execution price, and reconstructed commission before later completion
-adds the remaining quantity. Wallet holdings do not establish which order filled. If the venue
-omits trade references, matched quantity stays capped to confirmed evidence and fills applied in core.
+adds the remaining quantity. Wallet holdings do not establish which order filled.
 
 Session mode uses the same recovery but omits wallet-wide positions. On an empty cache, startup
 restores historical order fills without opening a session position.
@@ -2118,10 +2115,12 @@ preserves their history. The cache's in-session purge methods skip open orders a
 
 A bounded mass status is complete only when:
 
+- Every required older market query succeeds.
 - Every in-scope historical fill maps to an instrument.
 - Every in-window confirmed maker trade has an owned maker order.
 - Every in-scope confirmed trade has an event time.
 - Every fill is backed by an order report or an eligible cached order.
+- Confirmed and cached fills account for every open order's matched quantity.
 
 An eligible cached order must match the fill's account and instrument and carry its venue order ID.
 An earlier ID from an [order modification](#order-modification) counts only if the fill is already
@@ -2343,10 +2342,10 @@ venue commission, when `generate_missing_orders` is enabled.
 
 ### Terminal order handling
 
-Terminal quantity normalization triggers from the `MATCHED` order update for resting maker
-orders, or directly on the confirming taker trade for atomic FOK orders. It emits a reconciliation
-`OrderUpdated` which lowers the order quantity to the cumulative venue fill. It does not emit a
-fill and does not change positions, balances, or commissions.
+[Terminal quantity normalization](#terminal-quantity-normalization) starts from a `MATCHED` order
+update for resting orders, or directly from the confirming taker trade for atomic FOK orders. It
+emits only a reconciliation `OrderUpdated` that lowers the order quantity to the cumulative venue fill.
+Positions, balances, and commissions stay unchanged.
 
 IOC maps to venue FAK. Once a taker trade confirms, every positive difference between the
 submitted share quantity and the cumulative filled quantity is an unfilled remainder which the venue
@@ -2443,23 +2442,24 @@ running recovery already covers the book. Recovery cycles the asset's subscripti
 snapshot arrives.
 
 A single `price_change` payload can contain interleaved updates for several assets. The adapter
-groups book updates by instrument, then splits consecutive updates by hash. Quote processing remains
-in venue payload order.
-Each hash group emits its own [normalized book delta batch](#price-change-bursts).
+groups book updates by asset. A [sequenced group](#market-feed-sequencing) emits at most one delta
+batch. On the legacy feed, the adapter emits one [normalized delta batch](#price-change-bursts) per
+consecutive hash group. Quote processing remains in venue payload order.
 
-Both book output modes reject input older than a retained timestamp mark, except during recovery
-when a snapshot matches the newest withheld update's non-empty hash. The snapshot cannot predate
-the published book. Incremental input advances the mark even while gated; snapshots advance it only
-after validation and acceptance.
+Both book output modes track the latest update's timestamp and the last published book's timestamp.
+Replacement snapshots must be at least as recent as the last publication and any CLOB tick
+confirmation. On the legacy feed, the newest withheld update advances the latest update mark. A
+replacement snapshot can precede that mark if it carries the withheld update's non-empty hash.
+The [sequenced feed](#market-feed-sequencing) has additional recovery rules.
 
-- Recovery subscription cycles retain it.
-- A WebSocket tick change resets it. A book-delta unsubscribe resets it unless the adapter has
-  recorded a WebSocket or CLOB tick change for the instrument.
-- A CLOB-confirmed tick sets it to the later of the CLOB book's venue timestamp and the last
-  publication.
-- Reconnects and disconnects clear the mark except for the publication and tick timestamps retained
-  for instruments with a recorded WebSocket or CLOB tick change. A WebSocket tick change's
-  timestamp applies to snapshots without a tick field until the book is first reseeded.
+- Recovery subscription cycles retain the timestamps and withheld updates' recovery evidence.
+- WebSocket and CLOB tick changes retain sequenced books' cursors, timestamps, and withheld update
+  evidence. A WebSocket tick change clears the timestamps for a legacy book. A CLOB-confirmed tick
+  retains the last publication and establishes a minimum snapshot timestamp from the CLOB book.
+- Book-delta unsubscribe, reconnect, and disconnect clear the timestamps except for the publication
+  and tick timestamps retained for instruments with a recorded WebSocket or CLOB tick change.
+  A WebSocket tick change sets a minimum timestamp for snapshots without a tick field until the
+  book is first reseeded.
 - After a disconnect, a retained book can still reject snapshots older than its last update.
 
 Equal millisecond timestamps do not establish source order.
@@ -2524,16 +2524,16 @@ the current tick-relative venue bound and its size is zero.
 
 #### Book snapshot validation
 
-When a `book` snapshot includes a hash and its full preimage, the adapter reproduces it from the
-exact wire values and level order. It logs and rejects a mismatch before the snapshot can:
+When a `book` snapshot includes a non-empty hash and its full preimage, the adapter reproduces it
+from the exact wire values and level order. It logs and rejects a mismatch before the snapshot can:
 
 - Install the snapshot levels as a new baseline.
 - Emit snapshot-derived deltas or quotes.
 - Resume gated book deltas.
 
 For book-delta subscribers, rejecting a decoded `book` message gates `price_change` deltas. Rejections
-include hash mismatches, invalid timestamps or levels, and snapshots the adapter cannot apply. A
-hash mismatch also drops the comparison book.
+include hash mismatches, invalid timestamps or levels, an `epoch` without `seq`, and snapshots
+the adapter cannot apply. A hash mismatch also drops the comparison book.
 
 - An armed initial or reconnect deadline starts recovery at expiry.
 - After a confirmed recovery resubscribe, rejection fails the attempt before its snapshot deadline.
@@ -2549,7 +2549,7 @@ complete recovery between attempts.
 
 [Polymarket book messages](https://docs.polymarket.com/market-data/realtime-data) can omit hash inputs
 such as `tick_size` and `last_trade_price`. Instrument metadata supplies missing `min_order_size` and
-`neg_risk`. If the hash or any required input remains unavailable, the adapter accepts the snapshot
+`neg_risk`. If the hash is absent or empty, or a required input is unavailable, the adapter accepts the snapshot
 without verification, including after a verified baseline. It does not fill missing mutable inputs
 from earlier snapshots: a mismatch against stale metadata does not prove corrupt depth.
 
@@ -2559,12 +2559,12 @@ remain available.
 
 #### Price change bursts
 
-A match can span `price_change` messages with one timestamp. When the taker leaves a resting remainder,
-it arrives first, followed by one removal per consumed opposite-side level. A `book` event closes the burst.
+On the legacy feed, a match can span `price_change` messages with one timestamp. A resting taker remainder
+arrives first, followed by one removal per consumed opposite-side level. A `book` event closes the burst.
 Each message's `best_bid` and `best_ask` describe the completed match, so intermediate updates can cross
 the book until the consumed levels are removed.
 
-A book delta subscription keeps a local book from its first accepted snapshot. When a
+A book delta subscription keeps a local book from its first accepted snapshot. When a legacy
 `price_change` batch leaves that book crossed, with a bid above an ask, the adapter appends deletes
 for the bids above that asset's `best_bid` and the asks below its `best_ask`. The emitted batch then
 leaves the book uncrossed, and the venue's later removals of those levels delete nothing. Batches
@@ -2573,13 +2573,41 @@ that leave the book uncrossed, including a book locked at one price, pass throug
 A missing `best_bid` or `best_ask` leaves its side unpruned, and an invalid one skips pruning. The
 adapter logs a warning whenever normalization leaves the local book crossed.
 
-Incremental messages omit mutable hash inputs, so both output modes process them without hash
-verification or buffering. Each consecutive hash group emits its normalized deltas with `F_LAST` on
-its final record. Hash changes and empty incremental hashes do not trigger recovery.
+On the legacy feed, each consecutive hash group emits its normalized deltas with `F_LAST` on its
+final record. A change or an empty value in the incremental hash does not trigger recovery.
+A lost update can leave depth missing until a fresh snapshot replaces the book.
 
-Polymarket supplies no sequence linking these updates. Missing depth can therefore remain undetected
-until a fresh snapshot replaces it; timestamp filtering and crossed-book normalization do not prove
-complete incremental integrity.
+#### Market feed sequencing
+
+On the [Polymarket NEX market feed](https://docs.polymarket.com/nex/market-feed-sequencing), `book`
+snapshots and `price_change` entries can carry a publisher UUID `epoch` and an integer `seq`.
+Mirrored outcomes share the market counter. The adapter tracks a separate cursor for each asset.
+
+- An accepted sequenced snapshot sets the cursor. After a cached, unsequenced subscription snapshot,
+  the adapter adopts the first sequenced update. If the adapter already knows the publisher, a
+  change of epoch still requires recovery.
+- The book path drops updates at or below the cursor and snapshots with a lower `seq` in the same epoch.
+- The adapter tracks superseded publisher epochs for each asset until reconnect or unsubscribe.
+  It drops individual updates and snapshots from those publishers. Cached snapshots and tick
+  reseeds retain the publisher history. A publisher change clears the superseded publisher's
+  recovery evidence and retains the publication, tick, and unknown-publisher timestamp bounds.
+- A gap, an `epoch` change on an incremental update, or a missing `seq` on a frame with an `epoch`
+  gates the affected book. A new sequenced update older than the timestamp mark also gates the
+  book, including when it is the first update after a cached snapshot. After cursor adoption,
+  an unsequenced update requires recovery. If a new level fails validation or application, the
+  adapter gates the book before publishing any part of that batch.
+- After a sequenced update is withheld, a snapshot can establish freshness with a newer timestamp,
+  a sequence that covers the withheld position in its epoch, or a verified hash that matches the
+  withheld update. The last published book and any CLOB tick confirmation still bound the timestamp.
+  A snapshot in the withheld epoch must also meet its sequence floor.
+- A withheld update without a complete position requires a snapshot timestamp strictly later than
+  the update mark at the time of the loss. A replay leaves the recovery bounds in place.
+- An accepted replacement snapshot resumes publication and clears the withheld evidence.
+  Disconnect, book-delta unsubscribe, and reconnect clear the affected cursors.
+
+The adapter validates the complete sequenced group for an asset before applying its levels in wire
+order. This path uses the venue's reported changes without synthesizing crossed-book deletions.
+Incremental messages omit mutable hash inputs, so their hashes remain unverified.
 
 #### Live recovery validation
 
@@ -2588,10 +2616,12 @@ recovery. It uses Polymarket public market data, submits no orders, and subscrib
 from each of the six open, order-accepting markets with the highest 24-hour volume. Each book has
 its own connection (`ws_max_subscriptions` is 1).
 
-The harness checks each batch against the book stream contract. Two oracles compare the best 20 levels:
+The harness checks legacy-feed batches against the book stream contract. Its oracles use timestamps and
+hashes for comparisons. The adapter's NEX tests separately exercise sequence gaps and replays.
+Two oracles compare the best 20 levels:
 
-- **Same connection**: reconstructs the raw feed. Polymarket has no sequence, so retained source events
-  align `book` snapshots and `price_change` updates by timestamp. Unaligned batches are skipped.
+- **Same connection**: reconstructs the raw feed and aligns `book` snapshots and `price_change`
+  updates by timestamp. The emitted deltas carry no venue sequence. Unaligned batches are skipped.
 - **Separate connections**: compare full venue snapshots with emitted states at matching hashes and timestamps.
   A later comparable incremental batch completes the preceding burst; snapshots and skipped batches discard
   unfinished incremental state. Intermediate batches can share the final hash and are not compared with that final state.
@@ -2657,10 +2687,13 @@ snapshot batches (see [Data client options](#data-client-options)):
   nothing; the final record carries `F_LAST`.
 - Without a usable comparison baseline, the adapter emits the full snapshot with `CLEAR` and `F_SNAPSHOT`.
   This includes initial subscription, a shard reconnect, a book-delta unsubscribe, and a
-  [tick size change](#tick-size-change-handling). A complete-input snapshot hash mismatch or an
-  incremental parsing error while the latest accepted snapshot is verified also removes the baseline.
-- Incremental `price_change` batches follow [price change bursts](#price-change-bursts) handling
-  and update the local comparison state.
+  [tick size change](#tick-size-change-handling). A complete-input snapshot hash mismatch also
+  removes the baseline. An incremental parse error removes it for sequenced books or when the last
+  snapshot passed hash verification. A sequenced batch that fails grid, application, or crossed-book
+  validation also removes it.
+- Incremental `price_change` batches update the local comparison state. See
+  [price change bursts](#price-change-bursts) for legacy normalization and
+  [market feed sequencing](#market-feed-sequencing) for NEX.
 - When book deltas are subscribed, the maintained comparison book can supply matching sizes to
   `best_bid_ask` quote ticks. This can change those quote sizes and their unchanged-quote
   suppression, and the carried sizes can affect later `price_change` quotes. Trades are unchanged.
@@ -3142,13 +3175,17 @@ not retry a quarantined trade.
 
 #### Terminal quantity normalization
 
-For a fully matched order, terminal quantity normalization waits for every trade ID in the order's
-`associate_trades` list to confirm before lowering the order quantity to its actual fills. A hard-faulted
-trade in that list does not release it. See [Settlement faults](#settlement-faults).
+For a tracked resting order, the adapter lowers the order quantity to its actual fills when the
+`MATCHED` update and settlement evidence agree:
 
-REST recovery of a confirmed trade after a WebSocket gap applies the same order-only normalization.
-If a `MATCHED` WebSocket update omits `associate_trades`, the adapter does not infer finality. The
-next REST reconciliation recovers the residual after the trade reaches `CONFIRMED`.
+- With a populated `associate_trades` list, every listed trade must confirm.
+- With an absent, null, or empty list, confirmed maker or taker fills for that venue order ID must
+  equal both `size_matched` and the tracked filled quantity. A REST-confirmed cancellation,
+  a WebSocket cancellation or expiry, or a replacement prevents correction for that venue order.
+
+A hard fault withholds the correction. See [Settlement faults](#settlement-faults). If the
+quantities disagree or a leg remains unsettled, the adapter defers the correction. A later
+`MATCHED` update or a confirmed trade over WebSocket or REST can resolve the gap.
 
 ### Subscription limits
 
