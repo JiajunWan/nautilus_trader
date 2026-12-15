@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! REST evidence for startup and private-stream recovery.
+//! Order, fill and position evidence for startup and private-stream recovery.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -46,6 +46,95 @@ use crate::{
 };
 
 pub(super) const MAX_ORDER_LOOKUPS: usize = 8;
+
+// Bound retention on read-only nodes with startup reconciliation disabled.
+const MAX_PRE_READ_FILLS: usize = 4096;
+
+/// The stream can deliver a trade before the node drains its execution queue.
+/// Keep its order row and fill together until the startup position read returns.
+#[derive(Debug, Default)]
+pub(super) struct StartupFills {
+    pending: Option<Vec<(BrokerOrder, FillReport)>>,
+    reading: bool,
+    covered: HashMap<VenueOrderId, Quantity>,
+}
+
+impl StartupFills {
+    pub(super) fn connected() -> Self {
+        Self {
+            pending: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn end_if_idle(&mut self) {
+        if !self.reading {
+            self.pending = None;
+        }
+    }
+
+    pub(super) fn record(&mut self, order: &BrokerOrder, fill: &FillReport) {
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        if !self.reading && pending.len() >= MAX_PRE_READ_FILLS {
+            log::warn!("Alpaca startup read has not started, releasing pre-read fills");
+            self.pending = None;
+        } else if !pending
+            .iter()
+            .any(|(_, seen)| seen.trade_id == fill.trade_id)
+        {
+            pending.push((order.clone(), fill.clone()));
+        }
+    }
+
+    pub(super) fn finish(&mut self, reports: &[OrderStatusReport]) -> anyhow::Result<()> {
+        ensure!(
+            self.reading,
+            "Alpaca private session changed during startup"
+        );
+        // Closed orders already route late trades through reconciliation.
+        self.covered = reports
+            .iter()
+            .filter(|r| !r.order_status.is_closed() && !r.filled_qty.is_zero())
+            .map(|r| (r.venue_order_id, r.filled_qty))
+            .collect();
+        Ok(())
+    }
+
+    pub(super) fn as_report(&self, venue: VenueOrderId, order: &BrokerOrder) -> bool {
+        self.reading
+            || self
+                .covered
+                .get(&venue)
+                .is_some_and(|qty| order.filled_qty <= qty.as_decimal())
+    }
+}
+
+/// Ends collection even if the node cancels the read or a REST request fails.
+pub(super) struct StartupRead<'a> {
+    state: &'a Mutex<OrderState>,
+}
+
+impl<'a> StartupRead<'a> {
+    pub(super) fn begin(state: &'a Mutex<OrderState>) -> anyhow::Result<Self> {
+        let mut state_guard = lock_state(state)?;
+        let startup = &mut state_guard.startup;
+        ensure!(!startup.reading, "Alpaca startup read already in progress");
+        startup.pending.get_or_insert_default();
+        startup.reading = true;
+        Ok(Self { state })
+    }
+}
+
+impl Drop for StartupRead<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.startup.pending = None;
+            state.startup.reading = false;
+        }
+    }
+}
 
 /// A successful account snapshot lists only open positions. Report covered absences
 /// explicitly so bounded-history reconciliation can apply their closing executions.
@@ -100,6 +189,7 @@ pub(super) struct Snapshot {
     pub(super) orders: BTreeMap<String, BrokerOrder>,
     probed_orders: HashMap<ClientOrderId, String>,
     activities: Vec<FillActivity>,
+    streamed: Vec<(BrokerOrder, FillReport)>,
     pub(super) complete: bool,
 }
 
@@ -232,6 +322,7 @@ pub(super) async fn snapshot(
         orders,
         probed_orders,
         activities,
+        streamed: Vec::new(),
         complete,
     })
 }
@@ -245,40 +336,61 @@ fn nested_combo_leg_ids(orders: &BTreeMap<String, BrokerOrder>) -> HashSet<&str>
 }
 
 impl Snapshot {
-    /// Refresh positions once if a combo touching a claimed leg stops working across the read.
+    /// Retry once if a new execution or a closing combo crosses the position read.
     pub(super) async fn positions_and_open_parents(
-        &self,
+        &mut self,
+        read: &StartupRead<'_>,
         http: &AlpacaHttpClient,
         claimed_legs: &HashSet<String>,
     ) -> anyhow::Result<(Vec<reports::Position>, Vec<BrokerOrder>)> {
-        let affects_claimed_leg = |order: &&BrokerOrder| {
-            order.is_working_combo()
+        let claimed_parent = |order: &BrokerOrder| {
+            (order.is_working_combo()
                 && order
                     .legs
                     .iter()
                     .flatten()
-                    .any(|leg| claimed_legs.contains(&leg.symbol))
+                    .any(|leg| claimed_legs.contains(&leg.symbol)))
+            .then(|| order.id.clone())
         };
-        let mut previous: HashSet<_> = self
-            .orders
-            .values()
-            .filter(affects_claimed_leg)
-            .map(|order| order.id.clone())
-            .collect();
+        let mut previous = if claimed_legs.is_empty() {
+            HashSet::new()
+        } else {
+            self.orders.values().filter_map(claimed_parent).collect()
+        };
+        let mut before = lock_state(read.state)?
+            .startup
+            .pending
+            .as_ref()
+            .map_or(0, Vec::len);
         for _ in 0..2 {
             let positions = reports::positions(http).await?;
-            let parents = reports::nested_account_orders(http, true, true).await?;
-            let current = parents
-                .iter()
-                .filter(affects_claimed_leg)
-                .map(|order| order.id.clone())
-                .collect();
-            if previous.is_subset(&current) {
+            let parents = if claimed_legs.is_empty() {
+                Vec::new()
+            } else {
+                reports::nested_account_orders(http, true, true).await?
+            };
+            let current = parents.iter().filter_map(claimed_parent).collect();
+            let mut state = lock_state(read.state)?;
+            let startup = &mut state.startup;
+            let Some(pending) = startup.pending.as_ref() else {
+                anyhow::bail!("Alpaca private session changed during startup");
+            };
+            // An execution already in the earlier activity read predates this position read.
+            let changed = pending[before..].iter().any(|(row, _)| {
+                !self
+                    .activities
+                    .iter()
+                    .any(|a| a.order_id == row.id && a.cum_qty == row.filled_qty)
+            });
+            if !changed && previous.is_subset(&current) {
+                // Seal both sides under the same lock used by private-stream dispatch.
+                self.streamed = startup.pending.take().unwrap_or_default();
                 return Ok((positions, parents));
             }
             previous = current;
+            before = pending.len();
         }
-        anyhow::bail!("Alpaca combos touching claimed legs changed during both position snapshots")
+        anyhow::bail!("Alpaca executions changed during both startup position reads")
     }
 
     pub(super) fn resolve_groups(
@@ -329,6 +441,34 @@ impl Snapshot {
         })
     }
 
+    fn merge_stream_fills(&mut self, cache: &Cache) -> anyhow::Result<Vec<FillReport>> {
+        let mut fills = Vec::new();
+        for (row, fill) in self.streamed.drain(..) {
+            if let Some(rest) = self.orders.get(&row.id) {
+                ensure!(
+                    rest.same_product_and_side(&row),
+                    "Alpaca order {} changed product or side",
+                    row.id
+                );
+                if rest.replaced_by.is_none() && row.filled_qty > rest.filled_qty {
+                    self.orders.insert(row.id.clone(), row);
+                }
+            } else {
+                self.orders.insert(row.id.clone(), row);
+            }
+
+            // Dispatch records a fill before the engine applies it. Only the cache proves application.
+            if !fill
+                .client_order_id
+                .and_then(|id| cache.order(&id))
+                .is_some_and(|order| order.trade_ids().contains(&&fill.trade_id))
+            {
+                fills.push(fill);
+            }
+        }
+        Ok(fills)
+    }
+
     pub(super) fn mass_reports(
         &mut self,
         state: &mut OrderState,
@@ -337,6 +477,7 @@ impl Snapshot {
         start: Option<UnixNanos>,
         ts_init: UnixNanos,
     ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<FillReport>)> {
+        let streamed = self.merge_stream_fills(cache)?;
         let mut orders = Vec::new();
         let mut fills = Vec::new();
         let mut missing_qty = HashMap::new();
@@ -368,7 +509,6 @@ impl Snapshot {
                 orders.push(report);
             }
         }
-        let mut seen = HashSet::new();
         let mut omitted_combo_fills = 0;
         let mut nested_legs = None;
         for (activity, order) in self.fill_orders() {
@@ -385,12 +525,21 @@ impl Snapshot {
             };
             let id = order.report_client_id(state.broker_order_client_id(order)?)?;
             let fill = activity.to_report(account_id, Some(id), ts_init)?;
-            if let Some(missing) = missing_qty.get_mut(&fill.venue_order_id)
-                && seen.insert(fill.trade_id)
-            {
-                *missing -= fill.last_qty.as_decimal();
-            }
             fills.push(fill);
+        }
+        if !streamed.is_empty() || !missing_qty.is_empty() {
+            let mut seen = HashSet::new();
+            let mut account_for = |fill: &FillReport| {
+                let first = seen.insert(fill.trade_id);
+                if first && let Some(missing) = missing_qty.get_mut(&fill.venue_order_id) {
+                    *missing -= fill.last_qty.as_decimal();
+                }
+                first
+            };
+            for fill in &fills {
+                account_for(fill);
+            }
+            fills.extend(streamed.into_iter().filter(account_for));
         }
         if omitted_combo_fills > 0 {
             log::warn!(
@@ -460,6 +609,16 @@ mod tests {
     use super::*;
     use crate::config::AlpacaDataClientConfig;
 
+    #[test]
+    fn dropping_startup_read_releases_pending_fills_and_allows_retry() {
+        let state = Mutex::new(OrderState::default());
+        let read = StartupRead::begin(&state).unwrap();
+        assert!(StartupRead::begin(&state).is_err());
+        drop(read);
+        assert!(state.lock().unwrap().startup.pending.is_none());
+        assert!(StartupRead::begin(&state).is_ok());
+    }
+
     #[tokio::test]
     async fn picks_up_leg_exposure_if_parent_fills_during_position_read() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -475,7 +634,8 @@ mod tests {
                 "type":"limit","time_in_force":"day","created_at":"2026-11-18T18:00:00Z"}]
         }))
         .unwrap();
-        let snapshot = Snapshot {
+        let mut snapshot = Snapshot {
+            streamed: Vec::new(),
             orders: BTreeMap::from([("parent".into(), open_parent)]),
             activities: vec![],
             probed_orders: HashMap::new(),
@@ -502,8 +662,10 @@ mod tests {
             .base_url_http_trading(format!("http://{}", listener.local_addr().unwrap()))
             .build();
         let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let state = Mutex::new(OrderState::default());
         let (positions, parents) = snapshot
             .positions_and_open_parents(
+                &StartupRead::begin(&state).unwrap(),
                 &AlpacaHttpClient::for_trading_data(&config).unwrap(),
                 &HashSet::from(["SPY261218C00650000".into()]),
             )

@@ -576,6 +576,18 @@ account positions query, startup reports a flat position for each previously
 open or traded equity or option contract absent from the snapshot. This lets
 Nautilus recover offline closing fills and their realized PnL on restart.
 
+During startup, the client pairs private-stream fills with their order rows and
+merges them with REST history by trade ID (broker order UUID and cumulative
+filled quantity). This lets the engine apply a real fill before reconciling the
+position that includes it. A queued or late copy of that fill goes through the
+engine's report deduplication. New executions above the startup quantity follow
+the normal live order path.
+
+If a new execution arrives while the client reads positions, the client refreshes
+positions once. An execution already in REST history needs no refresh. If both
+reads overlap new executions or the private connection changes during the read,
+startup reconciliation returns an error. The caller can retry with a fresh snapshot.
+
 Startup and reconnect history use the last broker order ID on each full page to
 continue, even when orders share a submission timestamp. Alpaca accepts time bounds
 on the first request. On subsequent pages the adapter stops at the original

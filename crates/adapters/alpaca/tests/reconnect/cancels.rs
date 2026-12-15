@@ -26,7 +26,6 @@ use nautilus_model::{
     identifiers::{StrategyId, VenueOrderId},
 };
 use nautilus_trading::{Strategy, StrategyConfig, StrategyCore, nautilus_strategy};
-use tokio_util::sync::CancellationToken;
 
 use super::*;
 
@@ -78,55 +77,6 @@ async fn update(socket: &mut WebSocketStream<TcpStream>, event: &str, row: &Valu
         ))
         .await
         .unwrap();
-}
-
-async fn connect(
-    app: Router,
-    cache: Rc<RefCell<Cache>>,
-    stop_http: CancellationToken,
-) -> (
-    AlpacaExecutionClient,
-    WebSocketStream<TcpStream>,
-    mpsc::UnboundedReceiver<ExecutionEvent>,
-    tokio::task::JoinHandle<std::io::Result<()>>,
-) {
-    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = AlpacaExecutionClientConfig::builder()
-        .api_key("fixture-key".into())
-        .api_secret("fixture-secret".into())
-        .base_url_http(format!("http://{}", http.local_addr().unwrap()))
-        .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
-        .http_timeout_secs(1)
-        .build();
-    let server = tokio::spawn(
-        axum::serve(http, app)
-            .with_graceful_shutdown(stop_http.cancelled_owned())
-            .into_future(),
-    );
-    let (tx, mut events) = mpsc::unbounded_channel();
-    nautilus_common::live::runner::replace_exec_event_sender(tx);
-    let trader = TraderId::from("TEST-001");
-    let client_id = ClientId::from("ALPACA");
-    let core = ExecutionClientCore::new(
-        trader,
-        client_id,
-        *ALPACA_VENUE,
-        OmsType::Netting,
-        AccountId::from("ALPACA-001"),
-        AccountType::Margin,
-        None,
-        cache.clone(),
-    );
-    let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
-    let (connected, socket, _) = tokio::join!(
-        client.connect(),
-        accept_private(&ws),
-        super::register_account(&cache, &mut events)
-    );
-    connected.unwrap();
-
-    (client, socket, events, server)
 }
 
 async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {

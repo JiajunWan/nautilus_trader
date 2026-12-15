@@ -1646,3 +1646,231 @@ async fn reconnect_recovers_imported_working_order(
     node.dispose();
     server.abort();
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FillTiming {
+    BeforeRead,
+    AfterRead,
+    DuringRead,
+    StalePosition,
+    BothReads,
+}
+
+#[rstest]
+#[case::position_ahead(0, 1, true, None, FillTiming::DuringRead)]
+#[case::position_behind(0, 1, true, Some(5), FillTiming::StalePosition)]
+#[case::second_execution(1, 2, true, Some(5), FillTiming::DuringRead)]
+#[case::external(1, 2, false, None, FillTiming::DuringRead)]
+#[case::stream_only(0, 1, false, Some(5), FillTiming::DuringRead)]
+#[case::already_in_history(1, 1, true, Some(5), FillTiming::DuringRead)]
+#[case::queued_before_startup(0, 1, true, None, FillTiming::BeforeRead)]
+#[case::late_history_replay(1, 1, true, Some(5), FillTiming::AfterRead)]
+#[case::unstable_snapshot(0, 2, true, None, FillTiming::BothReads)]
+#[tokio::test]
+async fn startup_counts_stream_executions_once(
+    #[case] history: u8,
+    #[case] total: u8,
+    #[case] cached: bool,
+    #[case] lookback: Option<u64>,
+    #[case] timing: FillTiming,
+) {
+    use nautilus_live::{
+        execution::{config::ExecutionManagerConfig, manager::ExecutionManager},
+        runner::AsyncRunner,
+        testing::ExecutionHarness,
+    };
+
+    let mut instrument = equity_aapl();
+    instrument.id = "AAPL.ALPACA".into();
+    let harness = ExecutionHarness::new(
+        TraderId::from("TEST-001"),
+        ClientId::from("ALPACA"),
+        AccountId::from("ALPACA-001"),
+        instrument.into(),
+    );
+    let cache = harness.cache();
+    if cached {
+        let order = accepted_order(
+            harness.trader_id(),
+            StrategyId::from("TEST-001"),
+            harness.account_id(),
+            harness.instrument_id(),
+            "RESTORED",
+            OrderSide::Buy,
+        );
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(harness.client_id()), false)
+            .unwrap();
+    }
+
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let time = |n: u8| (now - DurationNanos::from_secs(4 - u64::from(n))).to_rfc3339();
+    let row = |n: u8| {
+        json!({
+            "id":"RESTORED", "client_order_id":"RESTORED", "symbol":"AAPL", "asset_class":"us_equity",
+            "type":"market", "side":"buy", "time_in_force":"day", "qty":"2", "filled_qty":n.to_string(),
+            "status": (["new", "partially_filled", "filled"][usize::from(n)]),
+            "filled_avg_price":(n > 0).then_some("100.00"),
+            "created_at":time(0), "submitted_at":time(0), "updated_at":time(n)
+        })
+    };
+    let orders = if !cached && history == 0 {
+        json!([])
+    } else {
+        json!([row(history)])
+    };
+    let fills = if history == 0 {
+        json!([])
+    } else {
+        json!([{"id":"first","order_id":"RESTORED","symbol":"AAPL","side":"buy",
+            "qty":"1","cum_qty":"1","price":"100.00","transaction_time":time(1)}])
+    };
+    let (gate, mut reads) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+    let count = Arc::new(AtomicUsize::new(0));
+    let position_reads = count.clone();
+    let app = Router::new()
+        .route(
+            "/v2/account",
+            get(|| async { Json(json!({"account_number":"001","currency":"USD","cash":"10000"})) }),
+        )
+        .route("/v2/account/activities", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/orders",
+            get(move || {
+                let v = orders.clone();
+                async move { Json(v) }
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(move || {
+                let v = fills.clone();
+                async move { Json(v) }
+            }),
+        )
+        .route(
+            "/v2/positions",
+            get(move || {
+                let gate = gate.clone();
+                let read = position_reads.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    // The first request discovers instruments. Hold the next one until dispatch.
+                    if read == 0 {
+                        return Json(json!([]));
+                    }
+                    if !matches!(timing, FillTiming::BeforeRead | FillTiming::AfterRead)
+                        && (read == 1 || (read == 2 && timing == FillTiming::BothReads))
+                    {
+                        let (release, wait) = oneshot::channel();
+                        gate.send(release).unwrap();
+                        wait.await.unwrap();
+                    }
+                    if read == 1 && timing == FillTiming::StalePosition {
+                        return Json(json!([]));
+                    }
+                    Json(json!([{
+                        "symbol":"AAPL","asset_class":"us_equity","qty":total.to_string(),
+                        "side":"long","avg_entry_price":"100.00"
+                    }]))
+                }
+            }),
+        );
+    let (client, mut socket, mut events, server) =
+        super::connect(app, cache.clone(), super::CancellationToken::new()).await;
+
+    let update = |n| {
+        Message::text(
+            json!({"stream":"trade_updates","data":{
+                "event":if n == 2 {"fill"} else {"partial_fill"},
+                "order":row(n),"timestamp":time(n),"qty":"1","price":"100.00"
+            }})
+            .to_string(),
+        )
+    };
+    let (mass, queued) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut send = async |n| {
+            socket.send(update(n)).await.unwrap();
+            events.recv().await.unwrap()
+        };
+        let read = client.generate_mass_status(lookback);
+        match timing {
+            FillTiming::BeforeRead => {
+                let queued = send(total).await;
+                (read.await, queued)
+            }
+            FillTiming::AfterRead => (read.await, send(total).await),
+            _ => tokio::join!(read, async {
+                if timing == FillTiming::BothReads {
+                    let release = reads.recv().await.unwrap();
+                    send(1).await;
+                    release.send(()).unwrap();
+                }
+                let release = reads.recv().await.unwrap();
+                let queued = send(total).await;
+                release.send(()).unwrap();
+                queued
+            }),
+        }
+    })
+    .await
+    .unwrap();
+    let refresh = timing != FillTiming::BeforeRead && history < total;
+    assert_eq!(count.load(Ordering::Relaxed), 2 + usize::from(refresh));
+    if timing == FillTiming::BothReads {
+        assert!(
+            mass.unwrap_err()
+                .to_string()
+                .contains("both startup position reads")
+        );
+        server.abort();
+        return;
+    }
+    let mass = mass.unwrap().unwrap();
+    assert_eq!(mass.reports_complete(), lookback.is_some());
+    if timing != FillTiming::BeforeRead && cached {
+        assert!(matches!(
+            queued,
+            ExecutionEvent::Report(ExecutionReport::Fill(_))
+        ));
+    }
+    harness.register_client(Box::new(client)).unwrap();
+    let mut manager = ExecutionManager::new(
+        harness.clock().clone(),
+        cache.clone(),
+        ExecutionManagerConfig::default(),
+    )
+    .unwrap();
+    let result = manager.reconcile_execution_mass_status(&mass, harness.exec_engine());
+    assert!(
+        result.unresolved_positions.is_empty(),
+        "{:?}",
+        result.unresolved_positions
+    );
+    // The position must already come from the real trades before the node drains its queue.
+    let order_id = ClientOrderId::from("RESTORED");
+    assert_eq!(
+        cache.borrow().order(&order_id).unwrap().trade_ids().len(),
+        usize::from(total)
+    );
+    AsyncRunner::handle_exec_event(queued);
+    let cache = cache.borrow();
+    let positions = cache.positions_open(None, None, None, None, None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].quantity, Quantity::from(i64::from(total)));
+    assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+    let order = cache.order(&order_id).unwrap();
+    assert_eq!(order.filled_qty(), positions[0].quantity);
+    assert_eq!(order.trade_ids().len(), usize::from(total));
+    assert!(
+        order
+            .trade_ids()
+            .iter()
+            .all(|id| positions[0].trade_ids.contains(id))
+    );
+    assert_eq!(
+        mass.fill_reports()[&VenueOrderId::from("RESTORED")].len(),
+        usize::from(total)
+    );
+    server.abort();
+}

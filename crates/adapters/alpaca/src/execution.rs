@@ -294,6 +294,12 @@ impl AlpacaExecutionClient {
             .collect()
     }
 
+    fn trading_state(&self) -> anyhow::Result<MutexGuard<'_, OrderState>> {
+        let mut state = self.order_state()?;
+        state.startup.end_if_idle();
+        Ok(state)
+    }
+
     fn order_state(&self) -> anyhow::Result<MutexGuard<'_, OrderState>> {
         lock_state(&self.orders)
     }
@@ -336,7 +342,7 @@ impl AlpacaExecutionClient {
         let state = Arc::clone(&self.orders);
 
         {
-            let mut state = self.order_state()?;
+            let mut state = self.trading_state()?;
             for order in orders {
                 self.emitter.try_emit_order_submitted(order)?;
                 state.register(order);
@@ -466,7 +472,7 @@ impl AlpacaExecutionClient {
         replacement_client_id: &str,
     ) -> anyhow::Result<(VenueOrderId, Value)> {
         self.ensure_trading_ready()?;
-        let mut state = self.order_state()?;
+        let mut state = self.trading_state()?;
         let venue_id = state.active_order_id(order, cmd.venue_order_id)?;
         let existing = state.advanced_instructions(venue_id);
         let mut payload = replacement_request(order, cmd, venue_id, existing)?;
@@ -513,7 +519,9 @@ impl AlpacaExecutionClient {
         if self.tasks.is_open() {
             self.tasks.begin_shutdown();
             self.accounts.invalidate();
-            self.order_state()?.stop_waiting_cancels(&self.emitter);
+            let mut state = self.order_state()?;
+            state.startup = reconciliation::StartupFills::default();
+            state.stop_waiting_cancels(&self.emitter);
         }
         Ok(())
     }
@@ -618,6 +626,7 @@ impl ExecutionClient for AlpacaExecutionClient {
                 None,
             );
             state.restore(orders.iter().map(|order| order.as_ref()));
+            state.startup = reconciliation::StartupFills::connected();
         }
 
         let config = WebSocketConfig::builder()
@@ -867,7 +876,7 @@ impl ExecutionClient for AlpacaExecutionClient {
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
         let order = self.core.get_order(&cmd.client_order_id)?;
-        let route = self.order_state()?.plan_cancel(&order, &cmd);
+        let route = self.trading_state()?.plan_cancel(&order, &cmd);
         let route = match route {
             Ok(CancelRoute::Done) => return Ok(()),
             Ok(route) => route,
@@ -1126,22 +1135,26 @@ impl ExecutionClient for AlpacaExecutionClient {
             .map(DurationNanos::try_from_mins)
             .transpose()?
             .map(|duration| ts_init.saturating_sub(duration));
+        let epoch = self.session.as_ref().map(|s| s.socket.connection_epoch());
+        let read = reconciliation::StartupRead::begin(&self.orders)?;
         let spread_legs = self.claimed_spread_legs();
         let nested = !spread_legs.is_empty();
         let mut snapshot =
             reconciliation::snapshot(&self.http, &self.orders, start, true, nested).await?;
-        let (positions, parents) = if nested {
-            snapshot
-                .positions_and_open_parents(&self.http, &spread_legs)
-                .await?
-        } else {
-            (reports::positions(&self.http).await?, Vec::new())
-        };
+        let (positions, parents) = snapshot
+            .positions_and_open_parents(&read, &self.http, &spread_legs)
+            .await?;
         let account_id = self.core.account_id;
         let mut status =
             ExecutionMassStatus::new(self.core.client_id, account_id, *ALPACA, ts_init, None);
         let (orders, fills) = {
             let mut state = self.order_state()?;
+            if let (Some(session), Some(epoch)) = (&self.session, epoch) {
+                ensure!(
+                    session.is_ready_for(epoch),
+                    "Alpaca private session changed during startup"
+                );
+            }
             snapshot.resolve_groups(&mut state, &self.emitter)?;
             let (mut orders, fills) = snapshot.mass_reports(
                 &mut state,
@@ -1174,6 +1187,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         )?;
         {
             let mut state = self.order_state()?;
+            state.startup.finish(&orders)?;
             for report in &orders {
                 state.remember_report_acceptance(report);
             }

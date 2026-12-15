@@ -37,6 +37,7 @@ use serde_json::Value;
 use super::{
     combos,
     orders::{OrderGroup, parse_order_status},
+    reconciliation::StartupFills,
     reports::{BrokerOrder, order_side, quantity, report_price, timestamp, trade_id},
 };
 use crate::{option_spread, provider::instrument_id};
@@ -236,6 +237,7 @@ impl TrackedOrder {
 
 #[derive(Debug, Default)]
 pub(super) struct OrderState {
+    pub(super) startup: StartupFills,
     tracked: AHashMap<ClientOrderId, TrackedOrder>,
     terminal: AHashMap<ClientOrderId, TerminalOrder>,
     active: ActiveOrders,
@@ -1228,6 +1230,7 @@ impl OrderState {
             )?;
             if update.is_fill() {
                 let fill = update.fill(emitter, report.client_order_id, ts_event)?;
+                self.startup.record(&update.order, &fill);
                 emitter.send_order_with_fills(report, vec![fill]);
             } else {
                 emitter.send_order_status_report(report);
@@ -1286,18 +1289,23 @@ impl OrderState {
         if let Some(fill) = fill
             && tracked.remember_fill(&fill)
         {
-            emitter.emit_order_filled(
-                &tracked.order,
-                venue_id,
-                None,
-                fill.trade_id,
-                fill.last_qty,
-                fill.last_px,
-                Currency::USD(),
-                Some(fill.commission),
-                LiquiditySide::NoLiquiditySide,
-                ts_event,
-            );
+            self.startup.record(&update.order, &fill);
+            if self.startup.as_report(venue_id, &update.order) {
+                emitter.send_fill_report(fill);
+            } else {
+                emitter.emit_order_filled(
+                    &tracked.order,
+                    venue_id,
+                    None,
+                    fill.trade_id,
+                    fill.last_qty,
+                    fill.last_px,
+                    Currency::USD(),
+                    Some(fill.commission),
+                    LiquiditySide::NoLiquiditySide,
+                    ts_event,
+                );
+            }
             tracked.set_status(OrderStatus::PartiallyFilled, &mut self.active);
         }
         if (update.event == "fill" || update.is_cancel_or_expiry())
