@@ -588,6 +588,19 @@ positions once. An execution already in REST history needs no refresh. If both
 reads overlap new executions or the private connection changes during the read,
 startup reconciliation returns an error. The caller can retry with a fresh snapshot.
 
+On shared accounts, Alpaca can report an externally placed, dollar-sized stock
+order with `notional` and `qty=null`. For a fully filled standalone order, the
+adapter uses the broker's positive `filled_qty` as the total shares and preserves
+fractional executions. If the final stream event covers only the last execution,
+the adapter requests the order's `FILL` activities by UUID.
+
+Until the total is known, the adapter logs the UUID and omits the order and
+its standalone executions. This includes orders canceled after a partial fill.
+A single-order status query returns an error with that UUID. Startup still
+reports other orders and broker positions, marking a bounded history incomplete
+when executions were omitted. This recovery logic does not enable submitting
+or replacing dollar-sized orders.
+
 Startup and reconnect history use the last broker order ID on each full page to
 continue, even when orders share a submission timestamp. Alpaca accepts time bounds
 on the first request. On subsequent pages the adapter stops at the original

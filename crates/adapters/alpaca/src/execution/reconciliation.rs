@@ -481,7 +481,11 @@ impl Snapshot {
         let mut orders = Vec::new();
         let mut fills = Vec::new();
         let mut missing_qty = HashMap::new();
+        let mut omitted_notional_fills = false;
         for order in self.orders.values() {
+            if order.unknown_notional_quantity() && !order.filled_qty.is_zero() {
+                omitted_notional_fills = true;
+            }
             if order.is_combo()
                 && order.status == "filled"
                 && let Some(local) = state.combo_order(order)?
@@ -513,6 +517,7 @@ impl Snapshot {
         let mut nested_legs = None;
         for (activity, order) in self.fill_orders() {
             let Some(order) = order.filter(|row| row.supported()) else {
+                omitted_notional_fills |= order.is_some_and(BrokerOrder::unknown_notional_quantity);
                 if start.is_some()
                     && (order.is_some_and(BrokerOrder::is_combo_leg)
                         || nested_legs
@@ -540,6 +545,9 @@ impl Snapshot {
                 account_for(fill);
             }
             fills.extend(streamed.into_iter().filter(account_for));
+        }
+        if omitted_notional_fills {
+            self.complete = false;
         }
         if omitted_combo_fills > 0 {
             log::warn!(

@@ -218,6 +218,15 @@ impl<'a> Recovery<'a> {
         backoff: &mut ExponentialBackoff,
         seen: &StreamEvidence,
     ) -> anyhow::Result<Option<Self>> {
+        if let Some(deadline) = fills.deadline
+            && (Instant::now() >= deadline
+                || self
+                    .result
+                    .as_ref()
+                    .is_err_and(|e| !retryable_recovery_error(e)))
+        {
+            fills.discard_unresolved_notionals();
+        }
         if self.result.is_ok()
             && let Some(snapshot) = self.snapshot.take()
         {
@@ -421,11 +430,11 @@ impl StreamTask {
         }
 
         let mut predecessors = BTreeMap::new();
-        for (id, order) in snapshot
-            .orders
-            .into_iter()
-            .filter(|(_, order)| order.supported())
-        {
+        for (id, order) in snapshot.orders {
+            if !order.supported() {
+                order.warn_unknown_quantity();
+                continue;
+            }
             if order.replaced_by.is_some() {
                 predecessors.insert(id, order);
             } else {

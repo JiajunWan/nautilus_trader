@@ -571,6 +571,11 @@ impl OrderState {
         require_owner: bool,
     ) -> anyhow::Result<()> {
         let venue = row.venue_id()?;
+        ensure!(
+            !row.unknown_notional_quantity(),
+            "Alpaca notional order {venue} has unknown share quantity (status {})",
+            row.status,
+        );
         let bound = self.client_for(venue);
         let owner = bound.or_else(|| self.broker_client_ids.get(&row.client_order_id).copied());
         if let Some(id) = client_id {
@@ -747,6 +752,7 @@ impl OrderState {
         self.ensure_group_resolved(order)?;
         let combo = self.combo_order(order)?;
         if (!order.supported() && combo.is_none()) || self.is_superseded(order.venue_id()?) {
+            order.warn_unknown_quantity();
             return Ok(None);
         }
         let client_id = client_id.or(self.broker_order_client_id(order)?);
@@ -1123,7 +1129,7 @@ impl OrderState {
         Ok(())
     }
 
-    /// Returns true when a tracked terminal update needs additional executions.
+    /// Returns true when a terminal update needs additional executions.
     pub(super) fn handle(
         &mut self,
         update: &TradeUpdate,
@@ -1183,6 +1189,7 @@ impl OrderState {
                 .map(|()| false);
         }
         if !update.order.supported() {
+            update.order.warn_unknown_quantity();
             return Ok(false);
         }
 
@@ -1222,6 +1229,13 @@ impl OrderState {
             ) || (update.event == "pending_cancel" && !update.order.supports_fill_recovery())
             {
                 return Ok(false);
+            }
+            // Earlier partial fills could not be published without the total share count.
+            // Recover the complete activity list instead of sending just the last execution.
+            if update.order.is_notional()
+                && (!update.is_fill() || update.qty != Some(update.order.filled_qty))
+            {
+                return Ok(true);
             }
             let report = update.order.to_report(
                 emitter.account_id(),
@@ -1467,6 +1481,121 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn incomplete_external_notional_recovery_does_not_block_a_tracked_order() {
+        let (mut state, emitter, mut rx) = execution_rig();
+        let mut pending = super::super::reconnect_fills::PendingFills::default();
+        let mut trade = update("fill", "filled", "external", "manual");
+        trade.order.qty = None;
+        trade.order.notional = Some(Decimal::from(500));
+        trade.qty = Some(Decimal::new(5, 1));
+        pending.handle_stream(&mut state, &emitter, &trade).unwrap();
+        assert!(!pending.is_empty());
+        pending.discard_unresolved_notionals();
+        assert!(pending.is_empty());
+        assert!(rx.try_recv().is_err());
+        pending
+            .handle_stream(
+                &mut state,
+                &emitter,
+                &update("new", "new", "local", "client-id"),
+            )
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ));
+    }
+
+    #[rstest]
+    #[case::single(false)]
+    #[case::multiple(true)]
+    fn notional_stream_delivers_only_complete_executions(#[case] multiple: bool) {
+        use super::super::reconnect_fills::{PendingFills, RecoveryStep};
+
+        let (mut state, emitter, mut rx) = execution_rig();
+        let mut pending = PendingFills::default();
+        let venue = VenueOrderId::from("external");
+        let mut trade = update("new", "new", "external", "manual");
+        trade.order.qty = None;
+        trade.order.notional = Some(Decimal::from(100));
+        pending.handle_stream(&mut state, &emitter, &trade).unwrap();
+        assert!(rx.try_recv().is_err());
+
+        let mut partial = trade.clone();
+        partial.event = "partial_fill".to_string();
+        partial.order.status = "partially_filled".to_string();
+        partial.order.filled_qty = Decimal::new(12, 2);
+        partial.qty = Some(partial.order.filled_qty);
+        if multiple {
+            pending
+                .handle_stream(&mut state, &emitter, &partial)
+                .unwrap();
+            assert!(rx.try_recv().is_err());
+        }
+        trade.event = "fill".to_string();
+        trade.order.status = "filled".to_string();
+        trade.order.filled_qty = Decimal::new(2, 1);
+        trade.qty = Some(if multiple {
+            Decimal::new(8, 2)
+        } else {
+            trade.order.filled_qty
+        });
+        let gap = pending.handle_stream(&mut state, &emitter, &trade).unwrap();
+        assert_eq!(gap, multiple.then_some(venue));
+        if multiple {
+            // A lagging REST read and a stale stream update must not release a bare fill.
+            let first = partial.fill(&emitter, None, 1.into()).unwrap();
+            let last = trade.fill(&emitter, None, 2.into()).unwrap();
+            pending
+                .apply_step(
+                    venue,
+                    RecoveryStep::Fills(vec![first.clone()]),
+                    &mut state,
+                    &emitter,
+                )
+                .unwrap();
+            pending
+                .handle_stream(&mut state, &emitter, &partial)
+                .unwrap();
+            assert!(!pending.is_empty());
+            assert!(rx.try_recv().is_err());
+            pending
+                .apply_step(
+                    venue,
+                    RecoveryStep::Fills(vec![last, first.clone(), first]),
+                    &mut state,
+                    &emitter,
+                )
+                .unwrap();
+        }
+        assert!(pending.is_empty());
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) =
+            rx.try_recv().unwrap()
+        else {
+            panic!("Expected the completed notional order with its executions");
+        };
+        assert_eq!(report.quantity, Quantity::from("0.2"));
+        assert_eq!(report.order_status, OrderStatus::Filled);
+        assert_eq!(fills.len(), if multiple { 2 } else { 1 });
+        if multiple {
+            assert_eq!(fills[0].last_qty, Quantity::from("0.12"));
+        }
+        assert_eq!(
+            fills
+                .iter()
+                .map(|fill| fill.last_qty.as_decimal())
+                .sum::<Decimal>(),
+            trade.order.filled_qty
+        );
+        assert!(
+            fills
+                .iter()
+                .all(|f| f.client_order_id == report.client_order_id && f.venue_order_id == venue)
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[rstest]

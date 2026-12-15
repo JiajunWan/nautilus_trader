@@ -316,6 +316,7 @@ async fn periodic_checks_keep_working_orders_and_filter_terminals_by_update(
             }
             let mut rows = vec![
                 order("old-gtc", "gtc", "new", OLD, OLD),
+                notional_row("external-working", "new", "0", TODAY),
                 order("old-pending", "gtc", "pending_new", OLD, OLD),
             ];
             if !open_only {
@@ -502,6 +503,215 @@ fn order_row(id: &str) -> serde_json::Value {
     json!({"id":id, "client_order_id":id, "symbol":"SPY", "asset_class":"us_equity",
         "type":"limit", "side":"buy", "time_in_force":"day", "status":"new", "qty":"1",
         "filled_qty":"0", "limit_price":"600.00", "created_at":"2026-11-27T15:30:00Z"})
+}
+
+fn notional_row(id: &str, status: &str, filled_qty: &str, created_at: &str) -> serde_json::Value {
+    json!({
+        "id":id, "client_order_id":format!("manual-{id}"), "symbol":"SPY",
+        "asset_class":"us_equity", "order_class":"simple", "type":"market",
+        "side":"buy", "time_in_force":"day", "status":status, "qty":null,
+        "notional":"100", "filled_qty":filled_qty, "created_at":created_at,
+    })
+}
+
+#[tokio::test]
+async fn notional_query_recovers_executions_by_uuid_before_emitting_the_order() {
+    const TIME: &str = "2026-11-27T15:30:00Z";
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&reads);
+    let app = Router::new()
+        .route(
+            "/v2/orders/cash",
+            get(|| async { Json(notional_row("cash", "filled", "0.2", TIME)) }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let request = counter.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    assert_eq!(
+                        q.get("order_id").map(String::as_str),
+                        (request > 0).then_some("cash")
+                    );
+                    Json(json!([{
+                        "id":"activity", "order_id":"cash", "symbol":"SPY", "side":"buy",
+                        "qty":"0.2", "cum_qty":"0.2", "price":"500", "transaction_time":TIME,
+                    }]))
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    let (client, _) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    let venue = VenueOrderId::from("cash");
+    let sweep = GenerateFillReports::new(
+        UUID4::new(),
+        0.into(),
+        Some(instrument),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        client
+            .generate_fill_reports(sweep)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    client
+        .query_order(QueryOrder::new(
+            TraderId::from("TEST-001"),
+            None,
+            StrategyId::from("TEST-001"),
+            instrument,
+            ClientOrderId::from("manual-cash"),
+            Some(venue),
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        ))
+        .unwrap();
+    let event = timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(event, ExecutionEvent::Report(ExecutionReport::OrderWithFills(order, fills))
+        if order.venue_order_id == venue && fills.len() == 1
+        && fills[0].venue_order_id == venue && fills[0].last_qty == order.quantity)
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    assert!(events.try_recv().is_err());
+    server.abort();
+}
+
+#[rstest]
+#[case::working("new", "0", false)]
+#[case::partial("partially_filled", "0.05", true)]
+#[case::canceled_after_partial("canceled", "0.05", true)]
+#[case::activity_ahead_of_order("new", "0", true)]
+#[tokio::test]
+async fn shared_account_isolates_notional_orders_with_unknown_share_totals(
+    #[case] status: &'static str,
+    #[case] filled_qty: &'static str,
+    #[case] has_activity: bool,
+) {
+    const UNRESOLVED: &str = "b202be39-b1c3-47f8-a03f-4a0878a2ac1b";
+    let now = jiff::Timestamp::now().to_string();
+    let mut filled = notional_row("filled", "filled", "0.166666666", &now);
+    filled["filled_avg_price"] = json!("600");
+    let unresolved = notional_row(UNRESOLVED, status, filled_qty, &now);
+    let detail = unresolved.clone();
+    let activity = |id: &str, order: &str, qty: &str, cumulative: &str, price: &str| {
+        json!({
+            "id":id, "order_id":order, "symbol":"SPY", "side":"buy",
+            "qty":qty, "cum_qty":cumulative, "price":price, "transaction_time":now,
+        })
+    };
+    let mut fills = vec![
+        activity("first", "filled", "0.1", "0.1", "599.99"),
+        activity("second", "filled", "0.066666666", "0.166666666", "600.015"),
+    ];
+    if has_activity {
+        fills.push(activity("partial", UNRESOLVED, "0.05", "0.05", "600"));
+    }
+    let position = if has_activity {
+        "0.216666666"
+    } else {
+        "0.166666666"
+    };
+    let positions = json!([{
+        "symbol":"SPY", "asset_class":"us_equity", "qty":position,
+        "side":"long", "avg_entry_price":"600",
+    }]);
+    let app = Router::new()
+        .route(
+            "/v2/orders",
+            get(move |Query(query): Query<HashMap<String, String>>| {
+                let mut rows = vec![order_row("ordinary")];
+                if query["status"] != "open" {
+                    rows.push(filled.clone());
+                }
+                if status != "canceled" || query["status"] != "open" {
+                    rows.push(unresolved.clone());
+                }
+                async move { Json(rows) }
+            }),
+        )
+        .route(
+            "/v2/orders/{id}",
+            get(move |Path(id): Path<String>| async move {
+                assert_eq!(id, UNRESOLVED);
+                Json(detail)
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(move || async move { Json(fills) }),
+        )
+        .route("/v2/positions", get(move || async move { Json(positions) }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mass = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mass.reports_complete(), !has_activity);
+    let orders = mass.order_reports();
+    assert_eq!(orders.len(), 2);
+    assert_eq!(
+        orders[&VenueOrderId::from("ordinary")].quantity,
+        Quantity::from(1)
+    );
+    let venue = VenueOrderId::from("filled");
+    let report = &orders[&venue];
+    assert_eq!(report.order_status, OrderStatus::Filled);
+    assert_eq!(report.quantity, Quantity::from("0.166666666"));
+    assert_eq!(report.filled_qty, report.quantity);
+    assert_eq!(
+        report.client_order_id,
+        Some(ClientOrderId::from("manual-filled"))
+    );
+    let fills = mass.fill_reports();
+    assert_eq!(fills.len(), 1);
+    let executions = &fills[&venue];
+    assert_eq!(executions.len(), 2);
+    assert_ne!(executions[0].trade_id, executions[1].trade_id);
+    assert_eq!(executions[0].last_qty, Quantity::from("0.1"));
+    assert_eq!(executions[0].last_px, Price::from("599.99"));
+    assert_eq!(executions[1].last_qty, Quantity::from("0.066666666"));
+    assert_eq!(executions[1].last_px, Price::from("600.015"));
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    assert_eq!(
+        mass.position_reports()[&instrument][0].quantity,
+        Quantity::from(position)
+    );
+
+    let query = GenerateOrderStatusReport::new(
+        UUID4::new(),
+        0.into(),
+        Some(instrument),
+        None,
+        Some(VenueOrderId::from(UNRESOLVED)),
+        None,
+        None,
+    );
+    let error = client
+        .generate_order_status_report(&query)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(UNRESOLVED));
+    server.abort();
 }
 
 #[rstest]

@@ -237,6 +237,30 @@ fn order_row(id: usize, submitted: &str, symbol: &str) -> Value {
 }
 
 #[rstest]
+#[case::missing("us_equity", "simple", None)]
+#[case::zero("us_equity", "simple", Some("0"))]
+#[case::negative("us_equity", "", Some("-1"))]
+#[case::option("us_option", "simple", Some("10"))]
+#[case::group("us_equity", "bracket", Some("10"))]
+fn missing_shares_require_a_positive_simple_equity_notional(
+    #[case] asset: &str,
+    #[case] class: &str,
+    #[case] amount: Option<&str>,
+) {
+    let mut row = order_row(42, EARLY, "SPY");
+    row["asset_class"] = json!(asset);
+    row["order_class"] = json!(class);
+    row["side"] = json!("buy");
+    row["notional"] = json!(amount);
+    let order: BrokerOrder = serde_json::from_value(row).unwrap();
+    assert!(!order.unknown_notional_quantity());
+    let error = order
+        .to_report(AccountId::from("ALPACA-001"), None, 0.into())
+        .unwrap_err();
+    assert!(error.to_string().contains("missing base quantity"));
+}
+
+#[rstest]
 #[case::all(false, false)]
 #[case::option_contract(true, false)]
 #[case::bounded(false, true)]

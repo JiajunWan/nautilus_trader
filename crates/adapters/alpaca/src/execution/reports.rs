@@ -174,6 +174,7 @@ pub(super) struct BrokerOrder {
     pub order_type: String,
     pub time_in_force: String,
     pub qty: Option<Decimal>,
+    pub notional: Option<Decimal>,
     pub ratio_qty: Option<Decimal>,
     pub filled_qty: Decimal,
     pub filled_at: Option<String>,
@@ -319,7 +320,10 @@ impl BrokerOrder {
             parse_order_type(&self.order_type)?,
             parse_time_in_force(&self.time_in_force)?,
             parse_order_status(&self.status)?,
-            quantity(self.qty.context("Alpaca order missing base quantity")?)?,
+            quantity(
+                self.base_quantity()
+                    .with_context(|| format!("Alpaca order {} missing base quantity", self.id))?,
+            )?,
             quantity(self.filled_qty)?,
             ts_accepted,
             ts_last,
@@ -385,6 +389,35 @@ impl BrokerOrder {
             .is_none_or(|class| matches!(class, "" | "simple"))
     }
 
+    pub(super) fn is_notional(&self) -> bool {
+        self.qty.is_none()
+            && self.asset_class == "us_equity"
+            && self.is_simple()
+            && self.notional.is_some_and(|amount| amount > Decimal::ZERO)
+    }
+
+    // A cash amount has no fixed share count. Only a complete fill establishes it.
+    fn base_quantity(&self) -> Option<Decimal> {
+        self.qty.or_else(|| {
+            (self.is_notional() && self.status == "filled" && self.filled_qty > Decimal::ZERO)
+                .then_some(self.filled_qty)
+        })
+    }
+
+    pub(super) fn unknown_notional_quantity(&self) -> bool {
+        self.is_notional() && self.base_quantity().is_none()
+    }
+
+    pub(super) fn warn_unknown_quantity(&self) {
+        if self.unknown_notional_quantity() {
+            log::warn!(
+                "Omitting Alpaca notional order {} and its executions: unknown share quantity (status {})",
+                self.id,
+                self.status
+            );
+        }
+    }
+
     pub(super) fn supports_fill_recovery(&self) -> bool {
         self.is_simple()
             && self.replaced_by.is_none()
@@ -393,7 +426,10 @@ impl BrokerOrder {
 
     pub(super) fn supported(&self) -> bool {
         match self.asset_class.as_str() {
-            "us_equity" => self.order_class.as_deref() != Some("mleg"),
+            // A fill without a representable parent can create a synthetic external order.
+            "us_equity" => {
+                self.order_class.as_deref() != Some("mleg") && !self.unknown_notional_quantity()
+            }
             "us_option" => {
                 self.is_simple()
                     && is_option_symbol(&self.symbol)

@@ -1774,7 +1774,10 @@ async fn supported_fills(
         } else {
             let order = reports::exact_order(http, venue_id).await?;
             lock_state(state)?.ensure_group_resolved(&order)?;
-            let supported = order.supported();
+            // A position sweep dispatches each execution in isolation. Import a new
+            // notional order with its fills first so no synthetic order is created.
+            let supported =
+                order.supported() && (cmd.venue_order_id.is_some() || !order.is_notional());
             supported_by_order.insert(venue_id, supported);
             supported
         };

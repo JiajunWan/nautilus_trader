@@ -93,6 +93,17 @@ impl PendingFills {
         self.orders.is_empty()
     }
 
+    // A shared-account cash order must not prevent recovery of tracked orders.
+    pub(super) fn discard_unresolved_notionals(&mut self) {
+        self.orders.retain(|venue, pending| {
+            if pending.order.is_notional() {
+                log::warn!("Incomplete execution history for Alpaca notional order {venue}");
+                return false;
+            }
+            true
+        });
+    }
+
     pub(super) fn incomplete(&self) -> anyhow::Error {
         let missing: Vec<_> = self
             .orders
@@ -129,6 +140,10 @@ impl PendingFills {
         mut fills: Vec<FillReport>,
     ) -> anyhow::Result<()> {
         let venue = order.venue_id()?;
+        if order.unknown_notional_quantity() {
+            order.warn_unknown_quantity();
+            return Ok(());
+        }
         let Some(mut report) =
             state.order_report(&order, emitter.account_id(), self.query_client, now())?
         else {
@@ -153,20 +168,36 @@ impl PendingFills {
         state.confirm_replacement(&order, emitter, None)?;
         let confirms_venue =
             report.client_order_id.and_then(|id| state.venue_for(id)) == Some(venue);
-        if order.supports_fill_recovery()
-            && (confirms_venue || order.confirmed_predecessor().is_some())
-            && let Some(evidence) = state.fill_evidence(&report)
+        let notional = order.is_notional();
+        let evidence = if notional {
+            None
+        } else {
+            state.fill_evidence(&report)
+        };
+        if notional
+            || (order.supports_fill_recovery()
+                && (confirms_venue || order.confirmed_predecessor().is_some())
+                && evidence.is_some())
         {
-            let mut missing =
-                missing_fills(state, &report, &evidence, expected.as_ref(), &mut fills);
-            if !confirms_venue || !missing.is_empty() {
-                // A successor that could not be bound needs the intervening broker rows.
-                if !confirms_venue && missing.is_empty() {
-                    missing.insert(venue, Decimal::ZERO);
+            // For an external notional order no partial could be published before the
+            // total was known. Each attempt must cover the complete UUID history.
+            let mut missing = missing_fills(
+                state,
+                &report,
+                evidence.as_ref(),
+                expected.as_ref(),
+                &mut fills,
+            );
+            if !notional && !confirms_venue && missing.is_empty() {
+                missing.insert(venue, Decimal::ZERO);
+            }
+            if !missing.is_empty() {
+                if !notional {
+                    fills.retain(|fill| {
+                        state.client_for(fill.venue_order_id) == report.client_order_id
+                    });
+                    publish_fills(state, emitter, fills)?;
                 }
-                fills
-                    .retain(|fill| state.client_for(fill.venue_order_id) == report.client_order_id);
-                publish_fills(state, emitter, fills)?;
                 self.orders.insert(
                     venue,
                     PendingOrder {
@@ -455,6 +486,9 @@ impl LiveFillRetry {
                 order.report.filled_qty,
                 order.missing
             );
+            if order.order.is_notional() {
+                pending.orders.remove(&self.venue);
+            }
             return None;
         }
         self.attempt
@@ -473,7 +507,11 @@ impl PendingOrder {
         let order = self.order.clone();
         let report = self.report.clone();
         let expected = self.expected.clone();
-        let known = state.fill_evidence(&report).map(|e| e.by_venue.clone());
+        let known = if order.is_notional() {
+            Some(HashMap::new())
+        } else {
+            state.fill_evidence(&report).map(|e| e.by_venue.clone())
+        };
         async move {
             let venue = report.venue_order_id;
             let plan = recovery_plan(http, &order, &report, expected, &predecessors).await;
@@ -600,7 +638,7 @@ fn publish_fills(
 fn missing_fills(
     state: &OrderState,
     report: &OrderStatusReport,
-    evidence: &FillEvidence<'_>,
+    evidence: Option<&FillEvidence<'_>>,
     expected: Option<&FillQuantities>,
     fills: &mut Vec<FillReport>,
 ) -> FillQuantities {
@@ -608,14 +646,15 @@ fn missing_fills(
     let mut seen = HashSet::new();
     fills.retain_mut(|fill| {
         let belongs = fill.venue_order_id == report.venue_order_id
-            || (state.is_superseded(fill.venue_order_id)
+            || (evidence.is_some()
+                && state.is_superseded(fill.venue_order_id)
                 && state.client_for(fill.venue_order_id) == report.client_order_id);
         let new = belongs
             && fill.instrument_id == report.instrument_id
             && fill.account_id == report.account_id
             && Some(fill.order_side) == report.order_side
             && !fill.last_qty.is_zero()
-            && !evidence.seen.contains(&fill.trade_id)
+            && !evidence.is_some_and(|e| e.seen.contains(&fill.trade_id))
             && seen.insert(fill.trade_id);
         if new {
             fill.client_order_id = report.client_order_id;
@@ -625,7 +664,7 @@ fn missing_fills(
     });
     fills.sort_unstable_by_key(|fill| (fill.ts_event, fill.trade_id));
 
-    if let Some(expected) = expected {
+    if let (Some(expected), Some(evidence)) = (expected, evidence) {
         let mut expected = expected.clone();
         set_current_target(report, &mut expected);
         expected
@@ -637,8 +676,16 @@ fn missing_fills(
             })
             .collect()
     } else {
-        let accounted = evidence.total + new_by_venue.values().sum::<Decimal>();
+        let accounted =
+            evidence.map_or(Decimal::ZERO, |e| e.total) + new_by_venue.values().sum::<Decimal>();
         let gap = report.filled_qty.as_decimal() - accounted;
+        if evidence.is_none() && gap < Decimal::ZERO {
+            log::warn!(
+                "Excess fills for Alpaca notional order {}",
+                report.venue_order_id
+            );
+            return BTreeMap::from([(report.venue_order_id, gap)]);
+        }
         if gap > Decimal::ZERO {
             return BTreeMap::from([(report.venue_order_id, gap)]);
         }
