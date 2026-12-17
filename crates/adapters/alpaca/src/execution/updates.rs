@@ -147,6 +147,27 @@ struct TerminalOrder {
     fills: HashSet<TradeId>,
 }
 
+pub(super) fn cached_fill_quantities(order: &OrderAny) -> HashMap<VenueOrderId, Decimal> {
+    let mut quantities = HashMap::<_, Decimal>::new();
+    let mut fills = HashSet::new();
+    let mut voids = HashSet::new();
+
+    // Count each execution once and subtract only its latest cumulative void
+    for event in order.events_ref().iter().rev() {
+        match event {
+            OrderEventAny::Filled(fill) if fills.insert(fill.trade_id) => {
+                *quantities.entry(fill.venue_order_id).or_default() += fill.last_qty.as_decimal();
+            }
+            OrderEventAny::FillVoided(voided) if voids.insert(voided.trade_id) => {
+                *quantities.entry(voided.venue_order_id).or_default() -=
+                    voided.voided_qty.as_decimal();
+            }
+            _ => {}
+        }
+    }
+    quantities
+}
+
 fn can_compact(order: &OrderAny) -> bool {
     // Groups and spreads still use the order definition to resolve legs and late updates
     order.order_list_id().is_none()
@@ -339,9 +360,10 @@ impl OrderState {
             .insert(client_id.to_string(), client_id);
         let venue_id = order.venue_order_id();
         for previous in order.venue_order_ids() {
-            self.bind_venue_id(*previous, client_id);
-            if Some(*previous) != venue_id {
-                self.active.superseded.insert(*previous);
+            if Some(*previous) == venue_id {
+                self.bind_venue_id(*previous, client_id);
+            } else {
+                self.bind_predecessor(*previous, client_id);
             }
         }
         let entry = self.tracked.entry(client_id).and_modify(|tracked| {
@@ -370,20 +392,7 @@ impl OrderState {
             if option_spread::is_spread(order.instrument_id()) {
                 self.combos.insert(client_id);
             }
-            let mut filled_by_venue = HashMap::new();
-            for event in order.events() {
-                match event {
-                    OrderEventAny::Filled(fill) => {
-                        *filled_by_venue.entry(fill.venue_order_id).or_default() +=
-                            fill.last_qty.as_decimal();
-                    }
-                    OrderEventAny::FillVoided(voided) => {
-                        *filled_by_venue.entry(voided.venue_order_id).or_default() -=
-                            voided.voided_qty.as_decimal();
-                    }
-                    _ => {}
-                }
-            }
+            let filled_by_venue = cached_fill_quantities(order);
             entry.insert(TrackedOrder {
                 status: order.status(),
                 accepted: order.ts_accepted().is_some(),
@@ -415,6 +424,11 @@ impl OrderState {
 
     pub(super) fn bind_venue_id(&mut self, venue_id: VenueOrderId, client_id: ClientOrderId) {
         self.venue_client_ids.insert(venue_id, client_id);
+    }
+
+    pub(super) fn bind_predecessor(&mut self, venue: VenueOrderId, client: ClientOrderId) {
+        self.active.superseded.insert(venue);
+        self.bind_venue_id(venue, client);
     }
 
     pub(super) fn register_alias(&mut self, broker_id: String, client_id: ClientOrderId) {

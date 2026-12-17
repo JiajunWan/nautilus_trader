@@ -569,7 +569,7 @@ and [index options](https://docs.alpaca.markets/us/docs/index-options).
 ## Execution reconciliation
 
 Enable LiveNode startup reconciliation to restore Alpaca orders, executions,
-and positions. The historical lookback bounds activity collection. Startup
+and positions. The historical lookback bounds the account-wide activity query. Startup
 also queries all working orders, including orders submitted before the lookback,
 and retrieves missing order records for fills inside the window. After a successful
 account positions query, startup reports a flat position for each previously
@@ -685,14 +685,21 @@ in-flight order query finds a fill gap on a tracked order, it uses the same
 quantity check as reconnect recovery. It publishes available fills and leaves
 an incomplete status for a subsequent update or query.
 
-During bounded startup reconciliation, the adapter checks newly submitted, standalone
-equity and single-leg option orders against the distinct fills returned for each broker
-order ID. If these fills account for less than the order's cumulative filled quantity,
-it returns the available reports and marks the window incomplete. Replacement chains
-and orders submitted before the window are excluded from this quantity check.
-If a bounded snapshot omits broker-reported combo leg fill activities, it also
-marks the window incomplete and preserves the available orders, fills, and
-positions.
+Before reading positions, startup compares the cumulative filled quantity of each
+working standalone equity or single-leg option order with distinct executions in
+the cache, REST history, and private stream. It also checks standalone orders
+submitted and closed inside the lookback. Cached trades count toward coverage
+and stay out of the returned fills.
+
+For a shortfall, startup queries `FILL` activities once per affected broker UUID
+with bounded concurrency. This order-specific query can recover executions before
+the lookback. Confirmed replacement rows split the cumulative quantity by UUID,
+and each fill keeps the UUID where it executed. Ordinary fill report requests
+continue to respect their time bounds.
+
+If a history lookup fails, executions remain missing, or the adapter omits combo
+leg activities, it preserves available reports and marks bounded history incomplete.
+Conflicting order identities, instruments, or sides fail reconciliation.
 
 An order placed outside Nautilus is imported by the execution engine as an
 external order. To claim external orders at startup, configure

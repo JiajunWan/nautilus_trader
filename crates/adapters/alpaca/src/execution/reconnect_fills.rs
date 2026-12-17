@@ -24,7 +24,7 @@ use std::{
 
 use anyhow::ensure;
 use futures_util::{
-    FutureExt, StreamExt,
+    FutureExt, Stream, StreamExt,
     stream::{self, BoxStream},
 };
 use nautilus_common::messages::ExecutionReport;
@@ -40,7 +40,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::{
     RecoveryAttempt, lock_state, now, order_fills,
-    reconciliation::MAX_ORDER_LOOKUPS,
+    reconciliation::{FillCoverage, MAX_ORDER_LOOKUPS},
     recovery_backoff,
     reports::{self, BrokerOrder},
     retryable_recovery_error,
@@ -50,7 +50,7 @@ use crate::http::AlpacaHttpClient;
 
 const FILL_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
-type FillQuantities = BTreeMap<VenueOrderId, Decimal>;
+pub(super) type FillQuantities = BTreeMap<VenueOrderId, Decimal>;
 
 #[derive(Debug)]
 struct PendingOrder {
@@ -513,38 +513,67 @@ impl PendingOrder {
             state.fill_evidence(&report).map(|e| e.by_venue.clone())
         };
         async move {
-            let venue = report.venue_order_id;
-            let plan = recovery_plan(http, &order, &report, expected, &predecessors).await;
-            let targets: Vec<_> = match (&plan, known) {
-                (Ok((_, expected)), Some(known)) => expected
-                    .iter()
-                    .filter(|(id, qty)| **qty > known.get(id).copied().unwrap_or_default())
-                    .map(|(&id, _)| id)
-                    .collect(),
-                _ => Vec::new(),
-            };
-            stream::iter([(
-                venue,
-                plan.map(|(history, expected)| RecoveryStep::Plan(history, expected)),
-            )])
-            .chain(stream::iter(targets).then(move |id| {
-                let report = report.clone();
-                async move {
-                    (
-                        venue,
-                        order_fills(http, &report, id)
-                            .await
-                            .map(RecoveryStep::Fills)
-                            .map_err(|e| {
-                                e.context(format!("Alpaca fill query failed for order {id}"))
-                            }),
-                    )
-                }
-            }))
+            recovery_reads(
+                http,
+                &order,
+                report,
+                expected,
+                &predecessors,
+                known.as_ref(),
+            )
+            .await
         }
         .flatten_stream()
         .boxed()
     }
+}
+
+/// Plans one pass over a logical order and reads only the UUIDs with missing executions.
+pub(super) async fn recovery_reads<'a>(
+    http: &'a AlpacaHttpClient,
+    order: &BrokerOrder,
+    report: OrderStatusReport,
+    expected: Option<FillQuantities>,
+    predecessors: &BTreeMap<String, BrokerOrder>,
+    known: Option<&HashMap<VenueOrderId, Decimal>>,
+) -> impl Stream<Item = ReadStep> + use<'a> {
+    let venue = report.venue_order_id;
+    let plan = recovery_plan(http, order, &report, expected, predecessors).await;
+    let targets: Vec<_> = match (&plan, known) {
+        (Ok((_, expected)), Some(known)) => {
+            missing_quantities(expected, known).into_keys().collect()
+        }
+        _ => Vec::new(),
+    };
+    stream::iter([(
+        venue,
+        plan.map(|(history, expected)| RecoveryStep::Plan(history, expected)),
+    )])
+    .chain(stream::iter(targets).then(move |id| {
+        let report = report.clone();
+        async move {
+            (
+                venue,
+                order_fills(http, &report, id)
+                    .await
+                    .map(RecoveryStep::Fills)
+                    .map_err(|e| e.context(format!("Alpaca fill query failed for order {id}"))),
+            )
+        }
+    }))
+}
+
+fn missing_quantities(
+    expected: &FillQuantities,
+    known: &HashMap<VenueOrderId, Decimal>,
+) -> FillQuantities {
+    expected
+        .iter()
+        .filter_map(|(&venue, qty)| {
+            let gap = *qty - known.get(&venue).copied().unwrap_or_default();
+            (gap > Decimal::ZERO).then_some((venue, gap))
+        })
+        .collect()
 }
 
 async fn recovery_plan(
@@ -642,8 +671,7 @@ fn missing_fills(
     expected: Option<&FillQuantities>,
     fills: &mut Vec<FillReport>,
 ) -> FillQuantities {
-    let mut new_by_venue = HashMap::<_, Decimal>::new();
-    let mut seen = HashSet::new();
+    let mut added = FillCoverage::default();
     fills.retain_mut(|fill| {
         let belongs = fill.venue_order_id == report.venue_order_id
             || (evidence.is_some()
@@ -655,10 +683,10 @@ fn missing_fills(
             && Some(fill.order_side) == report.order_side
             && !fill.last_qty.is_zero()
             && !evidence.is_some_and(|e| e.seen.contains(&fill.trade_id))
-            && seen.insert(fill.trade_id);
+            && added.record(fill);
+
         if new {
             fill.client_order_id = report.client_order_id;
-            *new_by_venue.entry(fill.venue_order_id).or_default() += fill.last_qty.as_decimal();
         }
         new
     });
@@ -667,17 +695,14 @@ fn missing_fills(
     if let (Some(expected), Some(evidence)) = (expected, evidence) {
         let mut expected = expected.clone();
         set_current_target(report, &mut expected);
-        expected
-            .into_iter()
-            .filter_map(|(venue, expected)| {
-                let known = evidence.by_venue.get(&venue).copied().unwrap_or_default()
-                    + new_by_venue.get(&venue).copied().unwrap_or_default();
-                (expected > known).then(|| (venue, expected - known))
-            })
-            .collect()
+
+        for (&venue, &qty) in evidence.by_venue {
+            *added.by_venue.entry(venue).or_default() += qty;
+        }
+        missing_quantities(&expected, &added.by_venue)
     } else {
         let accounted =
-            evidence.map_or(Decimal::ZERO, |e| e.total) + new_by_venue.values().sum::<Decimal>();
+            evidence.map_or(Decimal::ZERO, |e| e.total) + added.by_venue.values().sum::<Decimal>();
         let gap = report.filled_qty.as_decimal() - accounted;
         if evidence.is_none() && gap < Decimal::ZERO {
             log::warn!(

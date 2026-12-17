@@ -24,20 +24,23 @@ use anyhow::ensure;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nautilus_common::cache::Cache;
 use nautilus_core::UnixNanos;
-use nautilus_live::ExecutionEventEmitter;
+use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
 use nautilus_model::{
     enums::PositionSide,
-    identifiers::{AccountId, ClientOrderId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, TradeId, VenueOrderId},
     instruments::InstrumentAny,
     orders::Order,
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::Quantity,
 };
+use nautilus_network::http::HttpClientError;
+use rust_decimal::Decimal;
 
 use super::{
     combos, lock_state,
+    reconnect_fills::{RecoveryStep, recovery_reads},
     reports::{self, BrokerOrder, FillActivity},
-    updates::OrderState,
+    updates::{OrderState, cached_fill_quantities},
 };
 use crate::{
     common::ALPACA,
@@ -185,11 +188,92 @@ pub(super) fn append_flat_positions(
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct FillCoverage {
+    seen: HashSet<TradeId>,
+    pub(super) by_venue: HashMap<VenueOrderId, Decimal>,
+}
+
+impl FillCoverage {
+    pub(super) fn record(&mut self, fill: &FillReport) -> bool {
+        self.add(
+            fill.venue_order_id,
+            fill.trade_id,
+            fill.last_qty.as_decimal(),
+        )
+    }
+
+    fn add(&mut self, venue: VenueOrderId, trade: TradeId, qty: Decimal) -> bool {
+        if !self.seen.insert(trade) {
+            return false;
+        }
+        *self.by_venue.entry(venue).or_default() += qty;
+        true
+    }
+
+    fn include_cached(&mut self, cache: &Cache, report: &OrderStatusReport) -> anyhow::Result<()> {
+        let Some(order) = report.client_order_id.and_then(|id| cache.order_ref(&id)) else {
+            return Ok(());
+        };
+        ensure!(
+            order.account_id().is_none_or(|id| id == report.account_id)
+                && order.instrument_id() == report.instrument_id
+                && Some(order.order_side()) == report.order_side,
+            "Alpaca order {} conflicts with cached order {}",
+            report.venue_order_id,
+            order.client_order_id(),
+        );
+        self.seen.extend(order.trade_ids().into_iter().copied());
+        self.by_venue.extend(cached_fill_quantities(&order));
+        Ok(())
+    }
+
+    fn missing(
+        &self,
+        row: &BrokerOrder,
+        orders: &BTreeMap<String, BrokerOrder>,
+    ) -> anyhow::Result<Decimal> {
+        let quantity = |id| self.by_venue.get(&id).copied().unwrap_or_default();
+        let mut remaining = row.filled_qty - quantity(row.venue_id()?);
+        let history = confirmed_history(row, orders)?;
+
+        for previous in &history {
+            remaining -= quantity(previous.venue_id()?);
+        }
+
+        // A cached execution can cover an older UUID absent from the bounded order snapshot
+        if let Some(id) = history.first().copied().unwrap_or(row).replaces.as_deref() {
+            remaining -= quantity(VenueOrderId::new_checked(id)?);
+        }
+        Ok(remaining)
+    }
+}
+
+fn confirmed_history<'a>(
+    row: &'a BrokerOrder,
+    orders: &'a BTreeMap<String, BrokerOrder>,
+) -> anyhow::Result<Vec<&'a BrokerOrder>> {
+    let mut history = Vec::new();
+    let mut current = row;
+
+    while let Some(previous) = current.replaces.as_ref().and_then(|id| orders.get(id)) {
+        ensure!(
+            previous.links_to(current) && history.len() < orders.len(),
+            "Invalid Alpaca replacement history for {}",
+            row.id,
+        );
+        history.push(previous);
+        current = previous;
+    }
+    history.reverse();
+    Ok(history)
+}
+
 pub(super) struct Snapshot {
     pub(super) orders: BTreeMap<String, BrokerOrder>,
     probed_orders: HashMap<ClientOrderId, String>,
     activities: Vec<FillActivity>,
-    streamed: Vec<(BrokerOrder, FillReport)>,
+    fills: Vec<FillReport>,
     pub(super) complete: bool,
 }
 
@@ -322,7 +406,7 @@ pub(super) async fn snapshot(
         orders,
         probed_orders,
         activities,
-        streamed: Vec::new(),
+        fills: Vec::new(),
         complete,
     })
 }
@@ -376,15 +460,19 @@ impl Snapshot {
                 anyhow::bail!("Alpaca private session changed during startup");
             };
             // An execution already in the earlier activity read predates this position read.
-            let changed = pending[before..].iter().any(|(row, _)| {
+            let changed = pending[before..].iter().any(|(row, fill)| {
                 !self
-                    .activities
+                    .fills
                     .iter()
-                    .any(|a| a.order_id == row.id && a.cum_qty == row.filled_qty)
+                    .any(|known| known.trade_id == fill.trade_id)
+                    && !self
+                        .activities
+                        .iter()
+                        .any(|a| a.order_id == row.id && a.cum_qty == row.filled_qty)
             });
             if !changed && previous.is_subset(&current) {
                 // Seal both sides under the same lock used by private-stream dispatch.
-                self.streamed = startup.pending.take().unwrap_or_default();
+                self.merge_stream_fills(startup.pending.take().unwrap_or_default())?;
                 return Ok((positions, parents));
             }
             previous = current;
@@ -441,9 +529,11 @@ impl Snapshot {
         })
     }
 
-    fn merge_stream_fills(&mut self, cache: &Cache) -> anyhow::Result<Vec<FillReport>> {
-        let mut fills = Vec::new();
-        for (row, fill) in self.streamed.drain(..) {
+    fn merge_stream_fills(
+        &mut self,
+        pending: Vec<(BrokerOrder, FillReport)>,
+    ) -> anyhow::Result<()> {
+        for (row, fill) in pending {
             if let Some(rest) = self.orders.get(&row.id) {
                 ensure!(
                     rest.same_product_and_side(&row),
@@ -457,30 +547,160 @@ impl Snapshot {
                 self.orders.insert(row.id.clone(), row);
             }
 
-            // Dispatch records a fill before the engine applies it. Only the cache proves application.
-            if !fill
-                .client_order_id
-                .and_then(|id| cache.order(&id))
-                .is_some_and(|order| order.trade_ids().contains(&&fill.trade_id))
-            {
-                fills.push(fill);
+            self.fills.push(fill);
+        }
+        Ok(())
+    }
+
+    fn check_fills(
+        row: &BrokerOrder,
+        report: &OrderStatusReport,
+        start: Option<UnixNanos>,
+    ) -> bool {
+        !report.filled_qty.is_zero()
+            && row.supports_fill_recovery()
+            && (!report.order_status.is_closed()
+                || (row.replaces.is_none()
+                    && start.is_some_and(|start| report.ts_accepted >= start)))
+    }
+
+    pub(super) async fn recover_startup_fills(
+        &mut self,
+        read: &StartupRead<'_>,
+        http: &AlpacaHttpClient,
+        core: &ExecutionClientCore,
+        start: Option<UnixNanos>,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let mut known = FillCoverage::default();
+        let mut targets = Vec::new();
+        {
+            let mut state = lock_state(read.state)?;
+            let Some(pending) = state.startup.pending.as_mut() else {
+                anyhow::bail!("Alpaca private session changed during startup");
+            };
+            self.merge_stream_fills(std::mem::take(pending))?;
+            let cache = core.cache();
+
+            for row in self.orders.values().filter(|row| {
+                row.supported() && row.supports_fill_recovery() && !row.filled_qty.is_zero()
+            }) {
+                if let Some(report) = state.order_report(row, core.account_id, None, ts_init)?
+                    && Self::check_fills(row, &report, start)
+                {
+                    known.include_cached(&cache, &report)?;
+                    targets.push((row, report));
+                }
             }
         }
-        Ok(fills)
+
+        if targets.is_empty() {
+            return Ok(());
+        }
+
+        for (activity, row) in self.simple_fills() {
+            let venue = row.venue_id()?;
+            known.add(
+                venue,
+                reports::trade_id(venue, activity.cum_qty)?,
+                activity.qty,
+            );
+        }
+
+        for fill in &self.fills {
+            known.record(fill);
+        }
+
+        let orders = &self.orders;
+        let mut gaps = Vec::new();
+
+        for (row, report) in targets {
+            if known.missing(row, orders)? > Decimal::ZERO {
+                gaps.push((row, report));
+            }
+        }
+
+        let quantities = &known.by_venue;
+        let results = stream::iter(gaps)
+            .map(|(row, report)| async move {
+                recovery_reads(http, row, report, None, orders, Some(quantities))
+                    .await
+                    .collect::<Vec<_>>()
+                    .await
+            })
+            .buffered(MAX_ORDER_LOOKUPS)
+            .collect::<Vec<_>>()
+            .await;
+
+        for (venue, result) in results.into_iter().flatten() {
+            match result {
+                Ok(RecoveryStep::Plan(history, _)) => {
+                    for row in history {
+                        self.orders.insert(row.id.clone(), row);
+                    }
+                }
+                Ok(RecoveryStep::Fills(fills)) => self.fills.extend(fills),
+                Err(e) if e.is::<AlpacaApiError>() || e.is::<HttpClientError>() => {
+                    log::warn!("Cannot recover Alpaca fills for order {venue}: {e:#}");
+                    self.complete = false;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn append_fill_history(
+        &self,
+        row: &BrokerOrder,
+        report: &mut OrderStatusReport,
+        state: &mut OrderState,
+        cache: &Cache,
+        emitter: &ExecutionEventEmitter,
+        orders: &mut Vec<OrderStatusReport>,
+    ) -> anyhow::Result<()> {
+        let Some(client) = report.client_order_id else {
+            return Ok(());
+        };
+
+        if !report.order_status.is_open() || row.confirmed_predecessor().is_none() {
+            return Ok(());
+        }
+
+        if cache.order_exists(&client) {
+            // A fill on the previous UUID alone cannot advance the cached order
+            return state.confirm_replacement(row, emitter, None);
+        }
+
+        // The engine groups external fills by the proven UUID history, oldest first
+        for previous in confirmed_history(row, &self.orders)? {
+            let prior = previous.to_report(report.account_id, Some(client), report.ts_init)?;
+            ensure!(
+                prior.order_status.is_closed()
+                    && cache.client_order_id(&prior.venue_order_id).is_none(),
+                "Unconfirmed external Alpaca predecessor {}",
+                previous.id,
+            );
+            report.ts_accepted = report.ts_accepted.min(prior.ts_accepted);
+            state.bind_predecessor(prior.venue_order_id, client);
+            orders.push(prior);
+        }
+        Ok(())
     }
 
     pub(super) fn mass_reports(
         &mut self,
         state: &mut OrderState,
         cache: &Cache,
-        account_id: AccountId,
+        emitter: &ExecutionEventEmitter,
         start: Option<UnixNanos>,
         ts_init: UnixNanos,
     ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<FillReport>)> {
-        let streamed = self.merge_stream_fills(cache)?;
+        let account_id = emitter.account_id();
+        let mut known = FillCoverage::default();
         let mut orders = Vec::new();
         let mut fills = Vec::new();
-        let mut missing_qty = HashMap::new();
+        let mut checked = Vec::new();
         let mut omitted_notional_fills = false;
         for order in self.orders.values() {
             if order.unknown_notional_quantity() && !order.filled_qty.is_zero() {
@@ -498,16 +718,22 @@ impl Snapshot {
             if order.replaced_by.is_some() {
                 continue;
             }
-            if let Some(report) = state.order_report(order, account_id, None, ts_init)? {
-                Self::ensure_working_order_instrument(cache, &report)?;
 
-                // Only a new, standalone order has its entire execution history in this window.
-                if start.is_some_and(|start| report.ts_accepted >= start)
-                    && !report.filled_qty.is_zero()
-                    && order.is_simple()
-                    && order.replaces.is_none()
-                {
-                    missing_qty.insert(report.venue_order_id, report.filled_qty.as_decimal());
+            if let Some(mut report) = state.order_report(order, account_id, None, ts_init)? {
+                Self::ensure_working_order_instrument(cache, &report)?;
+                known.include_cached(cache, &report)?;
+
+                if Self::check_fills(order, &report, start) {
+                    checked.push(order);
+
+                    self.append_fill_history(
+                        order,
+                        &mut report,
+                        state,
+                        cache,
+                        emitter,
+                        &mut orders,
+                    )?;
                 }
                 state.apply_snapshot(order, &report)?;
                 orders.push(report);
@@ -529,23 +755,14 @@ impl Snapshot {
                 continue;
             };
             let id = order.report_client_id(state.broker_order_client_id(order)?)?;
-            let fill = activity.to_report(account_id, Some(id), ts_init)?;
+            let fill = activity.order_fill(order, account_id, Some(id), ts_init)?;
             fills.push(fill);
         }
-        if !streamed.is_empty() || !missing_qty.is_empty() {
-            let mut seen = HashSet::new();
-            let mut account_for = |fill: &FillReport| {
-                let first = seen.insert(fill.trade_id);
-                if first && let Some(missing) = missing_qty.get_mut(&fill.venue_order_id) {
-                    *missing -= fill.last_qty.as_decimal();
-                }
-                first
-            };
-            for fill in &fills {
-                account_for(fill);
-            }
-            fills.extend(streamed.into_iter().filter(account_for));
-        }
+        // Dispatch can precede application. Only the cache proves that a fill was booked
+        fills.append(&mut self.fills);
+        fills.retain(|fill| known.record(fill));
+        fills.sort_by_key(|fill| fill.ts_event);
+
         if omitted_notional_fills {
             self.complete = false;
         }
@@ -555,8 +772,12 @@ impl Snapshot {
             );
             self.complete = false;
         }
-        for (venue_id, missing) in missing_qty {
-            if missing > rust_decimal::Decimal::ZERO {
+
+        for row in checked {
+            let missing = known.missing(row, &self.orders)?;
+
+            if missing > Decimal::ZERO {
+                let venue_id = &row.id;
                 log::warn!(
                     "Alpaca startup fill reports for order {venue_id} are short by {missing}"
                 );
@@ -643,7 +864,7 @@ mod tests {
         }))
         .unwrap();
         let mut snapshot = Snapshot {
-            streamed: Vec::new(),
+            fills: Vec::new(),
             orders: BTreeMap::from([("parent".into(), open_parent)]),
             activities: vec![],
             probed_orders: HashMap::new(),

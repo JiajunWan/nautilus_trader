@@ -17,7 +17,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     sync::{
         Arc,
@@ -29,6 +29,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{Path, Query},
+    http::StatusCode,
     routing::get,
 };
 use nautilus_alpaca::{
@@ -208,10 +209,10 @@ async fn startup_retains_old_working_orders_and_resolves_fill_only_orders(
 #[case::repeated_fill(&[2, 2], true, None, false)]
 #[case::distinct_fills(&[1, 2], true, None, true)]
 #[case::newer_fills(&[1, 2, 3], true, None, true)]
-#[case::old_order(&[], false, None, true)]
-#[case::successor(&[], true, Some("previous"), true)]
+#[case::old_order(&[], false, None, false)]
+#[case::missing_predecessor(&[], true, Some("previous"), false)]
 #[tokio::test]
-async fn startup_checks_distinct_fills_for_new_standalone_orders(
+async fn startup_checks_distinct_fills_for_standalone_orders(
     #[case] cumulative: &[u32],
     #[case] recent: bool,
     #[case] replaces: Option<&str>,
@@ -240,12 +241,21 @@ async fn startup_checks_distinct_fills_for_new_standalone_orders(
             })
         })
         .collect::<Vec<_>>();
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let observed = lookups.clone();
     let router = Router::new()
         .route("/v2/orders", get(move |Query(query): Query<HashMap<String, String>>| async move {
             let include = if query["status"] == "open" { !filled } else { recent };
             Json(if include { vec![order] } else { Vec::new() })
         }))
-        .route("/v2/account/activities/FILL", get(move || async move { Json(fills) }))
+        .route("/v2/account/activities/FILL", get(move |Query(query): Query<HashMap<String, String>>| async move {
+            if let Some(id) = query.get("order_id") {
+                assert_eq!(id, "venue-a");
+                assert!(!query.contains_key("after"));
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+            Json(fills)
+        }))
         .route("/v2/positions", get(move || async move { Json(json!([{
             "symbol": symbol, "asset_class": class, "qty": "2", "side": "long", "avg_entry_price": "10"
         }])) }));
@@ -262,8 +272,85 @@ async fn startup_checks_distinct_fills_for_new_standalone_orders(
     assert_eq!(mass.position_reports().len(), 1);
     assert_eq!(
         mass.fill_reports().values().map(Vec::len).sum::<usize>(),
-        cumulative.len()
+        cumulative.iter().collect::<HashSet<_>>().len()
     );
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        usize::from(!complete && replaces.is_none())
+    );
+    server.abort();
+}
+
+#[rstest]
+#[case::unavailable(None)]
+#[case::wrong_order(Some(("order_id", "another")))]
+#[case::wrong_symbol(Some(("symbol", "QQQ")))]
+#[case::wrong_side(Some(("side", "sell")))]
+#[tokio::test]
+async fn startup_isolates_failed_history_reads_and_rejects_conflicting_fills(
+    #[case] conflict: Option<(&'static str, &'static str)>,
+) {
+    let app = Router::new()
+        .route(
+            "/v2/orders",
+            get(|| async {
+                let rows = ["first", "second"].map(|id| {
+                    let mut row = order_row(id);
+                    row["status"] = json!("partially_filled");
+                    row["qty"] = json!("2");
+                    row["filled_qty"] = json!("1");
+                    row
+                });
+                Json(rows)
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                let Some(id) = q.get("order_id") else {
+                    return Ok(Json(json!([])));
+                };
+                let mut fill = json!({
+                    "id":id, "order_id":id, "symbol":"SPY", "side":"buy", "qty":"1",
+                    "cum_qty":"1", "price":"599.99", "transaction_time":"2026-11-27T15:31:00Z",
+                });
+
+                if id == "first" {
+                    let Some((field, value)) = conflict else {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    };
+                    fill[field] = json!(value);
+                }
+                Ok(Json(json!([fill])))
+            }),
+        )
+        .route(
+            "/v2/positions",
+            get(|| async {
+                Json(json!([{
+                    "symbol":"SPY", "asset_class":"us_equity", "qty":"2", "side":"long",
+                    "avg_entry_price":"599.99"
+                }]))
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let result = client.generate_mass_status(Some(5)).await;
+
+    if conflict.is_some() {
+        assert!(result.unwrap_err().to_string().contains("first"));
+    } else {
+        let mass = result.unwrap().unwrap();
+        assert!(!mass.reports_complete());
+        assert_eq!(mass.order_reports().len(), 2);
+        assert_eq!(mass.fill_reports().len(), 1);
+        assert_eq!(
+            mass.fill_reports()[&VenueOrderId::from("second")][0].last_px,
+            Price::from("599.99")
+        );
+        assert_eq!(mass.position_reports().len(), 1);
+    }
     server.abort();
 }
 

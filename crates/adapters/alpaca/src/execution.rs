@@ -40,6 +40,7 @@ use std::{
 
 use anyhow::{Context, ensure};
 use async_trait::async_trait;
+use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
@@ -576,6 +577,40 @@ impl ExecutionClient for AlpacaExecutionClient {
         ) {
             log::error!("Cannot register Alpaca external order {client_order_id}: {e:#}");
         }
+    }
+
+    fn venue_order_ids(
+        &self,
+        mass_status: &ExecutionMassStatus,
+    ) -> Option<IndexMap<ClientOrderId, Vec<VenueOrderId>>> {
+        let cache = self.core.cache();
+        let state = self.order_state().ok()?;
+        let mut histories: IndexMap<_, Vec<_>> = IndexMap::new();
+
+        // Only include predecessors verified during this snapshot, in execution order
+        for report in mass_status.order_reports().values() {
+            let Some(id) = report.client_order_id else {
+                continue;
+            };
+            let venue = report.venue_order_id;
+
+            if cache.order_exists(&id)
+                || cache.client_order_id(&venue).is_some()
+                || state.client_for(venue) != Some(id)
+            {
+                continue;
+            }
+
+            if report.order_status.is_closed() && state.is_superseded(venue) {
+                histories.entry(id).or_default().push(venue);
+            } else if report.order_status.is_open()
+                && let Some(ids) = histories.get_mut(&id)
+            {
+                ids.push(venue);
+            }
+        }
+        histories.retain(|_, ids| ids.last().is_some_and(|id| !state.is_superseded(*id)));
+        (!histories.is_empty()).then_some(histories)
     }
 
     fn requires_authoritative_fills(&self) -> bool {
@@ -1141,6 +1176,9 @@ impl ExecutionClient for AlpacaExecutionClient {
         let nested = !spread_legs.is_empty();
         let mut snapshot =
             reconciliation::snapshot(&self.http, &self.orders, start, true, nested).await?;
+        snapshot
+            .recover_startup_fills(&read, &self.http, &self.core, start, ts_init)
+            .await?;
         let (positions, parents) = snapshot
             .positions_and_open_parents(&read, &self.http, &spread_legs)
             .await?;
@@ -1159,7 +1197,7 @@ impl ExecutionClient for AlpacaExecutionClient {
             let (mut orders, fills) = snapshot.mass_reports(
                 &mut state,
                 &self.core.cache(),
-                account_id,
+                &self.emitter,
                 start,
                 ts_init,
             )?;
@@ -1709,12 +1747,20 @@ async fn order_fills(
     report: &OrderStatusReport,
     venue: VenueOrderId,
 ) -> anyhow::Result<Vec<FillReport>> {
-    let activities =
-        matching_fills(http, Some(report.instrument_id), Some(venue), None, None).await?;
-    activities
+    reports::fills(http, Some(venue), None, None)
+        .await?
         .into_iter()
         .map(|activity| {
-            activity.to_report(report.account_id, report.client_order_id, report.ts_init)
+            let fill =
+                activity.to_report(report.account_id, report.client_order_id, report.ts_init)?;
+            ensure!(
+                fill.venue_order_id == venue
+                    && fill.instrument_id == report.instrument_id
+                    && Some(fill.order_side) == report.order_side,
+                "Alpaca fill {} conflicts with order {venue}",
+                activity.id,
+            );
+            Ok(fill)
         })
         .collect()
 }

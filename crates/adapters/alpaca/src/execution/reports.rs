@@ -530,13 +530,31 @@ pub(super) struct FillActivity {
     pub order_id: String,
     pub symbol: String,
     side: String,
-    qty: Decimal,
+    pub(super) qty: Decimal,
     pub(super) cum_qty: Decimal,
     price: Decimal,
     transaction_time: UnixNanos,
 }
 
 impl FillActivity {
+    pub(super) fn order_fill(
+        &self,
+        order: &BrokerOrder,
+        account_id: AccountId,
+        client_order_id: Option<ClientOrderId>,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<FillReport> {
+        ensure!(
+            self.order_id == order.id
+                && self.symbol == order.symbol
+                && order_side(&self.side)? == order_side(&order.side)?,
+            "Alpaca fill {} conflicts with order {}",
+            self.id,
+            order.id
+        );
+        self.to_report(account_id, client_order_id, ts_init)
+    }
+
     pub(super) fn to_report(
         &self,
         account_id: AccountId,

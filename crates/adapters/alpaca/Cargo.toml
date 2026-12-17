@@ -47,8 +47,9 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 blake3 = { workspace = true }
 bon = { workspace = true }
-jiff = { workspace = true }
 futures-util = { workspace = true }
+indexmap = { workspace = true }
+jiff = { workspace = true }
 log = { workspace = true }
 rmp-serde = { workspace = true }
 rust_decimal = { workspace = true }
