@@ -4,21 +4,48 @@ Released on TBD (UTC).
 
 ### Enhancements
 
+- Added portable bindings for `Strategy::modify_order`, `ExecutionAlgorithm::spawn_limit`, and `ExecutionAlgorithm::submit_order`
+- Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
+
 ### Breaking Changes
 
 - Removed Hyperliquid `WsDispatchState::buffer_submission_rejection`. Route reports via `dispatch_order_event`
+- Renamed Polymarket `parse_trade_tick` to `parse_trade`
+- Changed `RateLimiter::await_keys_ready` to return `Result`. Handle `BurstCapacityError`
+- Changed `HttpClient::await_rate_limits` to return `Result`. Handle `HttpClientError`
+- Changed `StrategyBinding` to require `binding_modify_order`. Implement it when supplying a custom binding
 - Changed Redis account and instrument writes. Allow `MULTI` and `EXEC`. Grant `SET` on currency keys
 - Changed Redis `DatabaseCommand` literals. Set `currencies` to the currency definitions the payload references
 - Changed Redis `DatabaseOperation::Defi` references to `Vec<Currency>`. Pass currency definitions
+- Changed Polymarket `parse_trade` and `determine_trade_id`. Pass a mutable suffix map per trade stream
+- Changed Binance Spot `BinanceSpotWsTradingMessage`. Handle `CancelReplaceListAccepted` in exhaustive matches
 
 ### Security
 
 ### Fixes
 
+- Fixed `WebSocketClientInner::reconnect` leaving handler-mode clients without a reader
+- Fixed WebSocket idle timeouts failing to trigger when data arrives at or after the deadline
+- Fixed HTTP and WebSocket rate-limit waits hanging when a key repeats beyond its burst capacity
+- Fixed TLS socket frames getting stuck under backpressure during sends and reconnect replay
 - Fixed R2 publishing to keep the newest complete `develop` build and exclude partial uploads from the wheel index
 - Fixed Python `LiveNode.add_strategy_from_config()` ignoring `oms_type` (#5910), thanks for reporting @Tickwhiz
+- Fixed double-counting fills for orders pending cancellation at startup (#5908), thanks for reporting @Tickwhiz
+- Fixed replay adding exposure for NETTING fills already in a position snapshot by clearing their `position_id`
 - Fixed Redis cache loads failing after an interrupted currency write (#5886), thanks @zhaow-de
+- Fixed execution algorithm resets that retained stale spawn IDs or discarded state set by reset hooks
+- Fixed Binance Futures algo order rejections dropping the venue reason
+- Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout
+- Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing
 - Fixed Hyperliquid partial IOC cancellation and bracket exits after partial entry fills (#5892), thanks @imbolc
+- Fixed rejected OKX reduce-only stop and touched orders in net mode (#5932), thanks for reporting @luka7110-sketch
+- Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
+- Fixed Polymarket NEX taker fills failing on 32-byte hex trade IDs (#5918), thanks for reporting @Welith
+- Fixed Binance Spot REST cancels and WebSocket cancel-replace failing to decode order-list replies
+- Fixed Binance Spot depth recovery snapshots timestamped after the diffs that follow them
+- Fixed Binance instrument unsubscribe warnings
+- Fixed Binance sending unsupported trigger price amendments to the venue
+- Fixed Binance COIN-M instrument loading warnings for contracts in delivery
 
 ### Internal Improvements
 
@@ -26,6 +53,7 @@ Released on TBD (UTC).
 - Upgraded `cargo-hack` tool to v0.6.48
 - Upgraded `cargo-llvm-cov` tool to v0.9.4
 - Upgraded `cargo-vet` tool to v0.10.4
+- Upgraded `Miri` and `Rust nightly` tools to v1.102.0-nightly (2026-12-12)
 - Upgraded `prek` tool to v0.6.1
 - Upgraded `socket-cli` tool to v1.23.0
 - Upgraded `uv` tool to v0.13.13
@@ -35,13 +63,21 @@ Released on TBD (UTC).
 - Upgraded `uv` pre-commit hook to v0.13.13
 - Upgraded `ahash` crate to v0.8.17
 - Upgraded `alloy` crate to v2.8.0
+- Upgraded `aws-lc-rs` crate to v1.20.0
 - Upgraded `hyper` crate to v1.13.1
 - Upgraded `hyper-util` crate to v0.1.22
+- Upgraded `indexmap` crate to v2.15.0
 - Upgraded `rand` crate to v0.10.5
 - Upgraded `rcgen` crate to v0.14.12
+- Upgraded `rustls` crate to v0.23.49
 - Upgraded `serde` crate to v1.0.230
+- Upgraded `socket2` crate to v0.6.7
+- Upgraded `tokio` crate to v1.54.2
+- Upgraded `uvicorn` package (test) to v0.56.0
 
 ### Documentation Updates
+
+- Added a delta-neutral options tutorial for Bybit, Deribit, Derive, and OKX with execution off by default
 
 ### Deprecations
 
