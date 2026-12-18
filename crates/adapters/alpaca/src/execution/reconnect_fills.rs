@@ -16,13 +16,12 @@
 //! Order-scoped recovery when the broker's fills lag its order snapshot.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     future::Future,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use anyhow::ensure;
 use futures_util::{
     FutureExt, Stream, StreamExt,
     stream::{self, BoxStream},
@@ -41,8 +40,8 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use super::{
     RecoveryAttempt, lock_state, now, order_fills,
     reconciliation::{FillCoverage, MAX_ORDER_LOOKUPS},
-    recovery_backoff,
-    reports::{self, BrokerOrder},
+    recovery_backoff, replacements,
+    reports::BrokerOrder,
     retryable_recovery_error,
     updates::{FillEvidence, OrderState, TradeUpdate},
 };
@@ -349,7 +348,7 @@ impl PendingFills {
         };
         let fills = match step {
             RecoveryStep::Plan(history, expected) => {
-                bind_replacements(&history, state, emitter)?;
+                replacements::bind_rows(&history, state, emitter)?;
                 pending.expected = Some(expected);
                 Vec::new()
             }
@@ -358,48 +357,6 @@ impl PendingFills {
         let order = pending.order.clone();
         self.apply(state, emitter, order, fills)
     }
-}
-
-pub(super) fn bind_snapshot_replacements(
-    rows: &BTreeMap<String, BrokerOrder>,
-    state: &mut OrderState,
-    emitter: &ExecutionEventEmitter,
-) -> anyhow::Result<()> {
-    for tip in rows
-        .values()
-        .filter(|order| order.confirmed_predecessor().is_some())
-    {
-        let mut chain = vec![tip];
-        let mut next = tip;
-        while let Some(id) = &next.replaces {
-            if state.client_for(VenueOrderId::new_checked(id)?).is_some() {
-                break;
-            }
-            let Some(previous) = rows.get(id).filter(|row| row.links_to(next)) else {
-                break;
-            };
-            if chain.iter().any(|row| row.id == previous.id) {
-                break;
-            }
-            chain.push(previous);
-            next = previous;
-        }
-        bind_replacements(chain.into_iter().rev(), state, emitter)?;
-    }
-    Ok(())
-}
-
-fn bind_replacements<'a>(
-    rows: impl IntoIterator<Item = &'a BrokerOrder>,
-    state: &mut OrderState,
-    emitter: &ExecutionEventEmitter,
-) -> anyhow::Result<()> {
-    for row in rows {
-        if let Some(previous) = &row.replaces {
-            state.bind_replacement(row, previous, emitter, None)?;
-        }
-    }
-    Ok(())
 }
 
 fn remember_error(error: &mut Option<anyhow::Error>, next: anyhow::Error) {
@@ -587,7 +544,7 @@ async fn recovery_plan(
     let mut expected = match expected {
         Some(expected) => expected,
         None => {
-            history = replacement_history(http, order, predecessors).await?;
+            history = replacements::read_history(http, order, predecessors).await?;
             let mut expected = BTreeMap::new();
             let mut previous_qty = Decimal::ZERO;
             for row in &history {
@@ -602,37 +559,6 @@ async fn recovery_plan(
     };
     set_current_target(report, &mut expected);
     Ok((history, expected))
-}
-
-async fn replacement_history(
-    http: &AlpacaHttpClient,
-    order: &BrokerOrder,
-    predecessors: &BTreeMap<String, BrokerOrder>,
-) -> anyhow::Result<Vec<BrokerOrder>> {
-    let mut rows = Vec::new();
-    let mut next = order.clone();
-    let mut seen = HashSet::from([order.venue_id()?]);
-    while let Some(id) = &next.replaces {
-        let venue = VenueOrderId::new_checked(id)?;
-        ensure!(
-            seen.insert(venue),
-            "Cycle in Alpaca replacement history for {}",
-            order.id
-        );
-        let previous = match predecessors.get(id) {
-            Some(row) => row.clone(),
-            None => reports::exact_order(http, venue).await?,
-        };
-        ensure!(
-            previous.id == *id && previous.links_to(&next),
-            "Alpaca order {id} does not confirm replacement {}",
-            next.id,
-        );
-        rows.push(previous.clone());
-        next = previous;
-    }
-    rows.reverse();
-    Ok(rows)
 }
 
 fn set_current_target(report: &OrderStatusReport, expected: &mut FillQuantities) {

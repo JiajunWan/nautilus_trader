@@ -320,8 +320,10 @@ impl OrderState {
             return;
         }
 
-        // Runtime reconciliation binds the UUID before applying acceptance to the cache
+        // External replacement history starts with acceptance of the oldest UUID.
+        // LiveNode registers the working order after applying all successors.
         if matches!(event, OrderEventAny::Accepted(_))
+            && !self.is_superseded(venue_id)
             && event.venue_order_id() == Some(venue_id)
             && order.is_open()
         {

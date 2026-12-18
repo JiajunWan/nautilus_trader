@@ -42,8 +42,8 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use super::{
     BrokerOrder, OrderState, PrivateMessage, RecoveryAttempt, StreamReceiver, StreamTask,
     TradeUpdate, apply_combo_row, combos, complete_combo, lock_state, now, orders, reconciliation,
-    reconnect_fills::{self, LiveFillRetry, PendingFills, ReadStep, RecoveryStep},
-    recovery_backoff, reports, retryable_recovery_error,
+    reconnect_fills::{LiveFillRetry, PendingFills, ReadStep, RecoveryStep},
+    recovery_backoff, replacements, reports, retryable_recovery_error,
 };
 
 /// Rows already delivered on this stream while reconnect REST reads were outstanding.
@@ -409,7 +409,7 @@ impl StreamTask {
         if !snapshot.complete {
             return Ok(false);
         }
-        reconnect_fills::bind_snapshot_replacements(&snapshot.orders, &mut state, &self.emitter)?;
+        replacements::bind_snapshot(&snapshot.orders, &mut state, &self.emitter)?;
 
         let mut fills_by_order: HashMap<_, Vec<_>> = HashMap::new();
         for (activity, order) in snapshot.simple_fills() {

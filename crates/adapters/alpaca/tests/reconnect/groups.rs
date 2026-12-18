@@ -56,6 +56,7 @@ use super::{accept_private, bracket_orders, bracket_row};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NestedParent {
     Complete,
+    Replaced,
     MissingLeg,
     NotFound,
 }
@@ -66,27 +67,62 @@ fn bracket_api(parent: NestedParent, calls: mpsc::Sender<(Method, Uri)>) -> Rout
     let mut stop = bracket_row("STOP-UUID", "BROKER-STOP", "stop", "sell", false);
     let now = get_atomic_clock_realtime().get_time_ns();
     let timestamp = now.to_rfc3339();
-    // The filled entry predates the lookback; only a targeted parent lookup returns the links.
+
+    // The original entry predates the lookback
     root["created_at"] = json!(
         now.saturating_sub(DurationNanos::from_secs(600))
             .to_rfc3339()
     );
     profit["created_at"] = json!(timestamp);
     stop["created_at"] = json!(timestamp);
-    let old_history = json!([profit, stop]);
-    // The stop is canceled by the time the broker returns the nested parent.
+    let mut fills = Vec::new();
+
+    let old_history = if parent == NestedParent::Replaced {
+        // The flat list includes the replacement but only its nested lookup links the exits
+        root["replaces"] = json!("ORIGINAL");
+        root["client_order_id"] = json!("AMENDED");
+        root["limit_price"] = json!("99");
+        root["created_at"] = json!(
+            now.saturating_sub(DurationNanos::from_secs(60))
+                .to_rfc3339()
+        );
+        fills.push(json!({
+            "id":"entry-fill","order_id":"ROOT-UUID","symbol":"SPY",
+            "side":"buy","qty":"1","cum_qty":"1","price":"99","transaction_time":root["created_at"]
+        }));
+        json!([root, profit, stop])
+    } else {
+        json!([profit, stop])
+    };
+
+    fills.push(json!({
+        "id":"exit-fill","order_id":"PROFIT-UUID","symbol":"SPY",
+        "side":"sell","qty":"1","cum_qty":"1","price":"120","transaction_time":timestamp
+    }));
+
+    // The stop is canceled by the time the broker returns the nested parent
     let parent_read = Arc::new(OnceLock::new());
     let observed_parent = parent_read.clone();
     stop["status"] = json!("canceled");
     let history = json!([profit, stop]);
     root["legs"] = match parent {
-        NestedParent::Complete => json!([stop, profit]),
+        NestedParent::Complete | NestedParent::Replaced => json!([stop, profit]),
         NestedParent::MissingLeg => json!([profit]),
         NestedParent::NotFound => json!([]),
     };
     let activities_read = Arc::new(OnceLock::new());
 
     Router::new()
+        .route(
+            "/v2/orders/ORIGINAL",
+            get(|| async {
+                let mut original = bracket_row("ORIGINAL", "ROOT", "limit", "buy", false);
+                original["status"] = json!("replaced");
+                original["replaced_by"] = json!("ROOT-UUID");
+                original["limit_price"] = json!("100");
+                Json(original)
+            }),
+        )
         .route(
             "/v2/account",
             get(|| async { Json(json!({"account_number":"001","currency":"USD","cash":"10000"})) }),
@@ -105,13 +141,19 @@ fn bracket_api(parent: NestedParent, calls: mpsc::Sender<(Method, Uri)>) -> Rout
                 async move { Json(rows) }
             }),
         )
-        .route("/v2/orders:by_client_order_id", get(|| async { StatusCode::NOT_FOUND }))
-        .route("/v2/orders/ROOT-UUID", get(move |Query(query): Query<HashMap<String, String>>| {
-            assert_eq!(query["nested"], "true");
-            parent_read.get_or_init(|| ());
-            let row = (parent != NestedParent::NotFound).then(|| Json(root.clone()));
-            async move { row.ok_or(StatusCode::NOT_FOUND) }
-        }))
+        .route(
+            "/v2/orders:by_client_order_id",
+            get(|| async { StatusCode::NOT_FOUND }),
+        )
+        .route(
+            "/v2/orders/ROOT-UUID",
+            get(move |Query(query): Query<HashMap<String, String>>| {
+                assert_eq!(query["nested"], "true");
+                parent_read.get_or_init(|| ());
+                let row = (parent != NestedParent::NotFound).then(|| Json(root.clone()));
+                async move { row.ok_or(StatusCode::NOT_FOUND) }
+            }),
+        )
         .route(
             "/v2/orders/STOP-UUID",
             get(move || {
@@ -126,13 +168,11 @@ fn bracket_api(parent: NestedParent, calls: mpsc::Sender<(Method, Uri)>) -> Rout
                 if activities_read.set(()).is_err() {
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
                 }
+
                 if parent == NestedParent::NotFound {
-                    return Ok(Json(json!([])));
+                    return Ok(Json(Vec::new()));
                 }
-                Ok(Json(
-                    json!([{"id":"exit-fill","order_id":"PROFIT-UUID","symbol":"SPY",
-                 "side":"sell","qty":"1","cum_qty":"1","price":"120","transaction_time":timestamp}]),
-                ))
+                Ok(Json(fills.clone()))
             }),
         )
         .layer(from_fn(move |request: Request, next: Next| {
@@ -147,6 +187,7 @@ fn bracket_api(parent: NestedParent, calls: mpsc::Sender<(Method, Uri)>) -> Rout
 
 #[rstest]
 #[case::startup_confirmed(NestedParent::Complete, false)]
+#[case::startup_replaced_parent(NestedParent::Replaced, false)]
 #[case::startup_missing_leg(NestedParent::MissingLeg, false)]
 #[case::startup_missing_parent(NestedParent::NotFound, false)]
 #[case::periodic_confirmed(NestedParent::Complete, true)]
@@ -178,18 +219,27 @@ async fn restores_submitted_exits_of_a_filled_bracket(
         ..equity_aapl()
     });
     let mut cache = Cache::default();
+
     for mut order in bracket_orders(trader, instrument_id) {
         order
             .apply(TestOrderEventStubs::submitted(&order, account))
             .unwrap();
-        if order.client_order_id().as_str() == "ROOT" {
+        let is_root = order.client_order_id().as_str() == "ROOT";
+
+        if is_root {
+            let venue = if parent == NestedParent::Replaced {
+                "ORIGINAL"
+            } else {
+                "ROOT-UUID"
+            };
             order
-                .apply(TestOrderEventStubs::accepted(
-                    &order,
-                    account,
-                    "ROOT-UUID".into(),
-                ))
+                .apply(TestOrderEventStubs::accepted(&order, account, venue.into()))
                 .unwrap();
+        } else {
+            assert!(order.venue_order_id().is_none());
+        }
+
+        if is_root && parent != NestedParent::Replaced {
             let fill = TestOrderEventStubs::filled(
                 &order,
                 &instrument,
@@ -204,8 +254,6 @@ async fn restores_submitted_exits_of_a_filled_bracket(
             );
             order.apply(fill).unwrap();
             assert!(order.is_closed());
-        } else {
-            assert!(order.venue_order_id().is_none());
         }
         cache
             .add_order(order, None, Some(client_id), false)
@@ -231,7 +279,8 @@ async fn restores_submitted_exits_of_a_filled_bracket(
     );
     connected.unwrap();
 
-    let complete_legs = parent == NestedParent::Complete;
+    let complete_legs = matches!(parent, NestedParent::Complete | NestedParent::Replaced);
+
     if periodic_first {
         assert_periodic_binding(&client, complete_legs, &calls).await;
     } else {
@@ -343,6 +392,7 @@ async fn assert_periodic_binding(
     let reports = client
         .generate_order_status_reports(&query("SPY.ALPACA"))
         .await;
+
     if complete_legs {
         let reports = reports.unwrap();
         assert_eq!(reports.len(), 2);

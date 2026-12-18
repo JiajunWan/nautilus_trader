@@ -830,6 +830,195 @@ async fn exercise_delayed_snapshot(stream_first: bool, pending_patch: bool) {
     server.abort();
 }
 
+#[rstest]
+#[case::accepted("simple", Some("accepted"), true)]
+#[case::pending_new("simple", Some("pending_new"), true)]
+#[case::pending_replace("simple", Some("pending_replace"), true)]
+#[case::bracket("bracket", None, true)]
+#[case::oco_outside_window("oco", None, false)]
+#[tokio::test]
+async fn reconnect_cancels_the_latest_replacement(
+    #[case] class: &'static str,
+    #[case] pending: Option<&str>,
+    #[case] in_window: bool,
+) {
+    use nautilus_model::orders::stubs::TestOrderEventStubs;
+
+    let trader = TraderId::from("TEST-001");
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    let account = AccountId::from("ALPACA-001");
+    let client_id = ClientId::from("ALPACA");
+    let local = ClientOrderId::from("PROFIT");
+    let mut builder = OrderTestBuilder::new(OrderType::Limit);
+    builder
+        .trader_id(trader)
+        .instrument_id(instrument)
+        .client_order_id(local)
+        .side(OrderSide::Sell)
+        .price(Price::from("120"))
+        .quantity(Quantity::from(1));
+
+    if class == "bracket" {
+        builder
+            .order_list_id("GROUP".into())
+            .parent_order_id("ROOT".into());
+    } else if class == "oco" {
+        builder
+            .order_list_id("GROUP".into())
+            .contingency_type(ContingencyType::Oco)
+            .linked_order_ids(vec!["STOP".into()]);
+    }
+
+    let mut tracked = builder.build();
+    let strategy = tracked.strategy_id();
+    tracked
+        .apply(TestOrderEventStubs::submitted(&tracked, account))
+        .unwrap();
+    tracked
+        .apply(TestOrderEventStubs::accepted(&tracked, account, "A".into()))
+        .unwrap();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_order(tracked, None, Some(client_id), false)
+        .unwrap();
+
+    let row = |id: &str, price: &str, previous: Option<&str>, next: Option<&str>| {
+        let mut row = bracket_row(id, &format!("alias-{id}"), "limit", "sell", false);
+        row["order_class"] = json!(class);
+        row["limit_price"] = json!(price);
+        row["replaces"] = json!(previous);
+        row["replaced_by"] = json!(next);
+        row["status"] = json!(if next.is_some() { "replaced" } else { "new" });
+        row
+    };
+
+    let history = match pending {
+        Some(_) => vec![
+            row("A", "120", None, Some("C")),
+            row("C", "122", Some("A"), None),
+        ],
+        None => vec![
+            row("A", "120", None, Some("B")),
+            row("B", "121", Some("A"), Some("C")),
+            row("C", "122", Some("B"), None),
+        ],
+    };
+
+    let exact = history.clone();
+    let (requests, mut reads) = mpsc::unbounded_channel();
+    let (deletes, mut deleted) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v2/account",
+            get(|| async { Json(json!({"currency":"USD","cash":"10000"})) }),
+        )
+        .route("/v2/positions", get(|| async { Json(json!([])) }))
+        .route("/v2/account/activities", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/account/activities/FILL",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
+            "/v2/orders",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                if q["status"] == "open" {
+                    return Json(json!([]));
+                }
+                let (reply, receive) = oneshot::channel();
+                requests.send(reply).unwrap();
+                Json(receive.await.unwrap())
+            }),
+        )
+        .route(
+            "/v2/orders/{id}",
+            get(async move |Path(id): Path<String>| {
+                Json(exact.iter().find(|row| row["id"] == id).unwrap().clone())
+            })
+            .delete(async move |Path(id): Path<String>| {
+                deletes.send(id).unwrap();
+                StatusCode::NO_CONTENT
+            }),
+        );
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut client, original, mut events, server) =
+        connect_with_listener(app, cache, CancellationToken::new(), &ws).await;
+    drop(original);
+
+    let expect_update = async |events: &mut mpsc::UnboundedReceiver<ExecutionEvent>,
+                               venue: &str| {
+        let Some(ExecutionEvent::Order(OrderEventAny::Updated(update))) = events.recv().await
+        else {
+            panic!("Expected a replacement update for {venue}");
+        };
+        assert_eq!(update.client_order_id, local);
+        assert_eq!(update.venue_order_id, Some(venue.into()));
+    };
+
+    let recover = async {
+        let mut socket = accept_private(&ws).await;
+        let mut reply = reads.recv().await.unwrap();
+        let current = history.last().unwrap();
+
+        if let Some(status) = pending {
+            let mut transition = history.clone();
+            transition[0]["status"] = json!("pending_replace");
+            transition[1]["status"] = json!(status);
+            reply.send(json!(transition)).unwrap();
+            reply = reads.recv().await.unwrap();
+            assert!(!client.is_connected());
+            assert!(events.try_recv().is_err());
+
+            // Confirm on the same socket before releasing the second REST snapshot
+            update(&mut socket, "new", current).await;
+            expect_update(&mut events, "C").await;
+        }
+
+        let rows = if in_window {
+            json!(history)
+        } else {
+            json!([current])
+        };
+        reply.send(rows).unwrap();
+
+        if pending.is_none() {
+            expect_update(&mut events, "B").await;
+            expect_update(&mut events, "C").await;
+        }
+
+        let Some(ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, _))) =
+            events.recv().await
+        else {
+            panic!("Expected the current order after replacement");
+        };
+        assert_eq!(report.client_order_id, Some(local));
+        assert_eq!(report.venue_order_id, VenueOrderId::from("C"));
+        assert_eq!(report.price, Some(Price::from("122")));
+        client
+            .cancel_order(CancelOrder::new(
+                trader,
+                Some(client_id),
+                strategy,
+                instrument,
+                local,
+                Some("A".into()),
+                UUID4::new(),
+                0.into(),
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(deleted.recv().await.unwrap(), "C");
+    };
+
+    tokio::time::timeout(Duration::from_secs(8), recover)
+        .await
+        .expect("Replacement recovery did not finish on the same socket");
+
+    client.disconnect().await.unwrap();
+    server.abort();
+}
+
 #[derive(Debug)]
 struct RecoverCancelFill {
     core: StrategyCore,

@@ -534,18 +534,29 @@ async fn exercise_group_recovery() {
     server.abort();
 }
 
-async fn connect(
-    app: Router,
-    cache: Rc<RefCell<Cache>>,
-    stop_http: CancellationToken,
-) -> (
+type Connection = (
     AlpacaExecutionClient,
     WebSocketStream<TcpStream>,
     mpsc::UnboundedReceiver<ExecutionEvent>,
     tokio::task::JoinHandle<std::io::Result<()>>,
-) {
-    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+);
+
+async fn connect(
+    app: Router,
+    cache: Rc<RefCell<Cache>>,
+    stop_http: CancellationToken,
+) -> Connection {
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    connect_with_listener(app, cache, stop_http, &ws).await
+}
+
+async fn connect_with_listener(
+    app: Router,
+    cache: Rc<RefCell<Cache>>,
+    stop_http: CancellationToken,
+    ws: &TcpListener,
+) -> Connection {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = AlpacaExecutionClientConfig::builder()
         .api_key("fixture-key".into())
         .api_secret("fixture-secret".into())
@@ -575,7 +586,7 @@ async fn connect(
     let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
     let (connected, socket, _) = tokio::join!(
         client.connect(),
-        accept_private(&ws),
+        accept_private(ws),
         register_account(&cache, &mut events)
     );
     connected.unwrap();

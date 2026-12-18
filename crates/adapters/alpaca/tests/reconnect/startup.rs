@@ -28,7 +28,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post},
 };
@@ -2112,4 +2112,280 @@ async fn working_order_snapshot(harness: &ExecutionHarness) -> ExecutionMassStat
         .await
         .unwrap()
         .unwrap()
+}
+
+#[derive(Debug)]
+struct RecoveredReplacement {
+    core: StrategyCore,
+    cached: bool,
+    filled: bool,
+    amend: bool,
+}
+
+nautilus_strategy!(RecoveredReplacement, {
+    fn external_order_instrument_ids(&self) -> Option<Vec<InstrumentId>> {
+        (!self.cached).then(|| vec!["AAPL.ALPACA".into()])
+    }
+});
+
+impl RecoveredReplacement {
+    fn assert_recovered(&self, client: ClientOrderId) {
+        let cache = self.cache();
+        let order = cache.order(&client).unwrap();
+        assert_eq!(order.strategy_id(), StrategyId::from("RECOVERY-001"));
+        assert_eq!(order.venue_order_id(), Some("C".into()));
+        assert_eq!(order.price(), Some(Price::from("100")));
+        assert_eq!(order.quantity(), Quantity::from(5));
+        let ids: Vec<_> = order
+            .venue_order_ids()
+            .into_iter()
+            .map(VenueOrderId::as_str)
+            .collect();
+        assert_eq!(ids, ["A", "B", "C"]);
+
+        for id in ids {
+            assert_eq!(cache.client_order_id(&id.into()), Some(client));
+        }
+
+        if self.filled {
+            assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+            assert_eq!(order.filled_qty(), Quantity::from(3));
+            let mut executions: Vec<_> = order
+                .events_ref()
+                .iter()
+                .filter_map(|event| {
+                    let OrderEventAny::Filled(fill) = event else {
+                        return None;
+                    };
+                    Some((fill.venue_order_id.as_str(), fill.last_px))
+                })
+                .collect();
+            executions.sort_unstable();
+            assert_eq!(
+                executions,
+                [
+                    ("A", Price::from("100")),
+                    ("B", Price::from("99")),
+                    ("C", Price::from("100"))
+                ]
+            );
+        } else {
+            assert_eq!(order.status(), OrderStatus::Accepted);
+            assert!(order.filled_qty().is_zero());
+        }
+    }
+}
+
+impl DataActor for RecoveredReplacement {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let client = ClientOrderId::from(if self.cached { "ORIGINAL" } else { "alias-C" });
+
+        self.assert_recovered(client);
+
+        if self.amend {
+            self.modify_order(client, None, Some(Price::from("98")), None, None, None)
+        } else {
+            self.cancel_order(client, None, None)
+        }
+    }
+}
+
+#[rstest]
+#[case::cached_cancel(true, false, false)]
+#[case::cached_modify(true, false, true)]
+#[case::cached_fills(true, true, false)]
+#[case::claimed_cancel(false, false, false)]
+#[case::claimed_fills(false, true, false)]
+#[tokio::test]
+async fn startup_restores_replacement_chain_before_strategy_start(
+    #[case] cached: bool,
+    #[case] filled: bool,
+    #[case] amend: bool,
+) {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = AlpacaExecutionClientConfig::builder()
+        .api_key("fixture-key".into())
+        .api_secret("fixture-secret".into())
+        .base_url_http(format!("http://{}", http.local_addr().unwrap()))
+        .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
+        .build();
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let time = move |mins| (now - DurationNanos::try_from_mins(mins).unwrap()).to_rfc3339();
+    let row = move |id: &str| {
+        let (previous, next, n) = match id {
+            "A" => (None, Some("B"), 1),
+            "B" => (Some("A"), Some("C"), 2),
+            "C" => (Some("B"), None, 3),
+            _ => panic!("Unexpected order {id}"),
+        };
+        json!({
+            "id": id, "client_order_id": if id == "A" { "ORIGINAL".to_owned() } else { format!("alias-{id}") },
+            "symbol": "AAPL", "asset_class": "us_equity", "type": "limit", "side": "buy",
+            "time_in_force": "gtc", "qty": "5", "limit_price": if id == "B" {"99"} else {"100"},
+            "status": if next.is_some() {"replaced"} else if filled {"partially_filled"} else {"new"},
+            "replaces": previous, "replaced_by": next, "filled_qty": if filled {n} else {0}.to_string(),
+            "created_at": time(15 - 2*n), "updated_at": time(14 - 2*n),
+        })
+    };
+    let (reads, mut lookups) = mpsc::unbounded_channel();
+    let (wire, mut commands) = mpsc::unbounded_channel();
+    let cancels = wire.clone();
+    let app = Router::new()
+        .route(
+            "/v2/account",
+            get(|| async {
+                Json(json!({"account_number":"TEST","currency":"USD","cash":"10000"}))
+            }),
+        )
+        .route("/v2/account/activities", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/positions",
+            get(move || async move {
+                Json(if filled {
+                    json!([{
+                        "symbol":"AAPL","asset_class":"us_equity","qty":"3","side":"long",
+                        "avg_entry_price":"99.66666667"
+                    }])
+                } else {
+                    json!([])
+                })
+            }),
+        )
+        .route(
+            "/v2/orders",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                Json(if q["status"] == "open" {
+                    json!([row("C")])
+                } else {
+                    json!([])
+                })
+            }),
+        )
+        .route(
+            "/v2/orders/{id}",
+            get(move |Path(id): Path<String>| async move {
+                reads.send(id.clone()).unwrap();
+                Json(row(&id))
+            })
+            .delete(move |Path(id): Path<String>| async move {
+                cancels.send(("DELETE", id)).unwrap();
+                StatusCode::NO_CONTENT
+            })
+            .patch(
+                move |Path(id): Path<String>, Json(body): Json<Value>| async move {
+                    wire.send(("PATCH", id)).unwrap();
+                    let mut next = row("C");
+                    next["id"] = json!("D");
+                    next["replaces"] = json!("C");
+                    next["client_order_id"] = body["client_order_id"].clone();
+                    next["limit_price"] = body["limit_price"].clone();
+                    Json(next)
+                },
+            ),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                let Some(id) = q.get("order_id") else {
+                    return Json(json!([]));
+                };
+                assert!(filled);
+                let order = row(id);
+                Json(json!([{
+                    "id":id, "order_id":id,"symbol":"AAPL","side":"buy","qty":"1",
+                    "cum_qty":order["filled_qty"],"price":order["limit_price"],
+                    "transaction_time":order["updated_at"],
+                }]))
+            }),
+        );
+
+    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let client = ClientId::from("ALPACA");
+    let strategy = StrategyId::from("RECOVERY-001");
+    let mut node = LiveNodeBuilder::from_config(LiveNodeConfig {
+        delay_post_stop: Duration::ZERO,
+        ..Default::default()
+    })
+    .unwrap()
+    .with_reconciliation_lookback_mins(5)
+    .add_exec_client(
+        Some(client.to_string()),
+        Box::new(AlpacaExecutionClientFactory),
+        Box::new(config.clone()),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let cache = node.kernel().cache();
+    let mut equity = equity_aapl();
+    equity.id = "AAPL.ALPACA".into();
+    let instrument = equity.id;
+    cache.borrow_mut().add_instrument(equity.into()).unwrap();
+
+    if cached {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(node.kernel().trader_id())
+            .strategy_id(strategy)
+            .instrument_id(instrument)
+            .client_order_id("ORIGINAL".into())
+            .side(OrderSide::Buy)
+            .time_in_force(TimeInForce::Gtc)
+            .price(Price::from("100"))
+            .quantity(Quantity::from(5))
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(
+                accept_order(order, config.account_id, "A"),
+                None,
+                Some(client),
+                false,
+            )
+            .unwrap();
+    }
+    node.add_strategy(RecoveredReplacement {
+        core: StrategyCore::new(StrategyConfig {
+            strategy_id: Some(strategy),
+            oms_type: Some(OmsType::Netting),
+            ..Default::default()
+        }),
+        cached,
+        filled,
+        amend,
+    })
+    .unwrap();
+    let handle = node.handle();
+    let broker = async {
+        let socket = accept_private(&ws).await;
+        let (method, target) = commands.recv().await.unwrap();
+        assert_eq!(target, "C");
+        assert_eq!(method, if amend { "PATCH" } else { "DELETE" });
+        handle.stop();
+        socket
+    };
+    let (result, _socket) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(node.run(), broker)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert_eq!(lookups.try_recv().unwrap(), "B");
+    assert_eq!(lookups.try_recv().unwrap(), "A");
+    assert!(lookups.try_recv().is_err());
+    assert!(commands.try_recv().is_err());
+
+    {
+        let cache = cache.borrow();
+        assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+        let positions = cache.positions_open(None, None, None, None, None);
+        assert_eq!(positions.len(), usize::from(filled));
+
+        if filled {
+            assert_eq!(positions[0].quantity, Quantity::from(3));
+            assert_eq!(positions[0].trade_ids.len(), 3);
+        }
+    }
+    node.dispose();
+    server.abort();
 }

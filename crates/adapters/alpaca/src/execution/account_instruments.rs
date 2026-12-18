@@ -26,7 +26,11 @@ use nautilus_common::{live::runner::try_get_data_event_sender, messages::DataEve
 use nautilus_model::{identifiers::InstrumentId, instruments::InstrumentAny, orders::Order};
 use tokio::time::{sleep, timeout};
 
-use super::{AlpacaExecutionClient, now, recovery_backoff, reports, retryable_recovery_error};
+use super::{
+    AlpacaExecutionClient, now, recovery_backoff,
+    reports::{self, BrokerOrder},
+    retryable_recovery_error,
+};
 use crate::{
     option_spread,
     provider::{MAX_INSTRUMENT_LOOKUPS, instrument_id, load_instrument, merge_definition},
@@ -36,12 +40,12 @@ const ACCOUNT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(6);
 const INSTRUMENT_LOAD_TIMEOUT: Duration = Duration::from_secs(8);
 
 impl AlpacaExecutionClient {
-    pub(super) async fn publish_account_instruments(&self) {
+    pub(super) async fn publish_account_instruments(&self) -> Vec<BrokerOrder> {
         let Some(sender) = try_get_data_event_sender() else {
-            return;
+            return Vec::new();
         };
 
-        let ids = self.account_instrument_ids().await;
+        let (ids, replacements) = self.account_instrument_ids().await;
         let ts_init = now();
         let result = timeout(INSTRUMENT_LOAD_TIMEOUT, async {
             let mut singles = HashSet::new();
@@ -109,6 +113,7 @@ impl AlpacaExecutionClient {
             Ok(Err(e)) => log::warn!("Failed to publish Alpaca account instruments: {e:#}"),
             Err(e) => log::warn!("Alpaca account instrument loading timed out: {e}"),
         }
+        replacements
     }
 
     async fn load_account_instrument(&self, id: InstrumentId) -> anyhow::Result<InstrumentAny> {
@@ -123,7 +128,7 @@ impl AlpacaExecutionClient {
         }
     }
 
-    async fn account_instrument_ids(&self) -> HashSet<InstrumentId> {
+    async fn account_instrument_ids(&self) -> (HashSet<InstrumentId>, Vec<BrokerOrder>) {
         let mut positions_retry = reports::ReadRetry::Once;
         let (orders, positions) = tokio::join!(
             timeout(
@@ -154,6 +159,8 @@ impl AlpacaExecutionClient {
             }
             Err(e) => log::warn!("Alpaca position discovery timed out: {e}"),
         }
+        let mut replacements = Vec::new();
+
         match orders {
             Ok(Ok(orders)) => {
                 for order in orders
@@ -183,6 +190,12 @@ impl AlpacaExecutionClient {
                     }
                     Err(e) => log::warn!("Cannot inspect tracked Alpaca combos: {e:#}"),
                 }
+
+                replacements.extend(
+                    orders
+                        .into_iter()
+                        .filter(BrokerOrder::is_working_replacement),
+                );
             }
             Ok(Err(e)) => {
                 log::warn!("Cannot load Alpaca open orders for instrument discovery: {e:#}");
@@ -197,6 +210,6 @@ impl AlpacaExecutionClient {
                 .into_iter()
                 .filter(|id| id.venue == *crate::common::ALPACA && option_spread::is_spread(*id)),
         );
-        ids
+        (ids, replacements)
     }
 }

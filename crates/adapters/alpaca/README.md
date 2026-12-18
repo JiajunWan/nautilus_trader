@@ -576,6 +576,21 @@ account positions query, startup reports a flat position for each previously
 open or traded equity or option contract absent from the snapshot. This lets
 Nautilus recover offline closing fills and their realized PnL on restart.
 
+For standalone equity and single-leg option orders, startup follows confirmed
+`replaces` and `replaced_by` links even when the order has no fills. If the
+cache remembers A and Alpaca has replaced A with B and then C, the client
+keeps the original strategy and client order ID. It restores B and C in order,
+even when C has the same terms as A. Queries, modifications, and cancellations
+use C. Late fills on A or B retain their execution UUID, and terminal updates
+on those UUIDs cannot close C.
+
+The client reuses the working orders found during instrument discovery and
+looks up missing links by UUID. A newly claimed working order uses the current
+broker client order ID and retains its verified UUID history. An unavailable
+historical record makes bounded history incomplete. Conflicting owners or
+links fail reconciliation. An unconfirmed successor cannot become the command
+target for a tracked order.
+
 During startup, the client pairs private-stream fills with their order rows and
 merges them with REST history by trade ID (broker order UUID and cumulative
 filled quantity). This lets the engine apply a real fill before reconciling the
@@ -644,7 +659,12 @@ position from flat. Existing positions retain their fill-based entry average
 when Alpaca updates the cost basis overnight.
 
 The execution client reauthenticates the private stream and catches up on order
-updates and fills after a reconnect. If a fill references an order not yet visible
+updates and fills after a reconnect. It follows confirmed replacements in order
+for standalone orders and bound Bracket and OCO members. If a successor is still
+`accepted`, `pending_new`, or `pending_replace`, the client keeps processing
+private updates and retries the snapshot before resuming trading.
+
+If a fill references an order not yet visible
 in REST, or a recovery read encounters a transient HTTP or transport error,
 the client retries with capped exponential backoff from the original lookback.
 If a tracked standalone order or confirmed replacement reports more filled

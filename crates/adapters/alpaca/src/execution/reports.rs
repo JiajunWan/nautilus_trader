@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::collections::{BTreeMap, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use anyhow::{Context, ensure};
 use jiff::Timestamp;
@@ -239,6 +239,13 @@ impl BrokerOrder {
                 "new" | "accepted" | "accepted_for_bidding"
             )
             && self.filled_qty.is_zero()
+    }
+
+    pub(super) fn is_working_replacement(&self) -> bool {
+        self.is_simple()
+            && self.supported()
+            && self.confirmed_predecessor().is_some()
+            && !matches!(self.status.as_str(), "filled" | "canceled" | "expired")
     }
 
     pub(super) fn confirmed_predecessor(&self) -> Option<&str> {
@@ -960,56 +967,11 @@ pub(super) async fn order(
     client_order_id: Option<ClientOrderId>,
     venue_id: Option<VenueOrderId>,
 ) -> anyhow::Result<Option<BrokerOrder>> {
-    checked_order(http, client_order_id, venue_id, |row, first| {
-        if first
-            && venue_id.is_none()
-            && let Some(id) = client_order_id
-        {
-            ensure!(
-                row.client_order_id == id.as_str(),
-                "Alpaca client order lookup for {id} returned {}",
-                row.client_order_id
-            );
-        }
-        Ok(())
-    })
-    .await
-}
-
-pub(super) async fn checked_order(
-    http: &AlpacaHttpClient,
-    client_order_id: Option<ClientOrderId>,
-    venue_id: Option<VenueOrderId>,
-    mut validate: impl FnMut(&BrokerOrder, bool) -> anyhow::Result<()>,
-) -> anyhow::Result<Option<BrokerOrder>> {
-    let Some(mut order) = find_order(
-        http,
-        client_order_id.as_ref().map(ClientOrderId::as_str),
-        venue_id,
+    Ok(
+        super::replacements::lookup(http, client_order_id, venue_id, &BTreeMap::new())
+            .await?
+            .map(|chain| chain.current),
     )
-    .await?
-    else {
-        return Ok(None);
-    };
-    validate(&order, true)?;
-    let mut seen = HashSet::new();
-    while let Some(replacement) = &order.replaced_by {
-        ensure!(
-            seen.insert(order.venue_id()?),
-            "Cycle in Alpaca order replacements for {}",
-            order.id
-        );
-        let next = exact_order(http, VenueOrderId::new_checked(replacement)?).await?;
-        ensure!(
-            order.links_to(&next),
-            "Alpaca order {} does not confirm replacement {}",
-            order.id,
-            next.id
-        );
-        validate(&next, false)?;
-        order = next;
-    }
-    Ok(Some(order))
 }
 
 pub(super) async fn find_order(

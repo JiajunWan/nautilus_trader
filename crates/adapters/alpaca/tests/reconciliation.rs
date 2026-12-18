@@ -51,9 +51,11 @@ use nautilus_core::UUID4;
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
     enums::{AccountType, AvgPxReconciliation, OmsType, OrderSide, OrderStatus, OrderType},
+    events::OrderEventAny,
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId,
     },
+    instruments::stubs::equity_aapl,
     orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
     types::{Price, Quantity},
 };
@@ -1157,5 +1159,122 @@ async fn client_id_lookup_distinguishes_absence_from_wrong_owner(#[case] echo: &
         "LOCAL" => assert_eq!(result.unwrap().unwrap().client_order_id, Some(local)),
         _ => assert!(result.is_err()),
     }
+    server.abort();
+}
+
+#[rstest]
+#[case::forward_lookup("valid")]
+#[case::complete_snapshot("all")]
+#[case::broken_link("broken")]
+#[case::wrong_side("sell")]
+#[case::pending("pending_new")]
+#[case::missing_tip("replaced")]
+#[case::conflicting_owner("conflict")]
+#[tokio::test]
+async fn startup_validates_replacements_before_binding_any_uuid(#[case] scenario: &'static str) {
+    let mut first = order_row("A");
+    first["status"] = json!("replaced");
+    first["replaced_by"] = json!("B");
+    let mut middle = order_row("B");
+    middle["replaces"] = json!("A");
+    middle["status"] = json!("replaced");
+    middle["replaced_by"] = json!("C");
+    let mut current = order_row("C");
+    current["replaces"] = json!("B");
+
+    match scenario {
+        "broken" => current["replaces"] = json!("unrelated"),
+        "sell" => current["side"] = json!("sell"),
+        "pending_new" | "replaced" => current["status"] = json!(scenario),
+        "conflict" => current["client_order_id"] = json!("OTHER"),
+        _ => {}
+    }
+    let history = if scenario == "all" {
+        json!([middle, first])
+    } else {
+        json!([])
+    };
+    let (tx, mut reads) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v2/orders",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                Json(if q["status"] == "open" {
+                    json!([current])
+                } else {
+                    history
+                })
+            }),
+        )
+        .route(
+            "/v2/orders/{id}",
+            get(move |Path(id): Path<String>| async move {
+                tx.send(id.clone()).unwrap();
+                Json(match id.as_str() {
+                    "A" => first,
+                    "B" => middle,
+                    _ => order_row(&id),
+                })
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(|| async { Json(json!([])) }),
+        )
+        .route("/v2/positions", get(|| async { Json(json!([])) }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (sender, mut events) = mpsc::unbounded_channel();
+    set_exec_event_sender(sender);
+    let (client, cache) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let mut equity = equity_aapl();
+    equity.id = "SPY.ALPACA".into();
+    let instrument = equity.id;
+    cache.borrow_mut().add_instrument(equity.into()).unwrap();
+    let local = ClientOrderId::from("LOCAL");
+    bind_order(&client, &cache, instrument, "A".into(), local);
+
+    if scenario == "conflict" {
+        bind_order(
+            &client,
+            &cache,
+            instrument,
+            "FOREIGN".into(),
+            "OTHER".into(),
+        );
+    }
+    let result = client.generate_mass_status(Some(5)).await;
+
+    if matches!(scenario, "valid" | "all") {
+        let mass = result.unwrap().unwrap();
+        assert!(mass.reports_complete());
+        assert_eq!(mass.order_reports().len(), 1);
+        assert_eq!(
+            mass.order_reports()[&VenueOrderId::from("C")].client_order_id,
+            Some(local)
+        );
+
+        for id in ["B", "C"] {
+            let ExecutionEvent::Order(OrderEventAny::Updated(update)) = events.try_recv().unwrap()
+            else {
+                panic!("Expected a verified replacement");
+            };
+            assert_eq!(update.client_order_id, local);
+            assert_eq!(update.venue_order_id, Some(id.into()));
+        }
+
+        if scenario == "valid" {
+            assert_eq!(reads.try_recv().unwrap(), "A");
+            assert_eq!(reads.try_recv().unwrap(), "B");
+        }
+
+        let replay = client.generate_mass_status(Some(5)).await.unwrap().unwrap();
+        assert_eq!(replay.order_reports().len(), 1);
+        assert!(reads.try_recv().is_err());
+    } else {
+        assert!(result.is_err());
+    }
+    assert!(events.try_recv().is_err());
     server.abort();
 }

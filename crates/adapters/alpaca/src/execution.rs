@@ -15,23 +15,26 @@
 
 //! Alpaca Trading API execution client for US equities and options.
 
+pub mod fees;
+pub mod option_lifecycle;
+
 mod account_instruments;
 mod account_refresh;
 mod advanced;
-#[cfg(test)]
-mod combo_tests;
 mod combos;
-pub mod fees;
-pub mod option_lifecycle;
 mod orders;
 mod reconciliation;
 mod reconnect_fills;
+mod replacements;
 mod reports;
 mod stream;
 mod updates;
 
+#[cfg(test)]
+mod combo_tests;
+
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     future::Future,
     sync::{Arc, Mutex, MutexGuard},
@@ -682,24 +685,28 @@ impl ExecutionClient for AlpacaExecutionClient {
         let last_seen = now();
         // Subscribe first so account-changing orders during the initial REST read are buffered.
         let ticket = self.accounts.begin();
-        let account =
-            match reports::account_state(&self.http, self.core.account_id, self.core.account_type)
-                .await
-            {
-                Ok(state) => state,
-                Err(e) => {
-                    session.socket.disconnect().await;
-                    return Err(e);
-                }
-            };
-        self.publish_account_instruments().await;
+        let bootstrap = async {
+            let account =
+                reports::account_state(&self.http, self.core.account_id, self.core.account_type)
+                    .await?;
+            let open = self.publish_account_instruments().await;
+            let mut rows = self.cached_replacements(open).await?;
 
-        if session.is_current(epoch) {
-            if let Err(error) = self.accounts.publish(ticket, account, &self.emitter) {
-                session.socket.disconnect().await;
-                return Err(error);
+            if session.is_current(epoch) {
+                self.accounts.publish(ticket, account, &self.emitter)?;
+                let mut state = self.order_state()?;
+                replacements::bind_snapshot(&rows, &mut state, &self.emitter)?;
+                rows.retain(|_, row| row.replaced_by.is_some());
+                state.startup.predecessors = rows;
+                session.mark_ready(epoch);
             }
-            session.mark_ready(epoch);
+            anyhow::Ok(())
+        }
+        .await;
+
+        if let Err(e) = bootstrap {
+            session.socket.disconnect().await;
+            return Err(e);
         }
 
         let task = Arc::new(StreamTask {
@@ -1177,6 +1184,9 @@ impl ExecutionClient for AlpacaExecutionClient {
         let mut snapshot =
             reconciliation::snapshot(&self.http, &self.orders, start, true, nested).await?;
         snapshot
+            .restore_replacements(&read, &self.http, &self.emitter)
+            .await?;
+        snapshot
             .recover_startup_fills(&read, &self.http, &self.core, start, ts_init)
             .await?;
         let (positions, parents) = snapshot
@@ -1375,28 +1385,41 @@ async fn lookup_order(
         .await
         .map(Some);
     }
-    let result = reports::checked_order(http, target, known_venue, |row, first| {
-        if unverified_venue.is_some_and(|venue| row.id == venue.as_str()) {
-            unverified_venue = None;
+    let result = replacements::lookup(http, target, known_venue, &BTreeMap::new()).await?;
+    let mut state = lock_state(state)?;
+
+    if let Some(chain) = &result {
+        for (index, row) in chain.previous.iter().chain([&chain.current]).enumerate() {
+            if unverified_venue.is_some_and(|venue| row.id == venue.as_str()) {
+                unverified_venue = None;
+            }
+            state.validate_query_row(row, target, instrument, index == 0)?;
         }
-        lock_state(state)?.validate_query_row(row, target, instrument, first)
-    })
-    .await?;
+    }
     ensure!(
         unverified_venue.is_none(),
         "Alpaca order lookup did not confirm the requested venue order {venue_id:?}"
     );
     let Some((root, member)) = group else {
-        return Ok(result);
+        if let Some(chain) = &result
+            && chain.current.is_simple()
+            && chain.current.confirmed_predecessor().is_some()
+        {
+            replacements::bind_rows(
+                chain.previous.iter().chain([&chain.current]),
+                &mut state,
+                emitter,
+            )?;
+        }
+        return Ok(result.map(|chain| chain.current));
     };
-    let Some(order) = result else {
+    let Some(order) = result.map(|chain| chain.current) else {
         ensure!(
             root == member,
             "Cannot identify Alpaca child {member}: group parent {root} was not found",
         );
         return Ok(None);
     };
-    let mut state = lock_state(state)?;
     let child_target = venue_id
         .filter(|_| member != root)
         .map(|venue| (member, venue));
