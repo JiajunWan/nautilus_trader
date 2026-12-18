@@ -5454,7 +5454,7 @@ dependencies = [
  "blake3",
  "bon",
  "futures-util",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "jiff 0.2.46",
  "log",
  "nautilus-common",
