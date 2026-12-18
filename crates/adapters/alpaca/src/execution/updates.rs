@@ -1291,6 +1291,7 @@ impl OrderState {
                 && self.active.superseded.contains(&venue_id)
                 && tracked.remember_fill(&fill)
             {
+                self.startup.record(&update.order, &fill);
                 emitter.send_fill_report(fill);
             }
             return Ok(false);

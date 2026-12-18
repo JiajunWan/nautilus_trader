@@ -1189,7 +1189,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         snapshot
             .recover_startup_fills(&read, &self.http, &self.core, start, ts_init)
             .await?;
-        let (positions, parents) = snapshot
+        let (positions, parents, positions_at) = snapshot
             .positions_and_open_parents(&read, &self.http, &spread_legs)
             .await?;
         let account_id = self.core.account_id;
@@ -1223,7 +1223,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         status.set_report_window(start, start.is_some() && snapshot.complete);
         let mut positions = positions
             .into_iter()
-            .map(|position| position.to_report(account_id, ts_init))
+            .map(|position| position.to_report(account_id, positions_at))
             .collect::<anyhow::Result<Vec<_>>>()?;
         reconciliation::append_flat_positions(
             &self.core.cache(),
@@ -1231,7 +1231,7 @@ impl ExecutionClient for AlpacaExecutionClient {
             &orders,
             &fills,
             &mut positions,
-            ts_init,
+            positions_at,
         )?;
         {
             let mut state = self.order_state()?;

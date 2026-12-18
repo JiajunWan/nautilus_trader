@@ -26,7 +26,7 @@ use nautilus_common::cache::Cache;
 use nautilus_core::UnixNanos;
 use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
 use nautilus_model::{
-    enums::PositionSide,
+    enums::{OrderStatus, PositionSide},
     identifiers::{AccountId, ClientOrderId, TradeId, VenueOrderId},
     instruments::InstrumentAny,
     orders::Order,
@@ -37,8 +37,8 @@ use nautilus_network::http::HttpClientError;
 use rust_decimal::Decimal;
 
 use super::{
-    combos, lock_state,
-    reconnect_fills::{RecoveryStep, recovery_reads},
+    combos, lock_state, now,
+    reconnect_fills::{RecoveryStep, missing_quantities, predecessor_quantities, recovery_reads},
     replacements,
     reports::{self, BrokerOrder, FillActivity},
     updates::{OrderState, cached_fill_quantities},
@@ -74,9 +74,15 @@ impl StartupFills {
 
     pub(super) fn end_if_idle(&mut self) {
         if !self.reading {
-            self.pending = None;
-            self.predecessors.clear();
+            self.end_read();
         }
+    }
+
+    /// Discards the current read while retaining the last successful snapshot's coverage.
+    pub(super) fn end_read(&mut self) {
+        self.pending = None;
+        self.predecessors.clear();
+        self.reading = false;
     }
 
     pub(super) fn record(&mut self, order: &BrokerOrder, fill: &FillReport) {
@@ -136,9 +142,7 @@ impl<'a> StartupRead<'a> {
 impl Drop for StartupRead<'_> {
     fn drop(&mut self) {
         if let Ok(mut state) = self.state.lock() {
-            state.startup.pending = None;
-            state.startup.predecessors.clear();
-            state.startup.reading = false;
+            state.startup.end_read();
         }
     }
 }
@@ -232,16 +236,11 @@ impl FillCoverage {
         Ok(())
     }
 
-    fn missing(
-        &self,
-        row: &BrokerOrder,
-        orders: &BTreeMap<String, BrokerOrder>,
-    ) -> anyhow::Result<Decimal> {
+    fn missing(&self, row: &BrokerOrder, history: &[&BrokerOrder]) -> anyhow::Result<Decimal> {
         let quantity = |id| self.by_venue.get(&id).copied().unwrap_or_default();
         let mut remaining = row.filled_qty - quantity(row.venue_id()?);
-        let history = replacements::confirmed_history(row, orders)?;
 
-        for previous in &history {
+        for previous in history {
             remaining -= quantity(previous.venue_id()?);
         }
 
@@ -250,6 +249,39 @@ impl FillCoverage {
             remaining -= quantity(VenueOrderId::new_checked(id)?);
         }
         Ok(remaining)
+    }
+
+    // The engine can match a late trade to a pending cancel's position correction
+    // only under the current UUID. Earlier executions must reach it at startup.
+    fn check_predecessors(
+        &self,
+        row: &BrokerOrder,
+        client: ClientOrderId,
+        history: &[&BrokerOrder],
+    ) -> anyhow::Result<()> {
+        let mut expected = predecessor_quantities(history.iter().copied())?;
+        let oldest = history.first().copied().unwrap_or(row);
+        if let Some(id) = &oldest.replaces {
+            // The first available total can include cached fills on the missing UUID.
+            let missing = self.missing(oldest, &[])?;
+            ensure!(
+                missing <= Decimal::ZERO,
+                "Alpaca pending cancel {client} (current {}): cannot verify predecessor {id}, \
+                 missing {missing} through {}",
+                row.id,
+                oldest.id,
+            );
+            expected.remove(&oldest.venue_id()?);
+        }
+
+        if let Some((id, missing)) = missing_quantities(&expected, &self.by_venue).first_key_value()
+        {
+            anyhow::bail!(
+                "Alpaca pending cancel {client} (current {}): predecessor {id} missing {missing}",
+                row.id,
+            );
+        }
+        Ok(())
     }
 }
 
@@ -450,7 +482,7 @@ impl Snapshot {
         read: &StartupRead<'_>,
         http: &AlpacaHttpClient,
         claimed_legs: &HashSet<String>,
-    ) -> anyhow::Result<(Vec<reports::Position>, Vec<BrokerOrder>)> {
+    ) -> anyhow::Result<(Vec<reports::Position>, Vec<BrokerOrder>, UnixNanos)> {
         let claimed_parent = |order: &BrokerOrder| {
             (order.is_working_combo()
                 && order
@@ -472,6 +504,8 @@ impl Snapshot {
             .map_or(0, Vec::len);
         for _ in 0..2 {
             let positions = reports::positions(http).await?;
+            // Alpaca supplies no position timestamp. Capture this read before any parent lookup.
+            let positions_at = now();
             let parents = if claimed_legs.is_empty() {
                 Vec::new()
             } else {
@@ -496,8 +530,9 @@ impl Snapshot {
             });
             if !changed && previous.is_subset(&current) {
                 // Seal both sides under the same lock used by private-stream dispatch.
-                self.merge_stream_fills(startup.pending.take().unwrap_or_default())?;
-                return Ok((positions, parents));
+                let pending = startup.pending.take().unwrap_or_default();
+                self.merge_stream_fills(pending, &state)?;
+                return Ok((positions, parents, positions_at));
             }
             previous = current;
             before = pending.len();
@@ -556,6 +591,7 @@ impl Snapshot {
     fn merge_stream_fills(
         &mut self,
         pending: Vec<(BrokerOrder, FillReport)>,
+        state: &OrderState,
     ) -> anyhow::Result<()> {
         for (row, fill) in pending {
             if let Some(rest) = self.orders.get(&row.id) {
@@ -567,7 +603,8 @@ impl Snapshot {
                 if rest.replaced_by.is_none() && row.filled_qty > rest.filled_qty {
                     self.orders.insert(row.id.clone(), row);
                 }
-            } else {
+            } else if !state.is_superseded(fill.venue_order_id) {
+                // A predecessor's execution can carry a stale, still-working order row
                 self.orders.insert(row.id.clone(), row);
             }
 
@@ -599,7 +636,8 @@ impl Snapshot {
             let Some(pending) = state.startup.pending.as_mut() else {
                 anyhow::bail!("Alpaca private session changed during startup");
             };
-            self.merge_stream_fills(std::mem::take(pending))?;
+            let pending = std::mem::take(pending);
+            self.merge_stream_fills(pending, &state)?;
         }
         self.complete &= replacements::complete_history(http, read.state, &mut self.orders).await?;
         let mut state = lock_state(read.state)?;
@@ -657,17 +695,14 @@ impl Snapshot {
         let mut gaps = Vec::new();
 
         for (row, report) in targets {
-            if known.missing(row, orders)? <= Decimal::ZERO {
+            let history = replacements::confirmed_history(row, orders)?;
+            if known.missing(row, &history)? <= Decimal::ZERO {
                 continue;
             }
 
             // Avoid retrying an unavailable predecessor in the same startup pass
-            if !self.complete && row.replaces.is_some() {
-                let history = replacements::confirmed_history(row, orders)?;
-
-                if history.first().copied().unwrap_or(row).replaces.is_some() {
-                    continue;
-                }
+            if !self.complete && history.first().copied().unwrap_or(row).replaces.is_some() {
+                continue;
             }
             gaps.push((row, report));
         }
@@ -773,7 +808,7 @@ impl Snapshot {
                 known.include_cached(cache, &report)?;
 
                 if Self::check_fills(order, &report, start) {
-                    checked.push(order);
+                    checked.push((order, report.order_status, report.client_order_id));
                 }
                 self.append_external_history(order, &mut report, state, cache, &mut orders)?;
                 state.apply_snapshot(order, &report)?;
@@ -821,8 +856,12 @@ impl Snapshot {
             self.complete = false;
         }
 
-        for row in checked {
-            let missing = known.missing(row, &self.orders)?;
+        for (row, status, client) in checked {
+            let history = replacements::confirmed_history(row, &self.orders)?;
+            if status == OrderStatus::PendingCancel && row.replaces.is_some() {
+                known.check_predecessors(row, row.report_client_id(client)?, &history)?;
+            }
+            let missing = known.missing(row, &history)?;
 
             if missing > Decimal::ZERO {
                 let venue_id = &row.id;
@@ -874,6 +913,7 @@ mod tests {
         orders::OrderTestBuilder,
         types::{Price, Quantity},
     };
+    use rstest::rstest;
     use serde_json::json;
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -894,6 +934,64 @@ mod tests {
         drop(read);
         assert!(state.lock().unwrap().startup.pending.is_none());
         assert!(StartupRead::begin(&state).is_ok());
+    }
+
+    fn pending_order(id: &str, replaces: Option<&str>, filled: &str) -> BrokerOrder {
+        serde_json::from_value(json!({
+            "id":id, "client_order_id":"local", "symbol":"SPY", "asset_class":"us_equity",
+            "type":"limit", "side":"buy", "time_in_force":"day", "qty":"4", "limit_price":"100",
+            "status":"pending_cancel", "filled_qty":filled, "replaces":replaces,
+            "created_at":"2026-11-18T15:30:00Z"
+        }))
+        .unwrap()
+    }
+
+    #[rstest]
+    fn interrupted_read_preserves_only_the_last_successful_coverage() {
+        let row = pending_order("current", None, "1");
+        let venue = row.venue_id().unwrap();
+        let report = row.to_report("ALPACA-001".into(), None, now()).unwrap();
+        let state = Mutex::new(OrderState::default());
+        {
+            let _read = StartupRead::begin(&state).unwrap();
+            state.lock().unwrap().startup.finish(&[report]).unwrap();
+        }
+        {
+            let _read = StartupRead::begin(&state).unwrap();
+            let mut state = state.lock().unwrap();
+            state.startup.end_read();
+            assert!(state.startup.finish(&[]).is_err());
+            assert!(state.startup.as_report(venue, &row));
+            assert!(
+                !state
+                    .startup
+                    .as_report(venue, &pending_order("current", None, "2"))
+            );
+        }
+        {
+            let _read = StartupRead::begin(&state).unwrap();
+            state.lock().unwrap().startup.finish(&[]).unwrap();
+        }
+        assert!(!state.lock().unwrap().startup.as_report(venue, &row));
+    }
+
+    #[rstest]
+    fn pending_cancel_checks_each_predecessor_after_a_missing_history_row() {
+        let b = pending_order("B", Some("A"), "1");
+        let c = pending_order("C", Some("B"), "2");
+        let d = pending_order("D", Some("C"), "3");
+        let history = [&b, &c];
+        let client = ClientOrderId::from("local");
+        let mut known = FillCoverage::default();
+        let check = |known: &FillCoverage| known.check_predecessors(&d, client, &history);
+        let error = check(&known).unwrap_err().to_string();
+        assert!(error.contains("cannot verify predecessor A"), "{error}");
+        known.add("A".into(), "first".into(), Decimal::ONE);
+        let error = check(&known).unwrap_err().to_string();
+        assert!(error.contains("predecessor C missing 1"), "{error}");
+        known.add("C".into(), "second".into(), Decimal::ONE);
+        check(&known).unwrap();
+        assert_eq!(known.missing(&d, &history).unwrap(), Decimal::ONE);
     }
 
     #[tokio::test]
@@ -920,8 +1018,11 @@ mod tests {
         };
         let filled = Arc::new(AtomicBool::new(false));
         let positions_read = filled.clone();
+        let (reads, mut times) = tokio::sync::mpsc::unbounded_channel();
+        let positions_read_at = reads.clone();
         let app=Router::new()
             .route("/v2/positions",get(move || {
+                positions_read_at.send(now()).unwrap();
                 let updated = positions_read.load(Ordering::SeqCst);
                 async move {Json(if updated {json!([
                     {"asset_class":"us_option","symbol":"SPY261218C00650000","qty":"1","side":"long","avg_entry_price":"1.80"},
@@ -929,6 +1030,7 @@ mod tests {
                 ])}else{json!([])})}
             }))
             .route("/v2/orders",get(move || {
+                reads.send(now()).unwrap();
                 filled.store(true,Ordering::SeqCst);
                 async {Json(json!([]))}
             }));
@@ -940,7 +1042,7 @@ mod tests {
             .build();
         let server = tokio::spawn(axum::serve(listener, app).into_future());
         let state = Mutex::new(OrderState::default());
-        let (positions, parents) = snapshot
+        let (positions, parents, positions_at) = snapshot
             .positions_and_open_parents(
                 &StartupRead::begin(&state).unwrap(),
                 &AlpacaHttpClient::for_trading_data(&config).unwrap(),
@@ -948,6 +1050,9 @@ mod tests {
             )
             .await
             .unwrap();
+        let reads: Vec<_> = std::iter::from_fn(|| times.try_recv().ok()).collect();
+        assert_eq!(reads.len(), 4);
+        assert!((reads[2]..=reads[3]).contains(&positions_at));
         assert!(parents.is_empty());
         assert_eq!(positions.len(), 2);
         assert_eq!(

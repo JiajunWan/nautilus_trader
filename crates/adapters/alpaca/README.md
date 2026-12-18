@@ -596,12 +596,17 @@ merges them with REST history by trade ID (broker order UUID and cumulative
 filled quantity). This lets the engine apply a real fill before reconciling the
 position that includes it. A queued or late copy of that fill goes through the
 engine's report deduplication. New executions above the startup quantity follow
-the normal live order path.
+the normal live order path. The client keeps these cumulative quantities across
+private WebSocket reconnects until a new startup snapshot succeeds or the
+client disconnects.
 
 If a new execution arrives while the client reads positions, the client refreshes
 positions once. An execution already in REST history needs no refresh. If both
 reads overlap new executions or the private connection changes during the read,
 startup reconciliation returns an error. The caller can retry with a fresh snapshot.
+Alpaca supplies no position timestamp. Open and flat position reports share the
+local time when the final position read returned. The mass status keeps the start
+time of the whole read.
 
 On shared accounts, Alpaca can report an externally placed, dollar-sized stock
 order with `notional` and `qty=null`. For a fully filled standalone order, the
@@ -720,6 +725,14 @@ continue to respect their time bounds.
 If a history lookup fails, executions remain missing, or the adapter omits combo
 leg activities, it preserves available reports and marks bounded history incomplete.
 Conflicting order identities, instruments, or sides fail reconciliation.
+
+For a replacement pending cancellation, the engine can match late executions
+to the startup position correction only under the current broker UUID. If the
+client cannot account for earlier executions after the order-specific reads
+and private updates, startup stops before strategies run. The error identifies
+the client order, current UUID, predecessor and missing quantity. Retry startup
+when the activities are available. Missing executions on the current UUID can
+still arrive after startup.
 
 An order placed outside Nautilus is imported by the execution engine as an
 external order. To claim external orders at startup, configure

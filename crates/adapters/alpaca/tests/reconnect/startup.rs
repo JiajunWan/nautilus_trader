@@ -90,6 +90,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::{accept_private, equity_status::subscribed_sip, order, stream_update};
 
+#[path = "pending_cancel.rs"]
+mod pending_cancel;
+
 #[derive(Debug)]
 struct ExtendedStopStrategy {
     core: StrategyCore,

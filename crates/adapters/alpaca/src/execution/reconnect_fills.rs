@@ -520,7 +520,7 @@ pub(super) async fn recovery_reads<'a>(
     }))
 }
 
-fn missing_quantities(
+pub(super) fn missing_quantities(
     expected: &FillQuantities,
     known: &HashMap<VenueOrderId, Decimal>,
 ) -> FillQuantities {
@@ -531,6 +531,22 @@ fn missing_quantities(
             (gap > Decimal::ZERO).then_some((venue, gap))
         })
         .collect()
+}
+
+/// Converts the lifetime totals in an oldest-first chain to quantities executed per UUID.
+pub(super) fn predecessor_quantities<'a>(
+    history: impl IntoIterator<Item = &'a BrokerOrder>,
+) -> anyhow::Result<FillQuantities> {
+    let mut expected = FillQuantities::new();
+    let mut previous = Decimal::ZERO;
+    for row in history {
+        expected.insert(
+            row.venue_id()?,
+            (row.filled_qty - previous).max(Decimal::ZERO),
+        );
+        previous = row.filled_qty;
+    }
+    Ok(expected)
 }
 
 async fn recovery_plan(
@@ -545,16 +561,7 @@ async fn recovery_plan(
         Some(expected) => expected,
         None => {
             history = replacements::read_history(http, order, predecessors).await?;
-            let mut expected = BTreeMap::new();
-            let mut previous_qty = Decimal::ZERO;
-            for row in &history {
-                expected.insert(
-                    row.venue_id()?,
-                    (row.filled_qty - previous_qty).max(Decimal::ZERO),
-                );
-                previous_qty = row.filled_qty;
-            }
-            expected
+            predecessor_quantities(&history)?
         }
     };
     set_current_target(report, &mut expected);

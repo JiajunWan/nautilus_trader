@@ -552,7 +552,7 @@ impl StreamTask {
                     if frame.as_text() == Some(RECONNECTED) {
                         if !self.session.is_ready_for(source) {
                             epoch = self.session.authenticate(rx, self.http.credentials()).await?;
-                            lock_state(&self.state)?.startup = reconciliation::StartupFills::default();
+                            lock_state(&self.state)?.startup.end_read();
                             combos = ComboReads::default();
                             live_reads.clear();
                             fills.deadline = None;
