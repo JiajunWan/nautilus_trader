@@ -165,8 +165,8 @@ impl PendingFills {
         };
 
         state.confirm_replacement(&order, emitter, None)?;
-        let confirms_venue =
-            report.client_order_id.and_then(|id| state.venue_for(id)) == Some(venue);
+        let bound = report.client_order_id.and_then(|id| state.venue_for(id));
+        let confirms_venue = bound == Some(venue);
         let notional = order.is_notional();
         let evidence = if notional {
             None
@@ -174,7 +174,7 @@ impl PendingFills {
             state.fill_evidence(&report)
         };
         if notional
-            || (order.supports_fill_recovery()
+            || (order.supports_fill_recovery(bound)
                 && (confirms_venue || order.confirmed_predecessor().is_some())
                 && evidence.is_some())
         {
@@ -245,8 +245,19 @@ impl PendingFills {
         if self.apply_update(state, emitter, update)? || !state.handle(update, emitter)? {
             return Ok(None);
         }
-        self.apply(state, emitter, update.order.clone(), Vec::new())?;
-        Ok(Some(update.order.venue_id()?))
+        self.open_gap(state, emitter, update.order.clone())
+    }
+
+    pub(super) fn open_gap(
+        &mut self,
+        state: &mut OrderState,
+        emitter: &ExecutionEventEmitter,
+        order: BrokerOrder,
+    ) -> anyhow::Result<Option<VenueOrderId>> {
+        let venue = order.venue_id()?;
+        let fresh = !self.orders.contains_key(&venue);
+        self.apply(state, emitter, order, Vec::new())?;
+        Ok((fresh && self.orders.contains_key(&venue)).then_some(venue))
     }
 
     pub(super) fn apply_update(
@@ -348,7 +359,11 @@ impl PendingFills {
         };
         let fills = match step {
             RecoveryStep::Plan(history, expected) => {
-                replacements::bind_rows(&history, state, emitter)?;
+                if !history.is_empty() {
+                    let chain: Vec<_> = history.iter().chain([&pending.order]).collect();
+                    replacements::bind_chain(&chain, state, emitter)?;
+                }
+
                 pending.expected = Some(expected);
                 Vec::new()
             }

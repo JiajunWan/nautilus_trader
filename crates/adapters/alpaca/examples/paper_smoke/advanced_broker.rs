@@ -268,12 +268,21 @@ impl Snapshot {
                 let canceled_at = canceled
                     .canceled_at
                     .context("Missing group sibling cancel time")?;
+                // Paper can cancel the limit as it releases the stop, before the stop fills.
+                let earliest_cancel = match legs[winner].kind {
+                    OrderType::StopMarket if is_bracket => {
+                        root.filled_at.context("Missing bracket entry fill time")?
+                    }
+                    OrderType::StopMarket => root.created_at,
+                    _ => filled_at,
+                };
                 ensure!(
                     canceled.status == "canceled"
                         && canceled.filled_qty.is_zero()
                         && session.contains(&canceled_at)
-                        && canceled_at >= filled_at,
-                    "Paper sibling did not cancel automatically after the other exit filled",
+                        && canceled_at >= canceled.created_at
+                        && canceled_at >= earliest_cancel,
+                    "Paper sibling did not cancel while the exits were active",
                 );
                 if is_bracket {
                     ensure!(
@@ -698,6 +707,46 @@ mod tests {
             assert!(
                 !result.unwrap(),
                 "REST evidence alone cannot pass the native check"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::after_entry("2026-11-24T10:01:00.187-05:00", true)]
+    #[case::before_entry("2026-11-24T10:00:00-05:00", false)]
+    fn bracket_limit_can_cancel_while_the_stop_is_being_routed(
+        #[case] cancel_at: &str,
+        #[case] valid: bool,
+    ) {
+        let mut entry = paper_order("filled");
+        entry.filled_qty = Decimal::ONE;
+        entry.filled_at = Some("2026-11-24T10:00:01-05:00".parse().unwrap());
+        let mut profit = paper_order("canceled");
+        profit.canceled_at = Some(cancel_at.parse().unwrap());
+        let mut stop = paper_order("filled");
+        stop.kind = "stop".to_owned();
+        stop.filled_qty = Decimal::ONE;
+        stop.filled_at = Some("2026-11-24T10:01:00.670-05:00".parse().unwrap());
+        let legs = [
+            limit("ENTRY", OrderSide::Buy),
+            limit("PROFIT", OrderSide::Sell),
+            Leg {
+                kind: OrderType::StopMarket,
+                ..limit("STOP", OrderSide::Sell)
+            },
+        ];
+        let result = Snapshot(vec![entry, profit, stop]).natural_result(
+            Step::Execute(Case::Bracket),
+            &legs,
+            &Observation::default(),
+            &session(),
+        );
+        assert_eq!(result.is_ok(), valid);
+
+        if valid {
+            assert!(
+                !result.unwrap(),
+                "Missing native events must still block success"
             );
         }
     }

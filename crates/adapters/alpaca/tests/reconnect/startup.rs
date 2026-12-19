@@ -395,7 +395,7 @@ fn accepted_order(
     accept_order(order, account, id)
 }
 
-fn accept_order(mut order: OrderAny, account: AccountId, venue_id: &str) -> OrderAny {
+pub(super) fn accept_order(mut order: OrderAny, account: AccountId, venue_id: &str) -> OrderAny {
     order
         .apply(TestOrderEventStubs::submitted(&order, account))
         .unwrap();
@@ -1073,8 +1073,27 @@ async fn cached_terminal_fill_is_deduplicated_on_a_fresh_connection() {
     server.abort();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitRecovery {
+    Startup,
+    Reconnect,
+    CanceledDuringDisconnect,
+}
+
+#[rstest]
 #[tokio::test]
-async fn reconnect_books_a_partial_child_fill_once_across_rest_and_stream() {
+async fn reconnect_books_a_partial_child_fill_once_across_rest_and_stream(
+    #[values(
+        ExitRecovery::Startup,
+        ExitRecovery::Reconnect,
+        ExitRecovery::CanceledDuringDisconnect
+    )]
+    recovery: ExitRecovery,
+) {
+    use nautilus_common::testing::wait_until_async;
+
+    let startup = recovery == ExitRecovery::Startup;
+    let cancel_first = recovery == ExitRecovery::CanceledDuringDisconnect;
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = AlpacaExecutionClientConfig::builder()
@@ -1090,23 +1109,29 @@ async fn reconnect_books_a_partial_child_fill_once_across_rest_and_stream() {
         "qty":"2","limit_price":"105","status":"partially_filled","filled_qty":"1",
         "filled_avg_price":"105","created_at":now()
     });
-    let child_row = partial.clone();
+    let mut canceled = partial.clone();
+    canceled["status"] = json!("canceled");
+    let child_row = if cancel_first {
+        canceled.clone()
+    } else {
+        partial.clone()
+    };
     let (fill_requests, mut attempts) = mpsc::unbounded_channel();
     let app = Router::new()
         .route("/v2/account", get(|| async {
             Json(json!({"account_number":"001","currency":"USD","cash":"10000"}))
         }))
-        .route("/v2/positions", get(|| async { Json(json!([{
-            "symbol":"AAPL","asset_class":"us_equity","qty":"2","side":"long","avg_entry_price":"100"
+        .route("/v2/positions", get(move || async move { Json(json!([{
+            "symbol":"AAPL","asset_class":"us_equity","qty":if startup {"1"} else {"2"},"side":"long","avg_entry_price":"100"
         }])) }))
         .route("/v2/orders", get(|| async { Json(json!([])) }))
         .route("/v2/orders/EXIT-VENUE", get(move || {
             let row = child_row.clone();
             async move { Json(row) }
         }))
-        .route("/v2/account/activities/FILL", get(async move || {
+        .route("/v2/account/activities/FILL", get(async move |Query(q): Query<HashMap<String,String>>| {
             let (reply, received) = oneshot::channel();
-            fill_requests.send(reply).unwrap();
+            fill_requests.send((q.get("order_id").cloned(),reply)).unwrap();
             received.await.unwrap()
         }));
     let server = tokio::spawn(axum::serve(http, app).into_future());
@@ -1117,7 +1142,7 @@ async fn reconnect_books_a_partial_child_fill_once_across_rest_and_stream() {
         ..Default::default()
     })
     .unwrap()
-    .with_reconciliation(false)
+    .with_reconciliation(startup)
     .add_exec_client(
         Some(client_id.to_string()),
         Box::new(AlpacaExecutionClientFactory),
@@ -1194,19 +1219,23 @@ async fn reconnect_books_a_partial_child_fill_once_across_rest_and_stream() {
 
     let handle = node.handle();
     let broker = async {
-        let original = accept_private(&ws).await;
-        while !handle.is_running() {
-            tokio::task::yield_now().await;
+        let mut socket = accept_private(&ws).await;
+
+        if !startup {
+            wait_until_async(|| async { handle.is_running() }, Duration::from_secs(5)).await;
+            drop(socket);
+            socket = accept_private(&ws).await;
         }
-        drop(original);
-        let mut replacement = accept_private(&ws).await;
-        attempts
-            .recv()
-            .await
-            .unwrap()
-            .send(Err(StatusCode::SERVICE_UNAVAILABLE))
-            .unwrap();
-        let retry = attempts.recv().await.unwrap();
+        let (target, initial) = attempts.recv().await.unwrap();
+        assert!(target.is_none());
+        let scoped = startup || cancel_first;
+        if scoped {
+            initial.send(Ok(Json(json!([])))).unwrap();
+        } else {
+            initial.send(Err(StatusCode::SERVICE_UNAVAILABLE)).unwrap();
+        }
+        let (target, retry) = attempts.recv().await.unwrap();
+        assert_eq!(target.as_deref(), scoped.then_some("EXIT-VENUE"));
         assert_eq!(
             cache.borrow().order(&exit).unwrap().status(),
             OrderStatus::Accepted
@@ -1219,30 +1248,46 @@ async fn reconnect_books_a_partial_child_fill_once_across_rest_and_stream() {
             )))
             .unwrap();
 
-        while cache.borrow().order(&exit).unwrap().status() != OrderStatus::PartiallyFilled {
-            tokio::task::yield_now().await;
+        let expected = if cancel_first {
+            OrderStatus::Canceled
+        } else {
+            OrderStatus::PartiallyFilled
+        };
+        wait_until_async(
+            || async {
+                handle.is_running() && cache.borrow().order(&exit).unwrap().status() == expected
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        if !startup {
+            let replay = json!({"stream":"trade_updates","data":{
+                "event":"partial_fill","timestamp":ts,"qty":"1","price":"105","order":partial
+            }});
+            socket
+                .send(Message::text(replay.to_string()))
+                .await
+                .unwrap();
         }
-        let replay = json!({"stream":"trade_updates","data":{
-            "event":"partial_fill","timestamp":ts,"qty":"1","price":"105","order":partial
-        }});
-        replacement
-            .send(Message::text(replay.to_string()))
-            .await
-            .unwrap();
-        let mut canceled = partial;
-        canceled["status"] = json!("canceled");
         let cancel = json!({"stream":"trade_updates","data":{
             "event":"canceled","timestamp":now(),"order":canceled
         }});
-        replacement
+        socket
             .send(Message::text(cancel.to_string()))
             .await
             .unwrap();
-        while cache.borrow().order(&exit).unwrap().status() != OrderStatus::Canceled {
-            tokio::task::yield_now().await;
-        }
+        wait_until_async(
+            || async { cache.borrow().order(&exit).unwrap().status() == OrderStatus::Canceled },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            attempts.try_recv().is_err(),
+            "A booked execution triggered another read"
+        );
         handle.stop();
-        replacement
+        socket
     };
     let (result, _socket) = tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(node.run(), broker)
@@ -1256,6 +1301,10 @@ async fn reconnect_books_a_partial_child_fill_once_across_rest_and_stream() {
         let position = cache.position(&position_id).unwrap();
         assert_eq!(order.filled_qty(), Quantity::from(1));
         assert_eq!(order.trade_ids().len(), 1);
+        assert!(matches!(
+            order.events_ref(),
+            [.., OrderEventAny::Filled(_), OrderEventAny::Canceled(_)]
+        ));
         assert_eq!(position.quantity, Quantity::from(1));
         assert_eq!(position.trade_ids.len(), 2);
         assert_eq!(position.realized_pnl, Some(Money::from("5 USD")));
@@ -2194,16 +2243,19 @@ impl DataActor for RecoveredReplacement {
 }
 
 #[rstest]
-#[case::cached_cancel(true, false, false)]
-#[case::cached_modify(true, false, true)]
-#[case::cached_fills(true, true, false)]
-#[case::claimed_cancel(false, false, false)]
-#[case::claimed_fills(false, true, false)]
+#[case::cached_cancel(true, false, false, None)]
+#[case::cached_modify(true, false, true, None)]
+#[case::cached_fills(true, true, false, None)]
+#[case::claimed_cancel(false, false, false, None)]
+#[case::claimed_fills(false, true, false, None)]
+#[case::claimed_bracket_fills(false, true, false, Some("bracket"))]
+#[case::claimed_oco_fills(false, true, false, Some("oco"))]
 #[tokio::test]
 async fn startup_restores_replacement_chain_before_strategy_start(
     #[case] cached: bool,
     #[case] filled: bool,
     #[case] amend: bool,
+    #[case] order_class: Option<&'static str>,
 ) {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2224,7 +2276,8 @@ async fn startup_restores_replacement_chain_before_strategy_start(
         };
         json!({
             "id": id, "client_order_id": if id == "A" { "ORIGINAL".to_owned() } else { format!("alias-{id}") },
-            "symbol": "AAPL", "asset_class": "us_equity", "type": "limit", "side": "buy",
+            "symbol": "AAPL", "asset_class": "us_equity", "order_class": order_class,
+            "type": "limit", "side": "buy",
             "time_in_force": "gtc", "qty": "5", "limit_price": if id == "B" {"99"} else {"100"},
             "status": if next.is_some() {"replaced"} else if filled {"partially_filled"} else {"new"},
             "replaces": previous, "replaced_by": next, "filled_qty": if filled {n} else {0}.to_string(),

@@ -15,7 +15,10 @@
 
 mod cancels;
 
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    sync::Arc,
+};
 
 use ahash::AHashMap;
 use anyhow::{Context, ensure};
@@ -33,6 +36,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::Notify;
 
 use super::{
     combos,
@@ -231,12 +235,12 @@ impl TrackedOrder {
             return false;
         }
 
-        // Break timestamp ties with confirmed fills for the same standalone order
+        // Break timestamp ties with confirmed fills on the same order
         if report.ts_last == self.last_update
             && self.status == OrderStatus::PartiallyFilled
             && !report.order_status.is_closed()
             && self.active_venue_id == Some(report.venue_order_id)
-            && order.supports_fill_recovery()
+            && order.supports_fill_recovery(self.active_venue_id)
         {
             return order.filled_qty >= self.filled_qty;
         }
@@ -270,6 +274,7 @@ pub(super) struct OrderState {
     pending_groups: HashMap<OrderListId, (ClientOrderId, &'static str)>,
     cancels: cancels::CancelState,
     deferred_group_updates: Vec<TradeUpdate>,
+    pub(super) fill_gap_ready: Arc<Notify>,
 }
 
 impl OrderState {
@@ -316,7 +321,9 @@ impl OrderState {
         let Some(venue_id) = order.venue_order_id() else {
             return;
         };
-        if self.client_for(venue_id) != Some(id) || !can_compact(order) {
+
+        if self.client_for(venue_id) != Some(id) || option_spread::is_spread(order.instrument_id())
+        {
             return;
         }
 
@@ -971,13 +978,12 @@ impl OrderState {
         (!tracked.status.is_closed()
             && tracked.active_venue_id.is_some()
             && tracked.order.instrument_id() == report.instrument_id
-            && tracked.order.order_side() == report.order_side?
-            && can_compact(&tracked.order))
-        .then_some(FillEvidence {
-            total: tracked.filled_qty,
-            seen: &tracked.fills,
-            by_venue: &tracked.filled_by_venue,
-        })
+            && tracked.order.order_side() == report.order_side?)
+            .then_some(FillEvidence {
+                total: tracked.filled_qty,
+                seen: &tracked.fills,
+                by_venue: &tracked.filled_by_venue,
+            })
     }
 
     pub(super) fn begin_group(
@@ -1036,10 +1042,29 @@ impl OrderState {
 
     pub(super) fn replay_group_updates(&mut self, emitter: &ExecutionEventEmitter) {
         for update in std::mem::take(&mut self.deferred_group_updates) {
-            if let Err(e) = self.handle(&update, emitter) {
-                log::warn!("Invalid deferred Alpaca update: {e:#}");
+            match self.handle(&update, emitter) {
+                Ok(true) => {
+                    // Only the private stream owns the pending fills and their read deadlines.
+                    self.deferred_group_updates.push(update);
+                    self.fill_gap_ready.notify_one();
+                }
+                Ok(false) => {}
+                Err(e) => log::warn!("Invalid deferred Alpaca update: {e:#}"),
             }
         }
+    }
+
+    /// Bound updates have already emitted their trades. Only their closing rows need recovery.
+    pub(super) fn take_fill_gaps(&mut self) -> Vec<BrokerOrder> {
+        self.deferred_group_updates
+            .extract_if(.., |update| {
+                update
+                    .order
+                    .venue_id()
+                    .is_ok_and(|id| self.venue_client_ids.contains_key(&id))
+            })
+            .map(|update| update.order)
+            .collect()
     }
 
     pub(super) fn bind_group(
@@ -1242,7 +1267,7 @@ impl OrderState {
             if matches!(
                 update.event.as_str(),
                 "pending_new" | "pending_replace" | "replaced"
-            ) || (update.event == "pending_cancel" && !update.order.supports_fill_recovery())
+            ) || (update.event == "pending_cancel" && !update.order.supports_fill_recovery(None))
             {
                 return Ok(false);
             }
@@ -1297,15 +1322,18 @@ impl OrderState {
             return Ok(false);
         }
 
-        let recoverable = update.order.supports_fill_recovery() && can_compact(&tracked.order);
         let awaiting_acceptance = tracked.active_venue_id.is_none()
             || matches!(
                 tracked.status,
                 OrderStatus::Initialized | OrderStatus::Submitted
             );
+        // A held exit can be canceled before it ever becomes active.
         let confirms_acceptance = matches!(update.event.as_str(), "new" | "accepted")
             || update.is_fill()
-            || (recoverable && update.is_cancel_or_expiry());
+            || (update.is_cancel_or_expiry()
+                && tracked.order.order_list_id().is_none()
+                && update.order.supports_fill_recovery(None));
+
         if awaiting_acceptance && confirms_acceptance {
             // The closing timestamp can be later than the executions we still need to recover
             let ts_accepted = if update.is_cancel_or_expiry() {
@@ -1342,7 +1370,9 @@ impl OrderState {
         if (update.event == "fill" || update.is_cancel_or_expiry())
             && tracked.filled_qty < update.order.filled_qty
         {
-            if recoverable && tracked.active_venue_id == Some(venue_id) {
+            if tracked.active_venue_id == Some(venue_id)
+                && update.order.supports_fill_recovery(tracked.active_venue_id)
+            {
                 return Ok(true);
             }
             if update.order.replaces.is_some() {

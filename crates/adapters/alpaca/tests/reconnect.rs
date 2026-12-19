@@ -330,7 +330,7 @@ fn bracket_row(venue: &str, client: &str, kind: &str, side: &str, filled: bool) 
     row
 }
 
-fn bracket_orders(trader: TraderId, instrument: InstrumentId) -> [OrderAny; 3] {
+fn bracket_orders(trader: TraderId, instrument: InstrumentId, qty: i64) -> [OrderAny; 3] {
     let list_id = OrderListId::from("GROUP-1");
     let root_id = ClientOrderId::from("ROOT");
     let profit_id = ClientOrderId::from("PROFIT");
@@ -344,7 +344,7 @@ fn bracket_orders(trader: TraderId, instrument: InstrumentId) -> [OrderAny; 3] {
             .side(side)
             .order_list_id(list_id)
             .time_in_force(TimeInForce::Day)
-            .quantity(Quantity::from(1));
+            .quantity(Quantity::from(qty));
         builder
     };
     [
@@ -362,6 +362,31 @@ fn bracket_orders(trader: TraderId, instrument: InstrumentId) -> [OrderAny; 3] {
             .parent_order_id(root_id)
             .build(),
     ]
+}
+
+fn submit_bracket(client: &AlpacaExecutionClient, cache: &RefCell<Cache>, orders: [OrderAny; 3]) {
+    let client_id = client.client_id();
+    let list = SubmitOrderList::new(
+        orders[0].trader_id(),
+        Some(client_id),
+        orders[0].strategy_id(),
+        OrderList::from_orders(&orders, 0.into()),
+        orders.iter().map(|o| o.init_event().clone()).collect(),
+        None,
+        None,
+        None,
+        UUID4::new(),
+        0.into(),
+        None,
+    );
+
+    for order in orders {
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(client_id), false)
+            .unwrap();
+    }
+    client.submit_order_list(list).unwrap();
 }
 
 #[tokio::test]
@@ -442,29 +467,10 @@ async fn exercise_group_recovery() {
     );
     connected.unwrap();
 
-    let orders = bracket_orders(trader, instrument);
+    let orders = bracket_orders(trader, instrument, 1);
     let [root_id, profit_id, stop_id] = orders.each_ref().map(|order| order.client_order_id());
     let strategy = orders[0].strategy_id();
-    let list = SubmitOrderList::new(
-        trader,
-        Some(client_id),
-        strategy,
-        OrderList::from_orders(&orders, 0.into()),
-        orders.iter().map(|o| o.init_event().clone()).collect(),
-        None,
-        None,
-        None,
-        UUID4::new(),
-        0.into(),
-        None,
-    );
-    for o in orders {
-        cache
-            .borrow_mut()
-            .add_order(o, None, Some(client_id), false)
-            .unwrap();
-    }
-    client.submit_order_list(list).unwrap();
+    submit_bracket(&client, &cache, orders);
     let finish = submitted.recv().await.unwrap();
     let scope = |instrument| {
         GenerateOrderStatusReports::new(

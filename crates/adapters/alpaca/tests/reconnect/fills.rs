@@ -19,18 +19,31 @@ use nautilus_common::{
     live::runner::replace_exec_event_sender,
     msgbus::{self, TypedHandler},
 };
-use nautilus_live::testing::ExecutionHarness;
+use nautilus_live::{runner::AsyncRunner, testing::ExecutionHarness};
 use nautilus_model::{
-    identifiers::VenueOrderId,
-    instruments::stubs::equity_aapl,
-    orders::stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
-    reports::FillReport,
+    identifiers::VenueOrderId, instruments::stubs::equity_aapl, orders::stubs::TestOrderEventStubs,
 };
 
-use super::*;
+use super::{startup::accept_order, *};
 
 const VENUE: &str = "VENUE-GAP";
 const CLIENT: &str = "GAP-CANCEL";
+
+fn market_entry(local: &str, qty: i64, bracket: bool) -> OrderAny {
+    let mut builder = OrderTestBuilder::new(OrderType::Market);
+    if bracket {
+        builder
+            .order_list_id("BRACKET".into())
+            .contingency_type(ContingencyType::Oto)
+            .linked_order_ids(vec!["PROFIT".into(), "STOP".into()]);
+    }
+    builder
+        .instrument_id(InstrumentId::from("SPY.ALPACA"))
+        .client_order_id(ClientOrderId::from(local))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(qty))
+        .build()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Evidence {
@@ -48,13 +61,19 @@ enum Evidence {
 #[case::stale_http_result(Evidence::NewConnection)]
 #[case::forbidden(Evidence::Forbidden)]
 #[tokio::test]
-async fn reconnect_recovers_order_before_releasing_terminal(#[case] evidence: Evidence) {
-    tokio::time::timeout(Duration::from_secs(18), exercise_delayed_fills(evidence))
-        .await
-        .expect("Delayed Alpaca fills did not resolve");
+async fn reconnect_recovers_order_before_releasing_terminal(
+    #[case] evidence: Evidence,
+    #[values(false, true)] bracket: bool,
+) {
+    tokio::time::timeout(
+        Duration::from_secs(18),
+        exercise_delayed_fills(evidence, bracket),
+    )
+    .await
+    .expect("Delayed Alpaca fills did not resolve");
 }
 
-async fn exercise_delayed_fills(evidence: Evidence) {
+async fn exercise_delayed_fills(evidence: Evidence, bracket: bool) {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = AlpacaExecutionClientConfig::builder()
@@ -69,6 +88,9 @@ async fn exercise_delayed_fills(evidence: Evidence) {
     let second = first + DurationNanos::from_millis(1);
     let canceled_at = second + DurationNanos::from_millis(1);
     let mut canceled = order(VENUE, false);
+    if bracket {
+        canceled["order_class"] = json!("bracket");
+    }
     canceled["client_order_id"] = json!(CLIENT);
     canceled["qty"] = json!("3");
     canceled["status"] = json!("canceled");
@@ -168,12 +190,7 @@ async fn exercise_delayed_fills(evidence: Evidence) {
     );
     let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
     let cache_order = |local: &str, venue: &str, qty: i64| {
-        let mut cached = OrderTestBuilder::new(OrderType::Market)
-            .instrument_id(InstrumentId::from("SPY.ALPACA"))
-            .client_order_id(ClientOrderId::from(local))
-            .side(OrderSide::Buy)
-            .quantity(Quantity::from(qty))
-            .build();
+        let mut cached = market_entry(local, qty, bracket && local == CLIENT);
         cached
             .apply(TestOrderEventStubs::submitted(&cached, config.account_id))
             .unwrap();
@@ -386,25 +403,32 @@ async fn exercise_delayed_fills(evidence: Evidence) {
     server.abort();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplacementHistory {
+    Single,
+    Multiple,
+    SuccessorOnly,
+}
+
 #[rstest]
-#[case::query(true, false)]
-#[case::query_multiple_replacements(true, true)]
-#[case::reconnect(false, false)]
-#[case::reconnect_multiple_replacements(false, true)]
+#[case::single(ReplacementHistory::Single)]
+#[case::multiple(ReplacementHistory::Multiple)]
+#[case::from_successor(ReplacementHistory::SuccessorOnly)]
 #[tokio::test]
 async fn recovers_real_fills_for_both_replacement_uuids(
-    #[case] query: bool,
-    #[case] intermediate: bool,
+    #[case] scenario: ReplacementHistory,
+    #[values(false, true)] query: bool,
+    #[values(false, true)] bracket: bool,
 ) {
     tokio::time::timeout(
         Duration::from_secs(12),
-        exercise_replacement_fills(query, intermediate),
+        exercise_replacement_fills(scenario, query, bracket),
     )
     .await
     .expect("Alpaca replacement fills did not resolve");
 }
 
-async fn exercise_replacement_fills(query: bool, intermediate: bool) {
+async fn exercise_replacement_fills(scenario: ReplacementHistory, query: bool, bracket: bool) {
     const OLD: &str = "A-PREDECESSOR";
     const MIDDLE: &str = "INTERMEDIATE";
     const NEW: &str = "B-SUCCESSOR";
@@ -413,7 +437,10 @@ async fn exercise_replacement_fills(query: bool, intermediate: bool) {
     let second = first + DurationNanos::from_millis(1);
     let settled = second + DurationNanos::from_millis(1);
     let mut old = order(OLD, false);
-    old["client_order_id"] = json!(LOCAL);
+
+    if scenario != ReplacementHistory::SuccessorOnly {
+        old["client_order_id"] = json!(LOCAL);
+    }
     old["status"] = json!("replaced");
     old["replaced_by"] = json!(NEW);
     old["qty"] = json!("12");
@@ -421,6 +448,11 @@ async fn exercise_replacement_fills(query: bool, intermediate: bool) {
     old["created_at"] = json!(first.to_rfc3339());
     old["updated_at"] = json!(first.to_rfc3339());
     let mut new = order(NEW, false);
+
+    if bracket {
+        old["order_class"] = json!("bracket");
+        new["order_class"] = json!("bracket");
+    }
     new["replaces"] = json!(OLD);
     new["status"] = json!("canceled");
     new["qty"] = json!("12");
@@ -436,7 +468,8 @@ async fn exercise_replacement_fills(query: bool, intermediate: bool) {
     let (request_tx, mut requests) = mpsc::unbounded_channel();
     let old_reads = Arc::new(AtomicUsize::new(0));
     let mut history = Vec::new();
-    if intermediate {
+
+    if scenario == ReplacementHistory::Multiple {
         let mut middle = old.clone();
         middle["id"] = json!(MIDDLE);
         middle["client_order_id"] = json!(MIDDLE);
@@ -448,6 +481,15 @@ async fn exercise_replacement_fills(query: bool, intermediate: bool) {
     }
     history.extend([old.clone(), new.clone()]);
     let exact = history.clone();
+    let (initial, updates): (_, &[_]) = match scenario {
+        ReplacementHistory::Single => (OLD, &[NEW]),
+        ReplacementHistory::Multiple => (OLD, &[MIDDLE, NEW]),
+        ReplacementHistory::SuccessorOnly => {
+            // A nested group lookup can first identify a member by its current UUID
+            history = vec![new.clone()];
+            (NEW, &[])
+        }
+    };
     let app = Router::new()
         .route(
             "/v2/account",
@@ -493,68 +535,31 @@ async fn exercise_replacement_fills(query: bool, intermediate: bool) {
                 async move { result }
             }),
         );
-    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = AlpacaExecutionClientConfig::builder()
-        .api_key("fixture".into())
-        .api_secret("fixture".into())
-        .base_url_http(format!("http://{}", http.local_addr().unwrap()))
-        .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
-        .build();
-    let server = tokio::spawn(axum::serve(http, app).into_future());
-    let (events_tx, mut events) = mpsc::unbounded_channel();
-    set_exec_event_sender(events_tx);
-    let cache = Rc::new(RefCell::new(Cache::default()));
     let trader = TraderId::from("TEST-001");
     let client_id = ClientId::from("ALPACA");
-    let instrument = InstrumentId::from("SPY.ALPACA");
+    let account = AccountId::from("ALPACA-001");
+    let mut instrument = equity_aapl();
+    instrument.id = "SPY.ALPACA".into();
+    let harness = ExecutionHarness::new(trader, client_id, account, instrument.into());
+    let cache = harness.cache();
     let local = ClientOrderId::from(LOCAL);
-    let core = ExecutionClientCore::new(
-        trader,
-        client_id,
-        *ALPACA_VENUE,
-        OmsType::Netting,
-        config.account_id,
-        AccountType::Margin,
-        None,
-        cache.clone(),
-    );
-    let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
-    let mut cached = OrderTestBuilder::new(OrderType::Market)
-        .instrument_id(instrument)
-        .client_order_id(local)
-        .side(OrderSide::Buy)
-        .quantity(Quantity::from(12))
-        .build();
-    cached
-        .apply(TestOrderEventStubs::submitted(&cached, config.account_id))
-        .unwrap();
-    cached
-        .apply(TestOrderEventStubs::accepted(
-            &cached,
-            config.account_id,
-            OLD.into(),
-        ))
-        .unwrap();
+    let cached = accept_order(market_entry(LOCAL, 12, bracket), account, initial);
     let strategy = cached.strategy_id();
     cache
         .borrow_mut()
-        .add_order(cached.clone(), None, Some(client_id), false)
+        .add_order(cached, None, Some(client_id), false)
         .unwrap();
-    let (connected, original, _) = tokio::join!(
-        client.connect(),
-        accept_private(&ws),
-        register_account(&cache, &mut events)
-    );
-    connected.unwrap();
+    let (mut client, original, mut events, server) =
+        connect_with_listener(app, cache.clone(), CancellationToken::new(), &ws).await;
     let query_order = || {
         QueryOrder::new(
             trader,
             Some(client_id),
             strategy,
-            instrument,
+            harness.instrument_id(),
             local,
-            Some(OLD.into()),
+            Some(initial.into()),
             UUID4::new(),
             0.into(),
             None,
@@ -568,15 +573,15 @@ async fn exercise_replacement_fills(query: bool, intermediate: bool) {
         drop(original);
         accept_private(&ws).await
     };
-    let chain: &[_] = if intermediate { &[MIDDLE, NEW] } else { &[NEW] };
-    for &id in chain {
-        let ExecutionEvent::Order(OrderEventAny::Updated(update)) = events.recv().await.unwrap()
-        else {
+
+    for &id in updates {
+        let event = events.recv().await.unwrap();
+        let ExecutionEvent::Order(OrderEventAny::Updated(update)) = &event else {
             panic!("Expected the replacement binding before its fills");
         };
         assert_eq!(update.venue_order_id, Some(id.into()));
         assert_eq!(update.client_order_id, local);
-        cached.apply(OrderEventAny::Updated(update)).unwrap();
+        AsyncRunner::handle_exec_event(event);
     }
     let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = events.recv().await.unwrap() else {
         panic!("Expected the available successor fill before the terminal report");
@@ -585,7 +590,9 @@ async fn exercise_replacement_fills(query: bool, intermediate: bool) {
     assert_eq!(fill.client_order_id, Some(local));
     assert_eq!(fill.last_qty, Quantity::from(7));
     assert_eq!(fill.last_px, Price::from("651"));
-    apply_recovered_fill(&mut cached, &fill);
+    let successor_trade = fill.trade_id;
+    AsyncRunner::handle_exec_report(ExecutionReport::Fill(fill));
+
     if query {
         assert_eq!(requests.recv().await.as_deref(), Some(OLD));
         assert_eq!(requests.recv().await.as_deref(), Some(NEW));
@@ -611,9 +618,17 @@ async fn exercise_replacement_fills(query: bool, intermediate: bool) {
     assert_eq!(fills[0].client_order_id, Some(local));
     assert_eq!(fills[0].last_qty, Quantity::from(3));
     assert_eq!(fills[0].last_px, Price::from("650"));
-    apply_recovered_fill(&mut cached, &fills[0]);
-    assert_eq!(cached.filled_qty(), Quantity::from(10));
-    assert_eq!(cached.venue_order_id(), Some(NEW.into()));
+    let predecessor_trade = fills[0].trade_id;
+    AsyncRunner::handle_exec_report(ExecutionReport::OrderWithFills(report, fills));
+    {
+        let cache = cache.borrow();
+        let cached = cache.order_ref(&local).unwrap();
+        assert_eq!(cached.filled_qty(), Quantity::from(10));
+        assert_eq!(cached.venue_order_id(), Some(NEW.into()));
+        assert_eq!(cached.trade_ids(), [&successor_trade, &predecessor_trade]);
+        assert_eq!(cached.status(), OrderStatus::Canceled);
+    }
+
     for (mut row, qty, px, ts) in [(old, "3", "650", first), (new, "7", "651", second)] {
         row["status"] = json!("partially_filled");
         socket.send(Message::text(json!({"stream":"trade_updates","data":{
@@ -628,22 +643,6 @@ async fn exercise_replacement_fills(query: bool, intermediate: bool) {
     assert!(requests.try_recv().is_err());
     client.disconnect().await.unwrap();
     server.abort();
-}
-
-fn apply_recovered_fill(order: &mut OrderAny, report: &FillReport) {
-    let instrument = equity_aapl().into();
-    let event = OrderFilledTestBuilder::new(order, &instrument)
-        .trade_id(report.trade_id)
-        .last_qty(report.last_qty)
-        .last_px(report.last_px)
-        .ts_event(report.ts_event)
-        .build();
-    let OrderEventAny::Filled(mut fill) = event else {
-        unreachable!()
-    };
-    fill.venue_order_id = report.venue_order_id;
-    fill.reconciliation = true;
-    order.apply(OrderEventAny::Filled(fill)).unwrap();
 }
 
 #[rstest]
@@ -661,13 +660,35 @@ async fn live_terminal_waits_for_real_executions(
 ) {
     tokio::time::timeout(
         Duration::from_secs(45),
-        live_terminal(event, source, initial),
+        live_terminal(event, source, initial, None),
     )
     .await
     .expect("live fill recovery stalled");
 }
 
-async fn live_terminal(event: &str, source: &str, initial: OrderStatus) {
+#[rstest]
+#[case::zero_cancel("bracket", "canceled", "zero", OrderStatus::Accepted)]
+#[case::cancel_then_rest("bracket", "canceled", "rest", OrderStatus::Accepted)]
+#[case::expiry_then_stream("oto", "expired", "stream", OrderStatus::Accepted)]
+#[case::short_final_fill("oco", "fill", "rest", OrderStatus::Accepted)]
+#[case::first_notice_is_fill("oco", "fill", "rest", OrderStatus::Submitted)]
+#[case::late_fill_after_timeout("oco", "canceled", "timeout", OrderStatus::Accepted)]
+#[tokio::test]
+async fn bound_exit_waits_for_real_executions(
+    #[case] class: &str,
+    #[case] event: &str,
+    #[case] source: &str,
+    #[case] initial: OrderStatus,
+) {
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        live_terminal(event, source, initial, Some(class)),
+    )
+    .await
+    .expect("Bound exit fill recovery stalled");
+}
+
+async fn live_terminal(event: &str, source: &str, initial: OrderStatus, group: Option<&str>) {
     use nautilus_model::events::OrderEventType;
 
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -721,7 +742,23 @@ async fn live_terminal(event: &str, source: &str, initial: OrderStatus) {
     );
     let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
     let local = ClientOrderId::from(CLIENT);
-    let mut cached = OrderTestBuilder::new(OrderType::Market)
+    let mut builder = OrderTestBuilder::new(OrderType::Market);
+    if let Some(class) = group {
+        builder
+            .kind(OrderType::Limit)
+            .price(Price::from("502"))
+            .order_list_id("GROUP".into());
+        if class != "oco" {
+            builder.parent_order_id("ENTRY".into());
+        }
+
+        if class != "oto" {
+            builder
+                .contingency_type(ContingencyType::Oco)
+                .linked_order_ids(vec!["STOP".into()]);
+        }
+    }
+    let mut cached = builder
         .trader_id(trader)
         .instrument_id("SPY.ALPACA".into())
         .client_order_id(local)
@@ -756,6 +793,15 @@ async fn live_terminal(event: &str, source: &str, initial: OrderStatus) {
     let frame = |event, status, cumulative, qty, px, time: UnixNanos| {
         let mut row = order(VENUE, false);
         row["client_order_id"] = json!(CLIENT);
+
+        if let Some(class) = group {
+            if initial == OrderStatus::Accepted {
+                row["client_order_id"] = json!("BROKER-EXIT");
+            }
+            row["order_class"] = json!(class);
+            row["type"] = json!("limit");
+            row["limit_price"] = json!("502");
+        }
         row["qty"] = json!("4");
         row["status"] = json!(status);
         row["filled_qty"] = json!(cumulative);
@@ -822,7 +868,10 @@ async fn live_terminal(event: &str, source: &str, initial: OrderStatus) {
         assert_eq!(order.status(), OrderStatus::PartiallyFilled);
     }
     if source != "zero" {
-        let reply = reads.recv().await.unwrap();
+        let reply = tokio::select! {
+            request = reads.recv() => request.unwrap(),
+            event = next_order_event(&mut events) => panic!("Order closed before backfill: {event:?}"),
+        };
         // This independent WS frame must be delivered while HTTP is still waiting.
         stream_update(&mut socket, "LIVE-BARRIER", false).await;
         assert!(matches!(next_order_event(&mut events).await,
@@ -931,4 +980,295 @@ async fn next_order_event(events: &mut mpsc::UnboundedReceiver<ExecutionEvent>) 
             return event;
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredExit {
+    RestFill,
+    StreamFill,
+    Reconnect,
+    Startup,
+    UnboundedStartup,
+}
+
+fn cache_submitted_bracket(cache: &RefCell<Cache>, orders: [OrderAny; 3]) {
+    for mut order in orders {
+        order
+            .apply(TestOrderEventStubs::submitted(&order, "ALPACA-001".into()))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some("ALPACA".into()), false)
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn held_stop_accepted_by_reconciliation_does_not_repeat_acceptance_on_activation() {
+    let mut instrument = equity_aapl();
+    instrument.id = "SPY.ALPACA".into();
+    let trader = TraderId::from("TEST-001");
+    let client_id = ClientId::from("ALPACA");
+    let orders = bracket_orders(trader, instrument.id, 1);
+    let stop_id = orders[2].client_order_id();
+    let query = QueryOrder::new(
+        trader,
+        Some(client_id),
+        orders[2].strategy_id(),
+        instrument.id,
+        stop_id,
+        None,
+        UUID4::new(),
+        0.into(),
+        None,
+        None,
+    );
+    let harness = ExecutionHarness::new(trader, client_id, "ALPACA-001".into(), instrument.into());
+    cache_submitted_bracket(harness.cache(), orders);
+    let mut root = bracket_row("ROOT-UUID", "ROOT", "limit", "buy", true);
+    let mut stop = bracket_row("STOP-UUID", "BROKER-STOP", "stop", "sell", false);
+    stop["status"] = json!("held");
+    stop["stop_price"] = json!("95");
+    root["legs"] = json!([
+        stop,
+        bracket_row("EXIT-UUID", "BROKER-PROFIT", "limit", "sell", false)
+    ]);
+    let app = Router::new()
+        .route(
+            "/v2/account",
+            get(|| async { Json(json!({"currency":"USD","cash":"10000"})) }),
+        )
+        .route("/v2/orders", get(|| async { Json(json!([])) }))
+        .route("/v2/positions", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/orders:by_client_order_id",
+            get(async move || Json(root.clone())),
+        );
+    let (mut client, mut socket, mut events, server) =
+        connect(app, harness.cache().clone(), CancellationToken::new()).await;
+    client.query_order(query).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(4), next_order_event(&mut events))
+        .await
+        .unwrap();
+    let ExecutionEvent::Report(report) = report else {
+        panic!("Expected the held order status");
+    };
+    harness
+        .exec_engine()
+        .borrow_mut()
+        .reconcile_execution_report(&report);
+    assert_eq!(
+        harness.cache().borrow().order(&stop_id).unwrap().status(),
+        OrderStatus::Accepted
+    );
+
+    for event in ["new", "canceled"] {
+        stop["status"] = json!(event);
+        socket
+            .send(Message::text(
+                json!({
+                    "stream":"trade_updates","data":{"event":event,"order":stop,"timestamp":TS}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+    }
+    let next = tokio::time::timeout(Duration::from_secs(4), next_order_event(&mut events))
+        .await
+        .unwrap();
+    assert!(
+        matches!(next, ExecutionEvent::Order(OrderEventAny::Canceled(e)) if e.client_order_id == stop_id),
+        "Unexpected event after acceptance: {next:?}"
+    );
+    client.disconnect().await.unwrap();
+    server.abort();
+}
+
+#[rstest]
+#[tokio::test]
+async fn bracket_exit_canceled_before_binding(
+    #[values(
+        DeferredExit::RestFill,
+        DeferredExit::StreamFill,
+        DeferredExit::Reconnect,
+        DeferredExit::Startup,
+        DeferredExit::UnboundedStartup
+    )]
+    recovery: DeferredExit,
+) {
+    tokio::time::timeout(Duration::from_secs(8), replay_bracket_exit(recovery))
+        .await
+        .expect("Deferred bracket exit did not resolve");
+}
+
+async fn replay_bracket_exit(recovery: DeferredExit) {
+    let mut root = bracket_row("ROOT-UUID", "ROOT", "limit", "buy", false);
+    let mut exit = bracket_row("EXIT-UUID", "BROKER-PROFIT", "limit", "sell", false);
+    let mut stop = bracket_row("STOP-UUID", "BROKER-STOP", "stop", "sell", false);
+    let ts = get_atomic_clock_realtime().get_time_ns().to_rfc3339();
+
+    for row in [&mut root, &mut exit, &mut stop] {
+        row["qty"] = json!("2");
+        row["created_at"] = json!(ts);
+    }
+    stop["status"] = json!("held");
+    stop["stop_price"] = json!("95");
+    exit["limit_price"] = json!("120");
+    root["legs"] = json!([stop, exit]);
+    let nested = root.clone();
+    let (submissions, mut submitted) = mpsc::unbounded_channel();
+    let (requests, mut reads) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v2/account",
+            get(|| async { Json(json!({"currency":"USD","cash":"10000","account_number":"001"})) }),
+        )
+        .route("/v2/positions", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/orders:by_client_order_id",
+            get(async move || Json(nested.clone())),
+        )
+        .route(
+            "/v2/orders",
+            get(|| async { Json(json!([])) }).post(async move || {
+                let (tx, rx) = oneshot::channel::<Value>();
+                submissions.send(tx).unwrap();
+                Json(rx.await.unwrap())
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                if !q.contains_key("order_id") {
+                    return Json(json!([]));
+                }
+                assert_eq!(q["order_id"], "EXIT-UUID");
+                let (tx, rx) = oneshot::channel::<Value>();
+                requests.send(tx).unwrap();
+                Json(rx.await.unwrap_or_else(|_| json!([])))
+            }),
+        );
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut instrument = equity_aapl();
+    instrument.id = "SPY.ALPACA".into();
+    let orders = bracket_orders("TEST-001".into(), instrument.id, 2);
+    let local = orders[1].client_order_id();
+    cache
+        .borrow_mut()
+        .add_instrument(instrument.into())
+        .unwrap();
+    let restored = !matches!(recovery, DeferredExit::RestFill | DeferredExit::StreamFill);
+
+    if restored {
+        cache_submitted_bracket(&cache, orders.clone());
+    }
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut client, mut socket, mut events, server) =
+        connect_with_listener(app, cache.clone(), CancellationToken::new(), &ws).await;
+
+    if !restored {
+        submit_bracket(&client, &cache, orders);
+
+        for _ in 0..3 {
+            assert!(matches!(
+                next_order_event(&mut events).await,
+                ExecutionEvent::Order(OrderEventAny::Submitted(_))
+            ));
+        }
+    }
+    let frame = |event, row: &Value| {
+        Message::text(
+            json!({"stream":"trade_updates","data":{
+                "event":event,"order":row,"timestamp":ts,"qty":"1","price":"120"
+            }})
+            .to_string(),
+        )
+    };
+    socket.send(frame("new", &exit)).await.unwrap();
+    exit["status"] = json!("canceled");
+    exit["filled_qty"] = json!("1");
+    socket.send(frame("canceled", &exit)).await.unwrap();
+    stream_update(&mut socket, "BEFORE-BIND", false).await;
+    assert!(matches!(next_order_event(&mut events).await,
+        ExecutionEvent::Report(ExecutionReport::Order(r)) if r.venue_order_id.as_str() == "BEFORE-BIND"));
+    assert!(reads.try_recv().is_err());
+
+    let activities = json!([{
+        "id":"activity-1","order_id":"EXIT-UUID","symbol":"SPY","side":"sell",
+        "qty":"1","cum_qty":"1","price":"120","transaction_time":ts
+    }]);
+
+    if matches!(
+        recovery,
+        DeferredExit::Startup | DeferredExit::UnboundedStartup
+    ) {
+        let window = (recovery == DeferredExit::Startup).then_some(5);
+        let (status, ()) = tokio::join!(client.generate_mass_status(window), async {
+            reads.recv().await.unwrap().send(activities).unwrap();
+        });
+        let status = status.unwrap().unwrap();
+        let venue = VenueOrderId::from("EXIT-UUID");
+        assert_eq!(
+            status.order_reports()[&venue].order_status,
+            OrderStatus::Canceled
+        );
+        assert_eq!(
+            status.fill_reports()[&venue][0].client_order_id,
+            Some(local)
+        );
+        assert!(reads.try_recv().is_err());
+        client.disconnect().await.unwrap();
+        server.abort();
+        return;
+    }
+    let reconnect = recovery == DeferredExit::Reconnect;
+    if reconnect {
+        drop(socket);
+        socket = accept_private(&ws).await;
+    } else {
+        submitted.recv().await.unwrap().send(root).unwrap();
+    }
+    assert!(matches!(next_order_event(&mut events).await,
+        ExecutionEvent::Order(OrderEventAny::Accepted(e)) if e.client_order_id == local));
+    let reply = reads.recv().await.unwrap();
+    assert_eq!(client.is_connected(), !reconnect);
+
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ExecutionEvent::Account(_) => {}
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, _))
+                if report.client_order_id != Some(local) => {}
+            other => panic!("Premature exit outcome: {other:?}"),
+        }
+    }
+
+    if !reconnect {
+        // The other exit never became active. Its zero-fill cancellation is independent.
+        stop["status"] = json!("canceled");
+        socket.send(frame("canceled", &stop)).await.unwrap();
+        assert!(matches!(next_order_event(&mut events).await,
+            ExecutionEvent::Order(OrderEventAny::Canceled(e))
+            if e.client_order_id.as_str() == "STOP" && e.venue_order_id == Some("STOP-UUID".into())));
+    }
+
+    if recovery == DeferredExit::StreamFill {
+        exit["status"] = json!("partially_filled");
+        socket.send(frame("partial_fill", &exit)).await.unwrap();
+    } else {
+        reply.send(activities).unwrap();
+    }
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) =
+        next_order_event(&mut events).await
+    else {
+        panic!("Expected the recovered exit and its cancellation");
+    };
+    assert_eq!(report.client_order_id, Some(local));
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].client_order_id, Some(local));
+    assert_eq!(fills[0].venue_order_id.as_str(), "EXIT-UUID");
+    assert!(reads.try_recv().is_err());
+    client.disconnect().await.unwrap();
+    server.abort();
 }

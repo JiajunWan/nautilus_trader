@@ -56,6 +56,7 @@ use super::{accept_private, bracket_orders, bracket_row};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NestedParent {
     Complete,
+    MissingFill,
     Replaced,
     MissingLeg,
     NotFound,
@@ -106,7 +107,9 @@ fn bracket_api(parent: NestedParent, calls: mpsc::Sender<(Method, Uri)>) -> Rout
     stop["status"] = json!("canceled");
     let history = json!([profit, stop]);
     root["legs"] = match parent {
-        NestedParent::Complete | NestedParent::Replaced => json!([stop, profit]),
+        NestedParent::Complete | NestedParent::MissingFill | NestedParent::Replaced => {
+            json!([stop, profit])
+        }
         NestedParent::MissingLeg => json!([profit]),
         NestedParent::NotFound => json!([]),
     };
@@ -163,7 +166,14 @@ fn bracket_api(parent: NestedParent, calls: mpsc::Sender<(Method, Uri)>) -> Rout
         )
         .route(
             "/v2/account/activities/FILL",
-            get(async move || {
+            get(async move |Query(query): Query<HashMap<String, String>>| {
+                if parent == NestedParent::MissingFill {
+                    return if query.contains_key("order_id") {
+                        Ok(Json(fills.clone()))
+                    } else {
+                        Ok(Json(Vec::new()))
+                    };
+                }
                 // History is available for the startup snapshot but unavailable for later probes.
                 if activities_read.set(()).is_err() {
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -187,6 +197,7 @@ fn bracket_api(parent: NestedParent, calls: mpsc::Sender<(Method, Uri)>) -> Rout
 
 #[rstest]
 #[case::startup_confirmed(NestedParent::Complete, false)]
+#[case::startup_missing_fill(NestedParent::MissingFill, false)]
 #[case::startup_replaced_parent(NestedParent::Replaced, false)]
 #[case::startup_missing_leg(NestedParent::MissingLeg, false)]
 #[case::startup_missing_parent(NestedParent::NotFound, false)]
@@ -220,7 +231,7 @@ async fn restores_submitted_exits_of_a_filled_bracket(
     });
     let mut cache = Cache::default();
 
-    for mut order in bracket_orders(trader, instrument_id) {
+    for mut order in bracket_orders(trader, instrument_id, 1) {
         order
             .apply(TestOrderEventStubs::submitted(&order, account))
             .unwrap();
@@ -279,7 +290,10 @@ async fn restores_submitted_exits_of_a_filled_bracket(
     );
     connected.unwrap();
 
-    let complete_legs = matches!(parent, NestedParent::Complete | NestedParent::Replaced);
+    let complete_legs = matches!(
+        parent,
+        NestedParent::Complete | NestedParent::MissingFill | NestedParent::Replaced
+    );
 
     if periodic_first {
         assert_periodic_binding(&client, complete_legs, &calls).await;
@@ -298,6 +312,18 @@ async fn restores_submitted_exits_of_a_filled_bracket(
                 .count(),
             1
         );
+        let scoped: Vec<_> = startup_calls
+            .iter()
+            .filter_map(|(_, uri)| uri.query())
+            .filter(|query| query.contains("order_id="))
+            .collect();
+
+        if parent == NestedParent::MissingFill {
+            assert_eq!(scoped.len(), 1);
+            assert!(scoped[0].contains("order_id=PROFIT-UUID"));
+        } else {
+            assert!(scoped.is_empty());
+        }
     }
 
     let stop = ClientOrderId::from("STOP");

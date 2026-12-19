@@ -454,6 +454,10 @@ If the wait ends without a safe target, the strategy receives
 the DELETE is resolved by order updates or reconciliation. An HTTP 204
 acknowledges the request. The broker's order status confirms cancellation.
 
+Alpaca manages the links between Bracket, OTO, and OCO orders. The client
+reports each member's own fills and terminal status. Canceling one member
+does not cause the client to send extra cancellations for its siblings.
+
 ### Single-leg options
 
 Submit a single Market, Limit, StopMarket, or StopLimit order with DAY or GTC
@@ -576,9 +580,10 @@ account positions query, startup reports a flat position for each previously
 open or traded equity or option contract absent from the snapshot. This lets
 Nautilus recover offline closing fills and their realized PnL on restart.
 
-For standalone equity and single-leg option orders, startup follows confirmed
-`replaces` and `replaced_by` links even when the order has no fills. If the
-cache remembers A and Alpaca has replaced A with B and then C, the client
+Startup follows confirmed `replaces` and `replaced_by` links for standalone
+equities, single-leg options, and working Bracket and OCO members, even when
+the order has no fills. Each member retains its own execution history.
+If the cache remembers A and Alpaca has replaced A with B and then C, the client
 keeps the original strategy and client order ID. It restores B and C in order,
 even when C has the same terms as A. Queries, modifications, and cancellations
 use C. Late fills on A or B retain their execution UUID, and terminal updates
@@ -642,9 +647,13 @@ When a periodic check finds more filled quantity than the local order records,
 the live node requests real `FILL` activities for that broker order ID. It applies
 any available fills and defers status changes that depend on missing executions.
 
-On a healthy private stream, a tracked standalone equity or single-leg option order
-closes immediately when its real executions cover the broker's cumulative filled
-quantity. If a cancellation, expiry, or final fill arrives ahead of an execution,
+The same fill check covers tracked standalone equities, single-leg options and
+bound members of native Bracket, OTO and OCO orders. The client replays early
+child updates once it can match the broker UUID to the local order.
+
+On a healthy private stream, an order closes immediately when its real executions
+cover the broker's cumulative filled quantity, including a zero-fill cancellation.
+If a cancellation, expiry, or final fill arrives ahead of an execution,
 the client publishes each available fill and holds the terminal status. It queries
 `FILL` activities only for broker order IDs with missing executions. Incoming stream
 fills can close the gap while a read is in flight, including a late fill on a prior
@@ -665,21 +674,22 @@ when Alpaca updates the cost basis overnight.
 
 The execution client reauthenticates the private stream and catches up on order
 updates and fills after a reconnect. It follows confirmed replacements in order
-for standalone orders and bound Bracket and OCO members. If a successor is still
+for standalone orders and bound group members. If a successor is still
 `accepted`, `pending_new`, or `pending_replace`, the client keeps processing
 private updates and retries the snapshot before resuming trading.
 
 If a fill references an order not yet visible
 in REST, or a recovery read encounters a transient HTTP or transport error,
 the client retries with capped exponential backoff from the original lookback.
-If a tracked standalone order or confirmed replacement reports more filled
+If a tracked order or confirmed replacement reports more filled
 quantity than its known executions, recovery publishes available fills and
 waits to apply the order status. It uses the cumulative filled quantities on
 successive replacement rows to determine how much executed under each UUID.
 Only UUIDs with missing fills are queried. It retries within a 30-second
 budget, and a matching stream fill can also complete coverage. If evidence
-is still missing at the deadline, the session reports the outstanding order
-IDs and quantities.
+is still missing at the deadline, recovery fails with the outstanding order
+IDs and quantities and the session stays unavailable for trading.
+
 Private-stream updates continue during these reads and between retries. When an
 option combo fill is missing leg details, the client requests the nested order up
 to three times. Duplicate notifications share the pending lookup. Later updates
@@ -710,11 +720,12 @@ in-flight order query finds a fill gap on a tracked order, it uses the same
 quantity check as reconnect recovery. It publishes available fills and leaves
 an incomplete status for a subsequent update or query.
 
-Before reading positions, startup compares the cumulative filled quantity of each
-working standalone equity or single-leg option order with distinct executions in
-the cache, REST history, and private stream. It also checks standalone orders
-submitted and closed inside the lookback. Cached trades count toward coverage
-and stay out of the returned fills.
+Before reading positions, startup binds group members and checks each working
+order's cumulative filled quantity against distinct executions in the cache,
+REST history, and private stream. This includes a locally working order that
+Alpaca already reports as closed. For historical orders, startup also checks
+those without a predecessor submitted and closed inside the lookback.
+Cached trades count toward coverage and stay out of the returned fills.
 
 For a shortfall, startup queries `FILL` activities once per affected broker UUID
 with bounded concurrency. This order-specific query can recover executions before
@@ -1053,7 +1064,8 @@ Build the native example and select one Paper case during a regular US equity
 session with at least seven minutes remaining, or nine minutes for OCO.
 The runner requires a flat SPY position and zero open SPY orders at the start,
 checks the Paper clock and calendar, and uses fresh SIP market data. Each
-order uses one SPY share. The OCO case establishes one long share before
+step reconciles five minutes of history plus current working orders and positions.
+Each order uses one SPY share. The OCO case establishes one long share before
 submitting the two linked exits.
 
 ```sh
@@ -1064,8 +1076,10 @@ target/debug/examples/alpaca-paper-smoke --advanced-order stop-limit
 Cases are `stop-market`, `stop-limit`, `trailing-stop`, `bracket`, `oto`,
 `oco`, `market-ioc`, `limit-ioc`, `market-fok`, and `limit-fok`. The runner
 reports native order events and Paper REST status by client order ID and
-broker UUID, including the broker child IDs for groups. A stop fill can
-establish triggered execution with an unknown trigger time. The one-share
+broker UUID, including the broker child IDs for groups. Paper can cancel the
+take-profit leg as it releases the stop, before the stop fills. The runner
+checks both terminal outcomes before cleanup. A stop fill can establish
+triggered execution with an unknown trigger time. The one-share
 IOC cases cover full execution or immediate zero-fill cancellation.
 
 The runner observes natural results before cleanup. An order that does not

@@ -194,7 +194,7 @@ impl AlpacaExecutionClient {
     }
 }
 
-/// Fetches missing ancestors of working standalone orders, including zero-fill replacements.
+/// Fetches missing ancestors of working orders, including zero-fill replacements.
 pub(super) async fn complete_history(
     http: &AlpacaHttpClient,
     state: &Mutex<OrderState>,
@@ -269,7 +269,7 @@ pub(super) fn bind_snapshot(
 }
 
 /// Checks ownership for the whole path before advancing a tracked order.
-fn bind_chain(
+pub(super) fn bind_chain(
     chain: &[&BrokerOrder],
     state: &mut OrderState,
     emitter: &ExecutionEventEmitter,

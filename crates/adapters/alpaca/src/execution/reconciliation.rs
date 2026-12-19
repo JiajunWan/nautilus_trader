@@ -558,6 +558,18 @@ impl Snapshot {
         }
         state.replay_group_updates(emitter);
 
+        // A deferred close can be ahead of the nested lookup that identified the child.
+        // Fold it into this pass so only one owner reads the missing executions.
+        for close in state.take_fill_gaps() {
+            if self
+                .orders
+                .get(&close.id)
+                .is_none_or(|row| row.replaced_by.is_none() && row.filled_qty <= close.filled_qty)
+            {
+                self.orders.insert(close.id.clone(), close);
+            }
+        }
+
         // Fills are joined to these rows by venue ID, so removing an unbound
         // row also withholds its executions from this snapshot.
         if state.has_pending_groups() {
@@ -616,16 +628,28 @@ impl Snapshot {
     fn check_fills(
         row: &BrokerOrder,
         report: &OrderStatusReport,
+        state: &OrderState,
         start: Option<UnixNanos>,
     ) -> bool {
-        !report.filled_qty.is_zero()
-            && row.supports_fill_recovery()
-            && (!report.order_status.is_closed()
-                || (row.replaces.is_none()
-                    && start.is_some_and(|start| report.ts_accepted >= start)))
+        let bound = report.client_order_id.and_then(|id| state.venue_for(id));
+
+        // Startup can discover a working replacement before the engine claims the order
+        let recoverable = row.supports_fill_recovery(bound) || row.is_working_replacement();
+        if report.filled_qty.is_zero() || !recoverable {
+            return false;
+        }
+
+        // A close arriving during recovery still belongs to a working local order.
+        // The submission window applies only to historical orders.
+        !report.order_status.is_closed()
+            || report.client_order_id.is_some_and(|id| {
+                bound == Some(report.venue_order_id)
+                    && state.working_order(id, report.venue_order_id).is_some()
+            })
+            || (row.replaces.is_none() && start.is_some_and(|start| report.ts_accepted >= start))
     }
 
-    pub(super) async fn restore_replacements(
+    pub(super) async fn prepare_startup_orders(
         &mut self,
         read: &StartupRead<'_>,
         http: &AlpacaHttpClient,
@@ -633,10 +657,12 @@ impl Snapshot {
     ) -> anyhow::Result<()> {
         {
             let mut state = lock_state(read.state)?;
-            let Some(pending) = state.startup.pending.as_mut() else {
-                anyhow::bail!("Alpaca private session changed during startup");
-            };
-            let pending = std::mem::take(pending);
+            ensure!(
+                state.startup.reading,
+                "Alpaca private session changed during startup"
+            );
+            self.resolve_groups(&mut state, emitter)?;
+            let pending = std::mem::take(state.startup.pending.get_or_insert_default());
             self.merge_stream_fills(pending, &state)?;
         }
         self.complete &= replacements::complete_history(http, read.state, &mut self.orders).await?;
@@ -663,10 +689,10 @@ impl Snapshot {
             let cache = core.cache();
 
             for row in self.orders.values().filter(|row| {
-                row.supported() && row.supports_fill_recovery() && !row.filled_qty.is_zero()
+                row.supported() && row.replaced_by.is_none() && !row.filled_qty.is_zero()
             }) {
                 if let Some(report) = state.order_report(row, core.account_id, None, ts_init)?
-                    && Self::check_fills(row, &report, start)
+                    && Self::check_fills(row, &report, &state, start)
                 {
                     known.include_cached(&cache, &report)?;
                     targets.push((row, report));
@@ -807,7 +833,7 @@ impl Snapshot {
                 Self::ensure_working_order_instrument(cache, &report)?;
                 known.include_cached(cache, &report)?;
 
-                if Self::check_fills(order, &report, start) {
+                if Self::check_fills(order, &report, state, start) {
                     checked.push((order, report.order_status, report.client_order_id));
                 }
                 self.append_external_history(order, &mut report, state, cache, &mut orders)?;

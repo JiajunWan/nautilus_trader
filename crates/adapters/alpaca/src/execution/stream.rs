@@ -471,6 +471,7 @@ impl StreamTask {
         settlement: &watch::Sender<u64>,
     ) -> anyhow::Result<()> {
         let mut epoch = self.session.socket.connection_epoch();
+        let fill_gap_ready = lock_state(&self.state)?.fill_gap_ready.clone();
         let mut recovery: Option<Recovery> = None;
         let mut fills = PendingFills::default();
         let mut combos = ComboReads::default();
@@ -499,6 +500,7 @@ impl StreamTask {
             }
             let update = tokio::select! {
                 biased;
+                () = fill_gap_ready.notified() => None,
                 Some(result) = combos.reads.next(), if !combos.reads.is_empty() => {
                     if self.session.is_current(epoch) && let Some((client, result)) = result {
                         let required = combos.finish(client);
@@ -567,7 +569,7 @@ impl StreamTask {
                         continue;
                     }
                     match serde_json::from_slice::<PrivateMessage>(frame.as_bytes()) {
-                        Ok(PrivateMessage::TradeUpdates(update)) => update,
+                        Ok(PrivateMessage::TradeUpdates(update)) => Some(update),
                         Ok(_) => {
                             log::warn!("Unexpected Alpaca private WebSocket control message");
                             continue;
@@ -579,6 +581,34 @@ impl StreamTask {
                     }
                 }
             };
+
+            // During reconnect the recovery pass owns all outstanding fill reads.
+            let live = recovery.is_none();
+            let start_read = |venue, pending: &PendingFills, state: &OrderState| {
+                if live
+                    && let Some(read) =
+                        LiveFillRetry::new(venue, epoch)?.read(&self.http, pending, state)
+                {
+                    live_reads.push(read);
+                }
+                anyhow::Ok(())
+            };
+
+            let Some(update) = update else {
+                if self.session.is_current(epoch) {
+                    let mut state = lock_state(&self.state)?;
+
+                    for close in state.take_fill_gaps() {
+                        match fills.open_gap(&mut state, &self.emitter, close) {
+                            Ok(Some(venue)) => start_read(venue, &fills, &state)?,
+                            Ok(None) => {}
+                            Err(e) => log::warn!("Invalid deferred Alpaca update: {e:#}"),
+                        }
+                    }
+                }
+                continue;
+            };
+
             if update.affects_account() {
                 if self.session.is_ready_for(epoch) {
                     let _ = dirty.try_send(());
@@ -593,12 +623,7 @@ impl StreamTask {
                 } else {
                     let mut state = lock_state(&self.state)?;
                     if let Some(venue) = fills.handle_stream(&mut state, &self.emitter, &update)? {
-                        if recovery.is_none()
-                            && let Some(read) =
-                                LiveFillRetry::new(venue, epoch)?.read(&self.http, &fills, &state)
-                        {
-                            live_reads.push(read);
-                        }
+                        start_read(venue, &fills, &state)?;
                     } else if fills.deadline.is_some()
                         && fills.is_empty()
                         && let Some(pass) = &mut recovery

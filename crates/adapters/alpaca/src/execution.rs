@@ -226,10 +226,17 @@ impl AlpacaExecutionClient {
             let Some(order) = cache.order_ref(&id) else {
                 return;
             };
-            if !matches!(
-                order.events_ref().first(),
-                Some(OrderEventAny::Initialized(init)) if init.reconciliation
-            ) {
+
+            // Queries can acknowledge or fill a bound order before its private update.
+            // Keep the first stream replay of a predecessor on the report path.
+            let current = event.venue_order_id() == order.venue_order_id();
+
+            if !current
+                && !matches!(
+                    order.events_ref().first(),
+                    Some(OrderEventAny::Initialized(init)) if init.reconciliation
+                )
+            {
                 return;
             }
 
@@ -395,7 +402,10 @@ impl AlpacaExecutionClient {
                         }
                     }
                 };
-                if let Some(root) = group_root {
+
+                if let Some(root) = group_root
+                    && result.is_err()
+                {
                     let pending = lock_state(&state)?.pending_group_root(root).is_some();
                     if pending {
                         match lookup_order(&http, &state, &emitter, Some(root), None, None).await {
@@ -1184,7 +1194,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         let mut snapshot =
             reconciliation::snapshot(&self.http, &self.orders, start, true, nested).await?;
         snapshot
-            .restore_replacements(&read, &self.http, &self.emitter)
+            .prepare_startup_orders(&read, &self.http, &self.emitter)
             .await?;
         snapshot
             .recover_startup_fills(&read, &self.http, &self.core, start, ts_init)
@@ -1203,7 +1213,6 @@ impl ExecutionClient for AlpacaExecutionClient {
                     "Alpaca private session changed during startup"
                 );
             }
-            snapshot.resolve_groups(&mut state, &self.emitter)?;
             let (mut orders, fills) = snapshot.mass_reports(
                 &mut state,
                 &self.core.cache(),
@@ -1402,7 +1411,7 @@ async fn lookup_order(
     );
     let Some((root, member)) = group else {
         if let Some(chain) = &result
-            && chain.current.is_simple()
+            && chain.current.supported()
             && chain.current.confirmed_predecessor().is_some()
         {
             replacements::bind_rows(

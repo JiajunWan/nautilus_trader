@@ -256,6 +256,8 @@ impl Run<'_> {
             .with_load_state(false)
             .with_save_state(false)
             .with_reconciliation(true)
+            // Each step verifies its starting exposure and only needs this run's recent history.
+            .with_reconciliation_lookback_mins(5)
             .with_delay_post_stop_secs(2)
             .add_data_client(
                 None,
