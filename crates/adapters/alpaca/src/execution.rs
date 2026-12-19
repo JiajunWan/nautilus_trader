@@ -1632,7 +1632,7 @@ fn classify(error: &anyhow::Error) -> CommandFailure {
         {
             return CommandFailure::ambiguous(error.to_string());
         }
-        return CommandFailure::venue_rejected(error.to_string());
+        return CommandFailure::venue_rejected(error.strategy_reason());
     }
     CommandFailure::ambiguous(error.to_string())
 }
@@ -1952,6 +1952,7 @@ mod tests {
     #[rstest]
     #[case(422, "insufficient buying power", true)]
     #[case(422, "client_order_id must be unique", false)]
+    #[case(422, &format!("{} client_order_id must be unique", "x".repeat(256)), false)]
     #[case(404, "order not found", false)]
     #[case(429, "request limit exceeded", false)]
     #[case(500, "internal server error", false)]

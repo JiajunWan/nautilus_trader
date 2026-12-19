@@ -30,10 +30,24 @@ on its CONNECT request.
 
 Diagnostic output omits API credentials and custom HTTP, WebSocket and proxy URLs.
 Connection and authentication errors report the failing operation and the available
-status or broker code. Order rejections retain the broker's business reason, including
-invalid prices, insufficient quantity and buying power. The HTTP client masks any
-matching configured API key or secret in the broker's error message. Invalid
-response payloads report the JSON error category and location.
+status or broker code. The HTTP client masks any matching configured API key or
+secret in the broker's error message. Invalid response payloads report the JSON
+error category and location.
+
+When Alpaca rejects a REST order command, `OrderRejected`, `OrderModifyRejected`
+and `OrderCancelRejected` normally carry the broker's message in `reason`.
+For example, HTTP 403 with code `40310000` can report `insufficient buying power`.
+Other HTTP 403 responses yield `access forbidden`. HTTP 401 responses yield
+`authentication rejected`. Both fixed reasons include the broker code when available.
+
+The HTTP status stays in the diagnostic log. The adapter collapses whitespace
+and control characters into single spaces and limits the reason to 256 characters.
+For business rejections, an empty or missing message yields
+`Order command rejected` with the broker code when available.
+
+If REST and the private stream both confirm a rejected submission, the first
+confirmation determines the reason. The adapter emits one rejection per order.
+When the stream confirms first, the adapter uses its standard stream message.
 
 A successful `connect()` means every configured market feed has authenticated its
 current WebSocket connection. The execution client also waits for the broker to

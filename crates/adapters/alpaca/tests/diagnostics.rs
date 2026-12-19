@@ -122,6 +122,11 @@ async fn exercise_private_client() {
                         40_310_000,
                         "insufficient qty available",
                     ),
+                    "ZERO-QTY" => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        40_010_001,
+                        "qty must be > 0",
+                    ),
                     "PRICE" => (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         42_210_000,
@@ -220,6 +225,7 @@ async fn exercise_private_client() {
     for (tag, reason) in [
         ("POWER", "insufficient buying power"),
         ("QTY", "insufficient qty available"),
+        ("ZERO-QTY", "qty must be > 0"),
         ("PRICE", "invalid limit price"),
         (
             "POWER-REFLECTED",
@@ -248,7 +254,7 @@ async fn exercise_private_client() {
             match events.recv().await.unwrap() {
                 ExecutionEvent::Order(OrderEventAny::Rejected(event)) => {
                     assert_eq!(event.client_order_id.as_str(), tag);
-                    assert!(event.reason.as_str().ends_with(reason));
+                    assert_eq!(event.reason.as_str(), reason);
                     break;
                 }
                 ExecutionEvent::Account(_) | ExecutionEvent::Order(OrderEventAny::Submitted(_)) => {

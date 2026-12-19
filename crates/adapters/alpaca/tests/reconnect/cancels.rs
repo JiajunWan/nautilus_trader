@@ -268,20 +268,23 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
                 stale["status"] = json!("rejected");
                 stale["client_order_id"] = json!(alias);
                 stale["replaces"] = json!("ORIGINAL");
-                let pending_reply = if scenario == "replace-stream-first" {
+                let (pending_reply, expected_reason) = if scenario == "replace-stream-first" {
                     update(&mut socket, "rejected", &stale).await;
-                    Some(reply)
+                    (Some(reply), "Alpaca trade stream rejected the replace")
                 } else {
                     reply.send(refusal()).unwrap();
-                    None
+                    (None, "replace refused")
                 };
+
                 let event = events.recv().await.unwrap();
-                assert!(matches!(
-                    event,
-                    ExecutionEvent::Order(OrderEventAny::ModifyRejected(rejected))
-                        if rejected.causation_id == Some(modify_id)
-                            && rejected.venue_order_id == Some(original_id)
-                ));
+                let ExecutionEvent::Order(OrderEventAny::ModifyRejected(rejected)) = event else {
+                    panic!("Expected a modify rejection, received {event:?}");
+                };
+
+                assert_eq!(rejected.causation_id, Some(modify_id));
+                assert_eq!(rejected.venue_order_id, Some(original_id));
+                assert_eq!(rejected.reason.as_str(), expected_reason);
+
                 modify("498.00", UUID4::new());
                 let (current_alias, current_reply) = patch.recv().await.unwrap();
                 assert_ne!(current_alias, alias);

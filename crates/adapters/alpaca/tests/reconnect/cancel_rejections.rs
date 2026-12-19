@@ -176,7 +176,7 @@ async fn exercise_cancel_outcome(reply: Reply, combo: bool) {
     match (reply, delivered) {
         (Reply::Rejected, OrderEventAny::CancelRejected(e)) => {
             assert_eq!(e.causation_id, Some(cancel_id));
-            assert!(e.reason.as_str().contains("order cannot be canceled"));
+            assert_eq!(e.reason.as_str(), "order cannot be canceled");
             assert_eq!(
                 harness.cache().borrow().order(&id).unwrap().status(),
                 OrderStatus::PendingUpdate

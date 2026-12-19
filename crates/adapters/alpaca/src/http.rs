@@ -38,6 +38,7 @@ use crate::{
 };
 
 const RATE_LIMIT_RESET: &str = "x-ratelimit-reset";
+const STRATEGY_REASON_MAX_CHARS: usize = 256;
 
 /// Tokens followed during one HTTP query. Token values are opaque and stay out of diagnostics.
 #[derive(Clone, Debug, Default)]
@@ -80,12 +81,48 @@ pub async fn request_option_catalog(
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("Alpaca HTTP {status}: {message}")]
 pub(crate) struct AlpacaApiError {
     pub(crate) status: u16,
     pub(crate) code: Option<u64>,
     pub(crate) rate_limit_reset: Option<Timestamp>,
     pub(crate) message: String,
+}
+
+impl fmt::Display for AlpacaApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Alpaca HTTP {}", self.status)?;
+
+        if !self.message.is_empty() {
+            write!(f, ": {}", self.message)?;
+        } else if let Some(code) = self.code {
+            write!(f, " (code {code})")?;
+        }
+
+        Ok(())
+    }
+}
+
+impl AlpacaApiError {
+    /// Formats the redacted broker message after the command outcome is known.
+    pub(crate) fn strategy_reason(&self) -> String {
+        let mut reason: String = self
+            .message
+            .split(|c: char| c.is_whitespace() || c.is_control())
+            .filter(|word| !word.is_empty())
+            .flat_map(|word| word.chars().chain([' ']))
+            .take(STRATEGY_REASON_MAX_CHARS)
+            .collect();
+
+        if reason.ends_with(' ') {
+            reason.pop();
+        }
+
+        if reason.is_empty() {
+            return with_broker_code("Order command rejected", self.code);
+        }
+
+        reason
+    }
 }
 
 #[derive(Deserialize)]
@@ -304,9 +341,7 @@ impl AlpacaHttpClient {
         let mut message = match status {
             401 | 407 => with_broker_code("authentication rejected", code),
             403 if !order_refusal => with_broker_code("access forbidden", code),
-            _ => details
-                .and_then(|error| error.message)
-                .unwrap_or_else(|| with_broker_code(&format!("HTTP {status}"), code)),
+            _ => details.and_then(|error| error.message).unwrap_or_default(),
         };
 
         // Prefer the longer value when one credential contains the other.
@@ -440,6 +475,44 @@ mod tests {
         let err = http_client().check_status(response, &method).unwrap_err();
         assert_eq!(err.to_string(), format!("Alpaca HTTP {status}: {expected}"));
         assert!(!format!("{err:?}").contains("credential-canary"));
+    }
+
+    #[rstest]
+    #[case::whitespace(
+        r#"{"message":"\t invalid\u0000limit\r\n  price \u2003 "}"#,
+        "invalid limit price"
+    )]
+    #[case::blank(r#"{"message":" \t\n "}"#, "Order command rejected")]
+    #[case::code_only(r#"{"code":42210000}"#, "Order command rejected (code 42210000)")]
+    #[case::unexpected_body("<html>credential-canary</html>", "Order command rejected")]
+    fn strategy_reason_uses_only_the_broker_message(#[case] body: &str, #[case] expected: &str) {
+        let response = HttpResponse {
+            status: 422_u16.try_into().unwrap(),
+            headers: HashMap::new(),
+            body: body.to_owned().into(),
+        };
+        let error = http_client()
+            .check_status(response, &Method::PATCH)
+            .unwrap_err()
+            .downcast::<AlpacaApiError>()
+            .unwrap();
+
+        assert_eq!(error.strategy_reason(), expected);
+        assert!(!error.to_string().contains("credential-canary"));
+    }
+
+    #[rstest]
+    fn strategy_reason_bounds_characters_without_truncating_the_diagnostic() {
+        let message = "\u{e9}".repeat(257);
+        let error = AlpacaApiError {
+            status: 422,
+            code: None,
+            rate_limit_reset: None,
+            message: message.clone(),
+        };
+
+        assert_eq!(error.strategy_reason(), "\u{e9}".repeat(256));
+        assert_eq!(error.to_string(), format!("Alpaca HTTP 422: {message}"));
     }
 
     #[rstest]
