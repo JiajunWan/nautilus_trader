@@ -173,7 +173,8 @@ pub struct OptionLifecycleReport {
 ///
 /// # Errors
 ///
-/// Returns an error on failed requests, conflicting identities, malformed amounts, or overflow.
+/// Returns an error if a request fails, records with the same activity ID conflict,
+/// an option symbol or amount is invalid, or a settlement calculation overflows.
 pub async fn request_option_lifecycle_report(
     config: &AlpacaExecutionClientConfig,
     through: UnixNanos,

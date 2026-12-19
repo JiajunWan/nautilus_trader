@@ -47,7 +47,7 @@ impl ClientConfig for AlpacaExecutionClientConfig {
     }
 }
 
-/// Factory for native Alpaca stock data clients.
+/// Factory for creating Alpaca data clients.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
@@ -86,7 +86,7 @@ impl DataClientFactory for AlpacaDataClientFactory {
     }
 }
 
-/// Factory for native Alpaca stock execution clients.
+/// Factory for creating Alpaca execution clients.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",

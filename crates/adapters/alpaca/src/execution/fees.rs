@@ -118,8 +118,9 @@ struct FeeActivity {
 ///
 /// # Errors
 ///
-/// Returns an error for invalid bounds, credentials, HTTP responses, conflicting
-/// activities with the same ID or an amount that cannot be represented.
+/// Returns an error if the bounds violate `fill_start <= start < end`, credentials are
+/// invalid, a request fails, records with the same activity ID conflict, or a fee amount
+/// or total cannot be represented.
 pub async fn request_fee_report(
     config: &AlpacaExecutionClientConfig,
     start: UnixNanos,

@@ -56,12 +56,17 @@ impl PageTokens {
 
 /// Discovers active option contracts for an exact underlying, including unrecognized series.
 ///
-/// Pass explicit expiry bounds to cover dates beyond Alpaca's default near-term window.
-/// This read-only operation needs trading API credentials and no market-data connection.
+/// Pass ISO expiry dates to override Alpaca's default near-term window. This read-only
+/// request uses Trading API credentials and requires no market data connection.
+///
+/// In Python, awaiting the result returns a list of dictionaries. Each contains the
+/// broker contract fields, `expiration_session`, `instrument_status`, and `specification_source`.
 ///
 /// # Errors
 ///
-/// Returns an error for invalid filters, credentials, HTTP responses or catalog data.
+/// Returns an error if the filters or credentials are invalid, a request fails, a page token
+/// repeats, or a contract falls outside the requested underlying or root. In Python, awaiting
+/// the result raises `RuntimeError` for these failures.
 pub async fn request_option_catalog(
     config: &AlpacaDataClientConfig,
     underlying: &str,

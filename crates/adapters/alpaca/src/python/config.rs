@@ -50,7 +50,7 @@ nautilus_core::impl_pyo3_config_getters!(AlpacaExecutionClientConfig {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl AlpacaDataClientConfig {
-    /// Configuration for Alpaca US equity and options market data.
+    /// Configuration for Alpaca stock and options market data and instrument discovery.
     #[new]
     #[pyo3(signature = (
         *,
@@ -120,7 +120,7 @@ impl AlpacaDataClientConfig {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl AlpacaExecutionClientConfig {
-    /// Configuration for Alpaca US equity order execution.
+    /// Configuration for Alpaca stock and options order execution.
     #[new]
     #[pyo3(signature = (
         *,

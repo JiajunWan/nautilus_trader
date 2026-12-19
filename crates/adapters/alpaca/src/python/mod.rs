@@ -36,15 +36,19 @@ use crate::{
     factories::{AlpacaDataClientFactory, AlpacaExecutionClientFactory},
 };
 
-/// Returns an awaitable resolving to catalog records for an exact Alpaca underlying.
+/// Discovers active option contracts for an exact underlying, including unrecognized series.
 ///
-/// Each dictionary contains the broker contract fields, `expiration_session`,
-/// `instrument_status` and `specification_source`. Unknown series are retained.
-/// Pass ISO dates to override the broker's default near-term expiry window.
+/// Pass ISO expiry dates to override Alpaca's default near-term window. This read-only
+/// request uses Trading API credentials and requires no market data connection.
+///
+/// In Python, awaiting the result returns a list of dictionaries. Each contains the
+/// broker contract fields, `expiration_session`, `instrument_status`, and `specification_source`.
 ///
 /// # Errors
 ///
-/// Raises a runtime error for invalid filters, credentials, HTTP responses or catalog data.
+/// Returns an error if the filters or credentials are invalid, a request fails, a page token
+/// repeats, or a contract falls outside the requested underlying or root. In Python, awaiting
+/// the result raises `RuntimeError` for these failures.
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.alpaca")]
 #[pyfunction(name = "request_option_catalog", signature = (config, underlying, root=None, expiration_date_gte=None, expiration_date_lte=None))]
 #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[dict[str, typing.Any]]]", imports = ("typing",)))]
@@ -75,7 +79,13 @@ fn py_request_option_catalog<'py>(
     })
 }
 
-/// Fetches one to 100 OCC contracts in a single snapshot query (including spread legs).
+/// Fetches the latest snapshots for one to 100 OCC symbols, including individual spread legs.
+/// Missing contracts are absent from the returned map. The default snapshot feed is OPRA.
+///
+/// # Errors
+///
+/// Returns an error if the symbol list or credentials are invalid, the feed request fails,
+/// a page token repeats, or a snapshot is invalid or belongs to an unrequested symbol.
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.alpaca")]
 #[pyfunction(name = "request_option_snapshots")]
 #[gen_stub(override_return_type(type_repr = "typing.Awaitable[dict[str, AlpacaOptionSnapshot]]", imports = ("typing",)))]
@@ -91,8 +101,17 @@ fn py_request_option_snapshots<'py>(
     })
 }
 
-/// Fetches a chain, optionally filtered by exact OCC root, type (call or put) and inclusive
-/// strike bounds. Specify either an exact ISO expiry or inclusive ISO expiry bounds.
+/// Fetches all pages of a chain, optionally filtered by exact root and ISO expiry.
+/// Market Data accepts a direct series path such as SPXW. The default snapshot feed is OPRA.
+///
+/// Use `AlpacaOptionChainFilter` in Rust or the optional Python keyword arguments to filter
+/// by option type (`call` or `put`), inclusive strike bounds, or an inclusive expiry range.
+/// An exact expiry and an expiry range are mutually exclusive.
+///
+/// # Errors
+///
+/// Returns an error if the filters or credentials are invalid, the feed request fails,
+/// a page token repeats, or a snapshot is invalid or falls outside the requested filters.
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.alpaca")]
 #[pyfunction(name = "request_option_chain_snapshot", signature = (
     config, underlying, root=None, expiration_date=None, *,

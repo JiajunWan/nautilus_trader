@@ -156,7 +156,8 @@ impl WireSnapshot {
 ///
 /// # Errors
 ///
-/// Returns an error for invalid inputs, credentials, feed access, pagination or response data.
+/// Returns an error if the symbol list or credentials are invalid, the feed request fails,
+/// a page token repeats, or a snapshot is invalid or belongs to an unrequested symbol.
 pub async fn request_option_snapshots(
     config: &AlpacaDataClientConfig,
     symbols: &[String],
@@ -177,9 +178,14 @@ pub async fn request_option_snapshots(
 /// Fetches all pages of a chain, optionally filtered by exact root and ISO expiry.
 /// Market Data accepts a direct series path such as SPXW. The default snapshot feed is OPRA.
 ///
+/// Use [`AlpacaOptionChainFilter`] in Rust or the optional Python keyword arguments to filter
+/// by option type (`call` or `put`), inclusive strike bounds, or an inclusive expiry range.
+/// An exact expiry and an expiry range are mutually exclusive.
+///
 /// # Errors
 ///
-/// Returns an error for invalid filters, credentials, feed access, pagination or response data.
+/// Returns an error if the filters or credentials are invalid, the feed request fails,
+/// a page token repeats, or a snapshot is invalid or falls outside the requested filters.
 pub async fn request_option_chain_snapshot(
     config: &AlpacaDataClientConfig,
     underlying: &str,
@@ -219,7 +225,8 @@ impl AlpacaOptionChainFilter<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid filters, credentials, feed access, pagination or response data.
+    /// Returns an error if the filters or credentials are invalid, the feed request fails,
+    /// a page token repeats, or a snapshot is invalid or falls outside the requested filters.
     pub async fn request(
         self,
         config: &AlpacaDataClientConfig,

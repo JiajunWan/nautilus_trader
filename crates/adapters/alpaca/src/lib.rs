@@ -14,6 +14,15 @@
 // -------------------------------------------------------------------------------------------------
 
 //! Alpaca Trading and Market Data integration for US equities and options.
+//!
+//! # Feature Flags
+//!
+//! - `examples` enables the paper trading and option data examples.
+//! - `extension-module` builds the crate as a Python extension module.
+//! - `high-precision` (default) enables
+//!   [high-precision mode](https://nautilustrader.io/docs/nightly/getting_started/installation/#precision-mode)
+//!   for 128-bit prices, quantities, and money.
+//! - `python` enables Python bindings through [PyO3](https://pyo3.rs).
 
 pub mod common;
 pub mod config;

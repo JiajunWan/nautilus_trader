@@ -60,6 +60,7 @@ ANNOTATED_CRATES = [
 ]
 
 ANNOTATED_ADAPTER_CRATES = [
+    "alpaca",
     "aperiodic",
     "architect_ax",
     "betfair",

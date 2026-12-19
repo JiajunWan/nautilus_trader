@@ -213,13 +213,15 @@ impl AlpacaFeeSync {
         Ok(update)
     }
 
-    /// Polls immediately and delivers each successful update until cancelled.
+    /// Polls immediately and delivers each successful update until canceled.
+    ///
+    /// Failed polls are retried. A durable consumer can save its rows and watermark
+    /// together and include unresolved fee references when selecting a restart range.
     ///
     /// # Errors
     ///
-    /// Stops on a consumer error and resets the working set for replay from the
-    /// configured start. A durable consumer can save its own rows and watermark
-    /// together and include unresolved fee references when selecting a restart range.
+    /// Returns an error if `on_update` fails. Before returning, the sync clears its
+    /// working set and resets the watermark to the configured start for replay.
     pub async fn run(
         &mut self,
         mut on_update: impl FnMut(AlpacaFeeSyncUpdate) -> anyhow::Result<()>,

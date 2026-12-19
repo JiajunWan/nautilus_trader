@@ -172,7 +172,7 @@ impl AlpacaDataClientConfig {
     }
 }
 
-/// Configuration for Alpaca stock order execution.
+/// Configuration for Alpaca stock and options order execution.
 #[derive(Clone, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
