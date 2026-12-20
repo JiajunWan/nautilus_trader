@@ -808,8 +808,11 @@ async fn startup_discovers_instruments_before_reconciling(
     server.abort();
 }
 
+#[rstest]
+#[case::full_account(false)]
+#[case::scoped(true)]
 #[tokio::test]
-async fn offline_close_replays_once_before_strategy_starts() {
+async fn offline_close_replays_once_before_strategy_starts(#[case] scoped: bool) {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = AlpacaExecutionClientConfig::builder()
@@ -826,11 +829,22 @@ async fn offline_close_replays_once_before_strategy_starts() {
         "type":"market","side":"sell","time_in_force":"day","status":"filled","qty":"2",
         "filled_qty":"2","filled_avg_price":"102","created_at":ts(40),"filled_at":ts(10)
     });
-    let fills = json!([
+    let mut fills = json!([
         {"id":"a","order_id":"CLOSE","symbol":"AAPL","side":"sell","qty":"1","cum_qty":"1","price":"101","transaction_time":ts(20)},
         {"id":"b","order_id":"CLOSE","symbol":"AAPL","side":"sell","qty":"1","cum_qty":"2","price":"103","transaction_time":ts(10)}
     ]);
+
+    if scoped {
+        fills.as_array_mut().unwrap().push(json!({
+            "id":"c","order_id":"OTHER","symbol":"MSFT","side":"buy","qty":"1",
+            "cum_qty":"1","price":"200","transaction_time":ts(5),
+        }));
+    }
     let app = Router::new()
+        .route(
+            "/v2/orders/OTHER",
+            get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        )
         .route(
             "/v2/account",
             get(|| async { Json(json!({"account_number":"001","currency":"USD","cash":"10004"})) }),
@@ -867,10 +881,14 @@ async fn offline_close_replays_once_before_strategy_starts() {
     let mut restored = None;
     let mut restored_account = None;
     for replay in [false, true] {
-        let cfg = LiveNodeConfig {
+        let mut cfg = LiveNodeConfig {
             delay_post_stop: Duration::ZERO,
             ..Default::default()
         };
+
+        if scoped {
+            cfg.exec_engine.reconciliation_instrument_ids = Some(vec![instrument_id.to_string()]);
+        }
         let mut node = LiveNodeBuilder::from_config(cfg)
             .unwrap()
             .with_reconciliation_lookback_mins(5)
@@ -1936,6 +1954,116 @@ async fn startup_counts_stream_executions_once(
         mass.fill_reports()[&VenueOrderId::from("RESTORED")].len(),
         usize::from(total)
     );
+    server.abort();
+}
+
+#[rstest]
+#[case::selected_before_read("AAPL", "MSFT", 2)]
+#[case::selected_during_positions("MSFT", "AAPL", 3)]
+#[tokio::test]
+async fn startup_scope_keeps_stream_delivery_separate_from_fill_recovery(
+    #[case] before: &str,
+    #[case] during: &str,
+    #[case] expected_reads: usize,
+) {
+    let (data_tx, _data_rx) = mpsc::unbounded_channel();
+    set_data_event_sender(data_tx);
+    let (requests, mut queries) = mpsc::unbounded_channel();
+    let (gate, mut reads) = mpsc::unbounded_channel();
+    let count = Arc::new(AtomicUsize::new(0));
+    let position_reads = count.clone();
+    let app = Router::new()
+        .route(
+            "/v2/account",
+            get(|| async { Json(json!({"account_number":"001","currency":"USD","cash":"10000"})) }),
+        )
+        .route("/v2/account/activities", get(|| async { Json(json!([])) }))
+        .route("/v2/orders", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/account/activities/FILL",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let rows = if let Some(id) = q.get("order_id") {
+                    requests.send(id.clone()).unwrap();
+                    json!([{
+                        "id":"old", "order_id":id, "symbol":id, "side":"buy", "qty":"1",
+                        "cum_qty":"1", "price":"100", "transaction_time":"2020-01-02T15:30:00Z",
+                    }])
+                } else {
+                    json!([])
+                };
+                async move { Json(rows) }
+            }),
+        )
+        .route(
+            "/v2/positions",
+            get(move || {
+                let gate = gate.clone();
+                let read = position_reads.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    // Discovery precedes the first startup position read
+                    if read == 0 {
+                        return Json(json!([]));
+                    }
+
+                    if read == 1 {
+                        let (release, wait) = oneshot::channel();
+                        gate.send(release).unwrap();
+                        wait.await.unwrap();
+                    }
+                    Json(json!([{
+                        "symbol":"AAPL", "asset_class":"us_equity", "qty":"2",
+                        "side":"long", "avg_entry_price":"100.50",
+                    }]))
+                }
+            }),
+        );
+    let (mut client, mut socket, mut events, server) =
+        super::connect(app, Rc::default(), super::CancellationToken::new()).await;
+    let selected = InstrumentId::from("AAPL.ALPACA");
+    let mut send = async |symbol: &str| {
+        let mut row = order(symbol, true);
+        row["symbol"] = json!(symbol);
+        row["created_at"] = json!("2020-01-02T15:29:00Z");
+        row["qty"] = json!("2");
+        row["filled_qty"] = json!("2");
+        row["filled_avg_price"] = json!("100.50");
+        let ts = get_atomic_clock_realtime().get_time_ns().to_rfc3339();
+        let msg = json!({"stream":"trade_updates","data":{
+            "event":"fill", "order":row, "timestamp":ts, "qty":"1", "price":"101"
+        }});
+        socket.send(Message::text(msg.to_string())).await.unwrap();
+        let event = events.recv().await.unwrap();
+        assert!(matches!(event,
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills))
+                if report.instrument_id.symbol.as_str() == symbol && fills.len() == 1
+        ));
+    };
+    let mass = tokio::time::timeout(Duration::from_secs(5), async {
+        send(before).await;
+        let scope = [selected];
+        let read = client.generate_startup_mass_status(Some(5), &scope);
+        let (mass, ()) = tokio::join!(read, async {
+            let release = reads.recv().await.unwrap();
+            send(during).await;
+            release.send(()).unwrap();
+        });
+        mass.unwrap().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), expected_reads);
+    assert_eq!(queries.try_recv().unwrap(), "AAPL");
+    assert!(queries.try_recv().is_err());
+    assert!(mass.reports_complete());
+    assert_eq!(mass.order_reports().len(), 1);
+    assert_eq!(mass.fill_reports().len(), 1);
+    assert_eq!(mass.fill_reports()[&VenueOrderId::from("AAPL")].len(), 2);
+    assert_eq!(mass.position_reports().len(), 1);
+    assert_eq!(
+        mass.position_reports()[&selected][0].quantity,
+        Quantity::from(2)
+    );
+    client.disconnect().await.unwrap();
     server.abort();
 }
 

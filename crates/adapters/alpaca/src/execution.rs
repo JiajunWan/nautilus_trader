@@ -100,7 +100,7 @@ use self::{
         OrderGroup, extended_hours, option_order_request, order_list_request, order_request,
         replacement_request,
     },
-    reconciliation::FillScope,
+    reconciliation::{FillScope, StartupScope},
     reports::{BrokerOrder, FillActivity},
     updates::{CancelRoute, OrderState, TradeUpdate},
 };
@@ -295,12 +295,12 @@ impl AlpacaExecutionClient {
         })
     }
 
-    fn claimed_spread_legs(&self) -> HashSet<String> {
+    fn claimed_spread_legs(&self, scope: &StartupScope) -> HashSet<String> {
         self.core
             .cache()
             .external_order_claim_instrument_ids(None)
             .into_iter()
-            .filter(|id| id.venue == *ALPACA && option_spread::is_spread(*id))
+            .filter(|id| scope.includes(*id) && option_spread::is_spread(*id))
             .filter_map(|id| option_spread::legs(id).ok())
             .flatten()
             .map(|(id, _)| id.symbol.to_string())
@@ -1193,6 +1193,14 @@ impl ExecutionClient for AlpacaExecutionClient {
         &self,
         lookback_mins: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        self.generate_startup_mass_status(lookback_mins, &[]).await
+    }
+
+    async fn generate_startup_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+        instrument_ids: &[InstrumentId],
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
         let ts_init = now();
         let start = lookback_mins
             .map(DurationNanos::try_from_mins)
@@ -1200,10 +1208,19 @@ impl ExecutionClient for AlpacaExecutionClient {
             .map(|duration| ts_init.saturating_sub(duration));
         let epoch = self.session.as_ref().map(|s| s.socket.connection_epoch());
         let read = reconciliation::StartupRead::begin(&self.orders)?;
-        let spread_legs = self.claimed_spread_legs();
+        let account_id = self.core.account_id;
+        let mut status =
+            ExecutionMassStatus::new(self.core.client_id, account_id, *ALPACA, ts_init, None);
+        let scope = StartupScope::new(instrument_ids);
+        if scope.is_empty() {
+            self.order_state()?.startup.finish(&[])?;
+            status.set_report_window(start, start.is_some());
+            return Ok(Some(status));
+        }
+        let spread_legs = self.claimed_spread_legs(&scope);
         let nested = !spread_legs.is_empty();
         let mut snapshot =
-            reconciliation::snapshot(&self.http, &self.orders, start, true, nested).await?;
+            reconciliation::snapshot(&self.http, &self.orders, start, Some(scope), nested).await?;
         snapshot
             .prepare_startup_orders(&read, &self.http, &self.emitter)
             .await?;
@@ -1211,14 +1228,11 @@ impl ExecutionClient for AlpacaExecutionClient {
             .recover_startup_fills(self, start, ts_init, FillScope::Snapshot)
             .await?;
         let (positions, parents, positions_at) = snapshot
-            .positions_and_open_parents(&read, &self.http, &spread_legs)
+            .positions_and_open_parents(&read, self, &spread_legs)
             .await?;
         snapshot
             .recover_startup_fills(self, start, ts_init, FillScope::LateCompletions)
             .await?;
-        let account_id = self.core.account_id;
-        let mut status =
-            ExecutionMassStatus::new(self.core.client_id, account_id, *ALPACA, ts_init, None);
         let (orders, fills) = {
             let mut state = self.order_state()?;
             if let (Some(session), Some(epoch)) = (&self.session, epoch) {
@@ -1246,9 +1260,11 @@ impl ExecutionClient for AlpacaExecutionClient {
         status.set_report_window(start, start.is_some() && snapshot.complete);
         let mut positions = positions
             .into_iter()
+            .filter(|position| snapshot.scope.includes_symbol(&position.symbol))
             .map(|position| position.to_report(account_id, positions_at))
             .collect::<anyhow::Result<Vec<_>>>()?;
         reconciliation::append_flat_positions(
+            &snapshot.scope,
             &self.core.cache(),
             account_id,
             &orders,

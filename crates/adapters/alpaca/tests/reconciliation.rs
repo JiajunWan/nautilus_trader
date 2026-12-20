@@ -58,8 +58,9 @@ use nautilus_model::{
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId,
     },
-    instruments::stubs::equity_aapl,
+    instruments::{InstrumentAny, stubs::equity_aapl},
     orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
+    position::Position,
     types::{Price, Quantity},
 };
 use rstest::rstest;
@@ -95,6 +96,174 @@ fn execution_client(origin: String) -> (AlpacaExecutionClient, Rc<RefCell<Cache>
         cache.clone(),
     );
     (AlpacaExecutionClient::new(core, &config).unwrap(), cache)
+}
+
+#[rstest]
+#[case::activity_only(false)]
+#[case::cached_order(true)]
+#[tokio::test]
+async fn startup_scope_limits_order_lookups_and_reports(#[case] cached: bool) {
+    let (requests, mut lookups) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v2/orders",
+            get(|| async {
+                let mut replacement = order_row("amended");
+                replacement["symbol"] = json!("MSFT");
+                replacement["replaces"] = json!("previous");
+                Json(json!([replacement]))
+            }),
+        )
+        .route(
+            "/v2/orders/{id}",
+            get(move |Path(id): Path<String>| {
+                requests.send(id.clone()).unwrap();
+                async move {
+                    if id != "selected" {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    let mut order = order_row(&id);
+                    order["symbol"] = json!("AAPL");
+                    order["status"] = json!("filled");
+                    order["filled_qty"] = json!("1");
+                    Ok(Json(order))
+                }
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(|| async {
+                let fills = [("selected", "AAPL"), ("excluded", "MSFT")].map(|(id, symbol)| {
+                    json!({
+                        "id":id, "order_id":id, "symbol":symbol, "side":"buy", "qty":"1",
+                        "cum_qty":"1", "price":"100",
+                        "transaction_time":jiff::Timestamp::now().to_string(),
+                    })
+                });
+                Json(fills)
+            }),
+        )
+        .route(
+            "/v2/positions",
+            get(|| async {
+                Json(["AAPL", "MSFT"].map(|symbol| {
+                    json!({
+                        "symbol":symbol, "asset_class":"us_equity", "qty":"1", "side":"long",
+                        "avg_entry_price":"100",
+                    })
+                }))
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, cache) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+
+    if cached {
+        bind_order(
+            &client,
+            &cache,
+            "MSFT.ALPACA".into(),
+            "excluded".into(),
+            "LOCAL".into(),
+        );
+    }
+    let aapl = InstrumentId::from("AAPL.ALPACA");
+    let mass = client
+        .generate_startup_mass_status(Some(5), &[aapl, "MSFT.OTHER".into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lookups.try_recv().unwrap(), "selected");
+    assert!(lookups.try_recv().is_err());
+    assert!(mass.reports_complete());
+    assert_eq!(mass.order_reports().len(), 1);
+    assert_eq!(mass.fill_reports().len(), 1);
+    assert_eq!(mass.position_reports().len(), 1);
+    let venue = VenueOrderId::from("selected");
+    assert_eq!(mass.order_reports()[&venue].instrument_id, aapl);
+    assert_eq!(mass.fill_reports()[&venue][0].instrument_id, aapl);
+    assert_eq!(
+        mass.position_reports()[&aapl][0].quantity,
+        Quantity::from(1)
+    );
+
+    // An unrestricted read must still surface the failed order lookup
+    assert!(client.generate_mass_status(Some(5)).await.is_err());
+    assert!(std::iter::from_fn(|| lookups.try_recv().ok()).any(|id| id == "excluded"));
+    let retry = client
+        .generate_startup_mass_status(Some(5), &[aapl])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(retry.reports_complete());
+    assert_eq!(
+        retry.fill_reports()[&venue][0].trade_id,
+        mass.fill_reports()[&venue][0].trade_id
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn startup_scope_without_alpaca_instruments_skips_account_reads() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let requests = calls.clone();
+    let app = Router::new().fallback(move || async move {
+        requests.fetch_add(1, Ordering::Relaxed);
+        StatusCode::SERVICE_UNAVAILABLE
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let mass = client
+        .generate_startup_mass_status(Some(5), &["AAPL.OTHER".into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(mass.client_id, client.client_id());
+    assert_eq!(mass.account_id, client.account_id());
+    assert_eq!(mass.venue, *ALPACA_VENUE);
+    assert!(mass.lookback_start().is_some() && mass.reports_complete());
+    assert!(mass.order_reports().is_empty());
+    assert!(mass.fill_reports().is_empty());
+    assert!(mass.position_reports().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn startup_scope_only_reports_covered_flat_positions() {
+    let app = Router::new().fallback(|| async { Json(json!([])) });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, cache) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let aapl = InstrumentId::from("AAPL.ALPACA");
+    let msft = InstrumentId::from("MSFT.ALPACA");
+    for id in [aapl, msft] {
+        let mut equity = equity_aapl();
+        equity.id = id;
+        let instrument = InstrumentAny::Equity(equity);
+        let fill = OrderFilledSpec::builder()
+            .account_id(client.account_id())
+            .instrument_id(id)
+            .position_id(id.symbol.as_str().into())
+            .build();
+        let position = Position::new(&instrument, fill);
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(instrument).unwrap();
+        cache.add_position(&position, OmsType::Netting).unwrap();
+    }
+
+    let mass = client
+        .generate_startup_mass_status(None, &[aapl, "QQQ.ALPACA".into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mass.position_reports().len(), 1);
+    assert!(mass.position_reports()[&aapl][0].quantity.is_zero());
+    let all = client.generate_mass_status(None).await.unwrap().unwrap();
+    assert_eq!(all.position_reports().len(), 2);
+    assert!(all.position_reports()[&msft][0].quantity.is_zero());
+    server.abort();
 }
 
 #[rstest]
@@ -314,6 +483,25 @@ async fn startup_limits_old_order_history_to_missing_executions(
         fills[&VenueOrderId::from("stock")].len(),
         1 + usize::from(complete)
     );
+
+    // A standalone option recovers its missing history independently of the underlying
+    let option = InstrumentId::from("SPY270319C00650000.ALPACA");
+    let selected = client
+        .generate_startup_mass_status(Some(5), &[option])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queries.try_recv().unwrap(), "option");
+    assert!(queries.try_recv().is_err());
+    assert!(selected.reports_complete());
+    assert_eq!(selected.order_reports().len(), 1);
+    assert_eq!(selected.fill_reports().len(), 1);
+    assert_eq!(
+        selected.fill_reports()[&VenueOrderId::from("option")].len(),
+        2
+    );
+    assert_eq!(selected.position_reports().len(), 1);
+    assert!(selected.position_reports()[&option][0].quantity.is_zero());
     server.abort();
 }
 
@@ -1223,6 +1411,23 @@ async fn startup_marks_omitted_combo_leg_fills_incomplete(
     assert_eq!(mass.fill_reports()[&VenueOrderId::from("filled")].len(), 1);
     let positions = &mass.position_reports()[&InstrumentId::from("SPY.ALPACA")];
     assert_eq!(positions[0].quantity, Quantity::from(1));
+
+    let stock = client
+        .generate_startup_mass_status(Some(1), &["SPY.ALPACA".into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stock.reports_complete());
+    assert_eq!(stock.fill_reports().len(), 1);
+    let contract = client
+        .generate_startup_mass_status(Some(1), &["SPY261218C00650000.ALPACA".into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(contract.reports_complete(), !in_window);
+    assert!(contract.order_reports().is_empty());
+    assert!(contract.fill_reports().is_empty());
+    assert!(contract.position_reports().is_empty());
     server.abort();
 }
 

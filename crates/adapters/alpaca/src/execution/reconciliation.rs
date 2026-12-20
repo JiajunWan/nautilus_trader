@@ -27,7 +27,7 @@ use nautilus_core::UnixNanos;
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
     enums::{OrderStatus, PositionSide},
-    identifiers::{AccountId, ClientOrderId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::InstrumentAny,
     orders::Order,
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
@@ -53,6 +53,44 @@ pub(super) const MAX_ORDER_LOOKUPS: usize = 8;
 
 // Bound retention on read-only nodes with startup reconciliation disabled.
 const MAX_PRE_READ_FILLS: usize = 4096;
+
+/// Selects the venue before matching symbols from Alpaca's account-wide responses.
+#[derive(Default)]
+pub(super) enum StartupScope {
+    #[default]
+    All,
+    Only(HashSet<&'static str>),
+}
+
+impl StartupScope {
+    pub(super) fn new(instruments: &[InstrumentId]) -> Self {
+        if instruments.is_empty() {
+            return Self::All;
+        }
+        Self::Only(
+            instruments
+                .iter()
+                .filter(|id| id.venue == *ALPACA)
+                .map(|id| id.symbol.inner().as_str())
+                .collect(),
+        )
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(self, Self::Only(symbols) if symbols.is_empty())
+    }
+
+    pub(super) fn includes(&self, id: InstrumentId) -> bool {
+        id.venue == *ALPACA && self.includes_symbol(id.symbol.as_str())
+    }
+
+    pub(super) fn includes_symbol(&self, symbol: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(symbols) => symbols.contains(symbol),
+        }
+    }
+}
 
 /// The stream can deliver a trade before the node drains its execution queue.
 /// Keep its order row and fill together until the startup position read returns.
@@ -150,6 +188,7 @@ impl Drop for StartupRead<'_> {
 /// A successful account snapshot lists only open positions. Report covered absences
 /// explicitly so bounded-history reconciliation can apply their closing executions.
 pub(super) fn append_flat_positions(
+    scope: &StartupScope,
     cache: &Cache,
     account_id: AccountId,
     orders: &[OrderStatusReport],
@@ -169,7 +208,8 @@ pub(super) fn append_flat_positions(
             missing.insert(id);
         }
     }
-    for position in cache.positions_open(Some(&ALPACA), None, None, Some(&account_id), None) {
+
+    for position in cache.positions_open_refs(Some(&ALPACA), None, None, Some(&account_id), None) {
         if matches!(
             cache.instrument(&position.instrument_id),
             Some(InstrumentAny::Equity(_) | InstrumentAny::OptionContract(_))
@@ -180,6 +220,7 @@ pub(super) fn append_flat_positions(
     for report in positions.iter() {
         missing.remove(&report.instrument_id);
     }
+    missing.retain(|id| scope.includes(*id));
     positions.extend(missing.into_iter().map(|id| {
         PositionStatusReport::new(
             account_id,
@@ -314,6 +355,7 @@ pub(super) enum FillScope {
 
 #[derive(Default)]
 pub(super) struct Snapshot {
+    pub(super) scope: StartupScope,
     pub(super) orders: BTreeMap<String, BrokerOrder>,
     probed_orders: HashMap<ClientOrderId, String>,
     activities: Vec<FillActivity>,
@@ -327,10 +369,12 @@ pub(super) async fn snapshot(
     http: &AlpacaHttpClient,
     state: &Mutex<OrderState>,
     start: Option<UnixNanos>,
-    startup: bool,
+    startup_scope: Option<StartupScope>,
     nested: bool,
 ) -> anyhow::Result<Snapshot> {
-    let (recent, open, activities) = tokio::try_join!(
+    let startup = startup_scope.is_some();
+    let scope = startup_scope.unwrap_or_default();
+    let (recent, open, mut activities) = tokio::try_join!(
         async {
             if nested && start.is_none() {
                 reports::nested_account_orders(http, false, false).await
@@ -351,12 +395,16 @@ pub(super) async fn snapshot(
         },
         reports::fills(http, None, start, None),
     )?;
+
+    // Combo parents have no symbol, but their leg IDs identify selected contract fills
+    let include_order = |row: &BrokerOrder| scope.includes_symbol(&row.symbol) || row.is_combo();
+    let recent = recent.into_iter().filter(include_order);
+    let open = open.into_iter().filter(include_order);
+    activities.retain(|activity| scope.includes_symbol(&activity.symbol));
+
     // A recent terminal snapshot takes precedence over an older open snapshot
     let mut orders: BTreeMap<_, _> = if nested {
-        let mut orders: BTreeMap<_, _> = open
-            .into_iter()
-            .map(|order| (order.id.clone(), order))
-            .collect();
+        let mut orders: BTreeMap<_, _> = open.map(|order| (order.id.clone(), order)).collect();
         for mut order in recent {
             // Preserve the nested legs when a recent flat row supersedes the parent status
             if order.legs.is_none() {
@@ -376,15 +424,16 @@ pub(super) async fn snapshot(
         }
         orders
     } else {
-        open.into_iter()
-            .chain(recent)
+        open.chain(recent)
             .map(|order| (order.id.clone(), order))
             .collect()
     };
     // Closed predecessors found during connection also back fills outside the order window
     if startup {
         for (id, row) in std::mem::take(&mut lock_state(state)?.startup.predecessors) {
-            orders.entry(id).or_insert(row);
+            if include_order(&row) {
+                orders.entry(id).or_insert(row);
+            }
         }
     }
 
@@ -393,6 +442,7 @@ pub(super) async fn snapshot(
         state
             .active_orders()
             .into_iter()
+            .filter(|(client, _)| scope.includes(state.tracked_instrument(*client)))
             .filter_map(|(client, venue)| {
                 if let Some(root) = state.pending_group_root(client) {
                     Some((root, state.venue_for(root)))
@@ -489,6 +539,7 @@ pub(super) async fn snapshot(
         orders.insert(order.id.clone(), order);
     }
     Ok(Snapshot {
+        scope,
         orders,
         probed_orders,
         activities,
@@ -510,22 +561,30 @@ impl Snapshot {
     pub(super) async fn positions_and_open_parents(
         &mut self,
         read: &StartupRead<'_>,
-        http: &AlpacaHttpClient,
+        client: &AlpacaExecutionClient,
         claimed_legs: &HashSet<String>,
     ) -> anyhow::Result<(Vec<reports::Position>, Vec<BrokerOrder>, UnixNanos)> {
         let claimed_parent = |order: &BrokerOrder| {
-            (order.is_working_combo()
-                && order
-                    .legs
-                    .iter()
-                    .flatten()
-                    .any(|leg| claimed_legs.contains(&leg.symbol)))
-            .then(|| order.id.clone())
+            order.is_working_combo()
+                && match self.scope {
+                    StartupScope::All => order
+                        .legs
+                        .iter()
+                        .flatten()
+                        .any(|leg| claimed_legs.contains(&leg.symbol)),
+                    // Distinct spreads can share a leg or have opposite orientations
+                    StartupScope::Only(_) => combos::claimed_parent(order, &client.core.cache())
+                        .is_some_and(|claim| self.scope.includes(claim.instrument)),
+                }
         };
         let mut previous = if claimed_legs.is_empty() {
             HashSet::new()
         } else {
-            self.orders.values().filter_map(claimed_parent).collect()
+            self.orders
+                .values()
+                .filter(|order| claimed_parent(order))
+                .map(|order| order.id.clone())
+                .collect()
         };
         let mut before = lock_state(read.state)?
             .startup
@@ -533,15 +592,16 @@ impl Snapshot {
             .as_ref()
             .map_or(0, Vec::len);
         for _ in 0..2 {
-            let positions = reports::positions(http).await?;
+            let positions = reports::positions(&client.http).await?;
             // Alpaca supplies no position timestamp. Capture this read before any parent lookup.
             let positions_at = now();
-            let parents = if claimed_legs.is_empty() {
+            let mut parents = if claimed_legs.is_empty() {
                 Vec::new()
             } else {
-                reports::nested_account_orders(http, true, true).await?
+                reports::nested_account_orders(&client.http, true, true).await?
             };
-            let current = parents.iter().filter_map(claimed_parent).collect();
+            parents.retain(claimed_parent);
+            let current = parents.iter().map(|order| order.id.clone()).collect();
             let mut state = lock_state(read.state)?;
             let startup = &mut state.startup;
             let Some(pending) = startup.pending.as_ref() else {
@@ -549,10 +609,11 @@ impl Snapshot {
             };
             // An execution already in the earlier activity read predates this position read.
             let changed = pending[before..].iter().any(|(row, fill)| {
-                !self
-                    .fills
-                    .iter()
-                    .any(|known| known.trade_id == fill.trade_id)
+                self.scope.includes(fill.instrument_id)
+                    && !self
+                        .fills
+                        .iter()
+                        .any(|known| known.trade_id == fill.trade_id)
                     && !self
                         .activities
                         .iter()
@@ -576,6 +637,9 @@ impl Snapshot {
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
         for (root, known_venue) in state.pending_group_roots(None) {
+            if !self.scope.includes(state.tracked_instrument(root)) {
+                continue;
+            }
             let Some(venue) = self.probed_orders.get(&root) else {
                 // A missing parent with a cached broker ID cannot establish its children's absence.
                 self.complete &= known_venue.is_none();
@@ -586,11 +650,11 @@ impl Snapshot {
                 log::warn!("Cannot resolve Alpaca group {root}: {e:#}");
             }
         }
-        state.replay_group_updates(emitter);
+        state.replay_group_updates_in(emitter, &self.scope);
 
         // A deferred close can be ahead of the nested lookup that identified the child.
         // Fold it into this pass so only one owner reads the missing executions.
-        for close in state.take_fill_gaps() {
+        for close in state.take_fill_gaps(&self.scope) {
             if self
                 .orders
                 .get(&close.id)
@@ -636,6 +700,9 @@ impl Snapshot {
         state: &OrderState,
     ) -> anyhow::Result<()> {
         for (row, fill) in pending {
+            if !self.scope.includes(fill.instrument_id) {
+                continue;
+            }
             // A final stream fill can confirm a REST row with the same cumulative quantity
             if row.status == "filled" {
                 self.stream_filled.insert(fill.venue_order_id);
@@ -889,13 +956,21 @@ impl Snapshot {
             if order.unknown_notional_quantity() && !order.filled_qty.is_zero() {
                 omitted_notional_fills = true;
             }
-            if order.is_combo()
-                && order.status == "filled"
-                && let Some(local) = state.combo_order(order)?
-            {
-                let fill = combos::parent_fill(order, local, account_id, ts_init)?;
-                if start.is_none_or(|start| fill.ts_event >= start) {
-                    fills.push(fill);
+
+            if order.is_combo() {
+                let Some(local) = state.combo_order(order)? else {
+                    continue;
+                };
+
+                if !self.scope.includes(local.instrument_id()) {
+                    continue;
+                }
+
+                if order.status == "filled" {
+                    let fill = combos::parent_fill(order, local, account_id, ts_init)?;
+                    if start.is_none_or(|start| fill.ts_event >= start) {
+                        fills.push(fill);
+                    }
                 }
             }
             if order.replaced_by.is_some() {
@@ -1095,9 +1170,17 @@ mod tests {
 
     #[tokio::test]
     async fn picks_up_leg_exposure_if_parent_fills_during_position_read() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::{
+            cell::RefCell,
+            rc::Rc,
+            sync::atomic::{AtomicBool, Ordering},
+        };
 
         use axum::{Json, Router, routing::get};
+        use nautilus_live::ExecutionClientCore;
+        use nautilus_model::enums::{AccountType, OmsType};
+
+        use crate::config::AlpacaExecutionClientConfig;
 
         let open_parent = serde_json::from_value(json!({
             "id":"parent","client_order_id":"manual","order_class":"mleg","type":"limit",
@@ -1132,17 +1215,27 @@ mod tests {
                 async {Json(json!([]))}
             }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = AlpacaDataClientConfig::builder()
+        let config = AlpacaExecutionClientConfig::builder()
             .api_key("fixture".into())
             .api_secret("fixture".into())
-            .base_url_http_trading(format!("http://{}", listener.local_addr().unwrap()))
+            .base_url_http(format!("http://{}", listener.local_addr().unwrap()))
             .build();
         let server = tokio::spawn(axum::serve(listener, app).into_future());
-        let state = Mutex::new(OrderState::default());
+        let core = ExecutionClientCore::new(
+            "TEST-001".into(),
+            "ALPACA".into(),
+            *ALPACA,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Margin,
+            None,
+            Rc::new(RefCell::new(Cache::default())),
+        );
+        let client = AlpacaExecutionClient::new(core, &config).unwrap();
         let (positions, parents, positions_at) = snapshot
             .positions_and_open_parents(
-                &StartupRead::begin(&state).unwrap(),
-                &AlpacaHttpClient::for_trading_data(&config).unwrap(),
+                &StartupRead::begin(&client.orders).unwrap(),
+                &client,
                 &HashSet::from(["SPY261218C00650000".into()]),
             )
             .await
@@ -1240,7 +1333,7 @@ mod tests {
         let state = Mutex::new(state);
         let result = timeout(
             Duration::from_secs(5),
-            snapshot(&http, &state, Some(UnixNanos::default()), false, false),
+            snapshot(&http, &state, Some(UnixNanos::default()), None, false),
         )
         .await
         .expect("Independent order requests should both reach the fixture")

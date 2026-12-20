@@ -42,7 +42,7 @@ use tokio::sync::Notify;
 use super::{
     combos,
     orders::{OrderGroup, parse_order_status},
-    reconciliation::{FillCoverage, StartupFills},
+    reconciliation::{FillCoverage, StartupFills, StartupScope},
     reports::{BrokerOrder, order_side, quantity, report_price, timestamp, trade_id},
 };
 use crate::{option_spread, provider::instrument_id};
@@ -926,6 +926,10 @@ impl OrderState {
         Ok(())
     }
 
+    pub(super) fn tracked_instrument(&self, client: ClientOrderId) -> InstrumentId {
+        self.tracked[&client].order.instrument_id()
+    }
+
     pub(super) fn active_orders(&self) -> Vec<(ClientOrderId, Option<VenueOrderId>)> {
         self.active
             .current
@@ -1064,7 +1068,20 @@ impl OrderState {
     }
 
     pub(super) fn replay_group_updates(&mut self, emitter: &ExecutionEventEmitter) {
+        self.replay_group_updates_in(emitter, &StartupScope::All);
+    }
+
+    pub(super) fn replay_group_updates_in(
+        &mut self,
+        emitter: &ExecutionEventEmitter,
+        scope: &StartupScope,
+    ) {
         for update in std::mem::take(&mut self.deferred_group_updates) {
+            if !scope.includes_symbol(&update.order.symbol) {
+                self.deferred_group_updates.push(update);
+                continue;
+            }
+
             match self.handle(&update, emitter) {
                 Ok(true) => {
                     // Only the private stream owns the pending fills and their read deadlines.
@@ -1078,13 +1095,14 @@ impl OrderState {
     }
 
     /// Bound updates have already emitted their trades. Only their closing rows need recovery.
-    pub(super) fn take_fill_gaps(&mut self) -> Vec<BrokerOrder> {
+    pub(super) fn take_fill_gaps(&mut self, scope: &StartupScope) -> Vec<BrokerOrder> {
         self.deferred_group_updates
             .extract_if(.., |update| {
-                update
-                    .order
-                    .venue_id()
-                    .is_ok_and(|id| self.venue_client_ids.contains_key(&id))
+                scope.includes_symbol(&update.order.symbol)
+                    && update
+                        .order
+                        .venue_id()
+                        .is_ok_and(|id| self.venue_client_ids.contains_key(&id))
             })
             .map(|update| update.order)
             .collect()
@@ -2217,6 +2235,28 @@ mod tests {
             .unwrap();
 
         (profit, stop)
+    }
+
+    #[rstest]
+    fn startup_leaves_excluded_group_closes_for_the_private_stream() {
+        let (mut state, emitter, mut events) = execution_rig();
+        let (profit, stop) = cached_oco_orders();
+        state.restore([&profit, &stop].into_iter());
+        let mut close = update("canceled", "canceled", "venue-stop", "broker-stop");
+        close.order.order_class = Some("oco".into());
+        close.order.order_type = "stop".into();
+        close.order.side = "sell".into();
+        close.order.filled_qty = Decimal::ONE;
+        state.handle(&close, &emitter).unwrap();
+        state.bind_venue_id("venue-stop".into(), stop.client_order_id());
+
+        let scope = StartupScope::new(&["AAPL.ALPACA".into()]);
+        state.replay_group_updates_in(&emitter, &scope);
+        assert!(events.try_recv().is_err());
+        assert!(state.take_fill_gaps(&scope).is_empty());
+        let pending = state.take_fill_gaps(&StartupScope::All);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "venue-stop");
     }
 
     #[rstest]

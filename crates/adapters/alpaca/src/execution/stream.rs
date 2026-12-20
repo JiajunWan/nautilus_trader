@@ -379,7 +379,7 @@ impl StreamTask {
         let ticket = self.accounts.begin();
         let start = last_seen.saturating_sub(DurationNanos::from_secs(1));
         let (orders, account) = tokio::try_join!(
-            reconciliation::snapshot(&self.http, &self.state, Some(start), false, false),
+            reconciliation::snapshot(&self.http, &self.state, Some(start), None, false),
             reports::account_state(&self.http, self.emitter.account_id(), self.account_type),
         )?;
         Ok(Box::new(Snapshot {
@@ -604,7 +604,7 @@ impl StreamTask {
                 if self.session.is_current(epoch) {
                     let mut state = lock_state(&self.state)?;
 
-                    let mut closes = state.take_fill_gaps();
+                    let mut closes = state.take_fill_gaps(&reconciliation::StartupScope::All);
                     closes.extend(state.take_registered_closes());
                     for close in closes {
                         match fills.open_gap(&mut state, &self.emitter, close) {

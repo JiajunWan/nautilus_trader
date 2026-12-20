@@ -696,12 +696,25 @@ instruction object in the broker response when available.
 ## Execution reconciliation
 
 Enable `LiveNode` startup reconciliation to restore Alpaca orders, executions,
-and positions. The historical lookback bounds the account-wide activity query. Startup
-also queries all working orders, including orders submitted before the lookback,
-and retrieves missing order records for fills inside the window. After a successful
-account positions query, startup reports a flat position for each previously
-open or traded equity or option contract absent from the snapshot. This lets
-Nautilus recover offline closing fills and their realized PnL on restart.
+and positions. Set `LiveExecutionEngineConfig.reconciliation_instrument_ids`
+to a list of exact instrument IDs such as `["AAPL.ALPACA", "SPY.ALPACA"]`.
+An empty or omitted list includes all instruments. If the list contains only
+other venues, the Alpaca client returns an empty startup snapshot without
+requesting reports.
+
+Alpaca still reads orders, fill activities, and positions in account-wide
+batches. The client filters these records before looking up individual orders
+and recovering missing fills. The historical lookback bounds the activity
+query. Startup also includes working orders submitted before the lookback.
+After a successful position read, the client reports a flat position for each
+previously open or traded contract or equity in scope that is absent from the
+snapshot. This lets Nautilus recover offline closing fills and their realized
+PnL on restart.
+
+For an option spread, include the spread ID for the parent order and each
+contract ID whose position you want to reconcile. Selecting a leg alone does
+not select its parent. The startup filter leaves instrument discovery during
+connection, private `trade_updates`, and reconnect recovery unchanged.
 
 ### Order replacements and linked orders
 
@@ -775,7 +788,7 @@ still arrive after startup.
 
 ### Position snapshots and cost basis
 
-If a new execution arrives while the client reads positions, the client refreshes
+If a new execution in scope arrives while the client reads positions, the client refreshes
 positions once. An execution already in REST history needs no refresh. If both
 reads overlap new executions or the private connection changes during the read,
 startup reconciliation returns an error. The caller can retry with a fresh snapshot.
@@ -931,7 +944,7 @@ Alpaca records the direction and ratio of each leg. Exactly one orientation
 of the spread must have a strategy owner. A claim covers every eligible
 working parent for that spread in the account, including manually placed orders.
 
-Startup reads nested open option orders when there are spread claims. It can
+Startup reads nested open option orders when there are spread claims in scope. It can
 recover a one-lot, unfilled Limit DAY parent with two to four qualified legs.
 The recovered order keeps its broker client ID and venue UUID. The strategy
 can cancel the parent or request a net limit change through the usual order
@@ -944,7 +957,7 @@ belong to the same strategy. An unresolved leg intent or claim fails
 reconciliation with the parent and leg identifiers.
 
 Parents outside this scope or with ambiguous ownership stay unmanaged. Broker positions
-still report the individual legs.
+still report the individual legs selected for reconciliation.
 
 To verify a dedicated working Paper vertical from an empty node, run the
 following command with its original IDs and signed leg symbols. Once the

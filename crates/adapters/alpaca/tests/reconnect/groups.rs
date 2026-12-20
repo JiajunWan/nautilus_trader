@@ -298,6 +298,23 @@ async fn restores_submitted_exits_of_a_filled_bracket(
     if periodic_first {
         assert_periodic_binding(&client, complete_legs, &calls).await;
     } else {
+        if parent == NestedParent::MissingFill {
+            // The SPY group must remain pending for the next unrestricted snapshot
+            let other = client
+                .generate_startup_mass_status(Some(5), &["AAPL.ALPACA".into()])
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(other.reports_complete());
+            assert!(other.order_reports().is_empty());
+            assert!(other.fill_reports().is_empty());
+            assert!(calls.try_iter().all(|(method, uri)| {
+                method == Method::GET
+                    && !uri.path().starts_with("/v2/orders/")
+                    && uri.path() != "/v2/orders:by_client_order_id"
+                    && !uri.query().is_some_and(|query| query.contains("order_id="))
+            }));
+        }
         assert_startup_binding(&client, complete_legs).await;
         let startup_calls: Vec<_> = calls.try_iter().collect();
         assert!(

@@ -210,6 +210,129 @@ fn spread_claims(ids: &[InstrumentId]) -> Cache {
     cache
 }
 
+#[tokio::test]
+async fn startup_scope_selects_spread_parents_and_leg_positions_independently() {
+    use axum::extract::Query;
+    use nautilus_model::orders::stubs::TestOrderEventStubs;
+
+    let instruments = legs(EQUITY_LEGS, AssetClass::Equity);
+    let [long, short] = instruments.each_ref().map(Instrument::id);
+    let legs = [(long, 1), (short, -1)];
+    let spread = new_generic_spread_id(&legs).unwrap();
+    let other = crate::provider::instrument_id(ROLL_LEGS[1]).unwrap();
+    let excluded = new_generic_spread_id(&[(long, 1), (other, -1)]).unwrap();
+    let mut cache = spread_claims(&[spread, excluded]);
+
+    // Only the selected claim has an instrument definition
+    let definition =
+        option_spread::definition(spread, &legs, &[&instruments[0], &instruments[1]], 0.into())
+            .unwrap();
+    cache.add_instrument(definition.into()).unwrap();
+    let (requests, mut queries) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v2/orders",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                requests.send(q.contains_key("nested")).unwrap();
+                async move {
+                    let mut rows = vec![
+                        response("external", "new", EQUITY_LEGS),
+                        response("excluded", "new", ROLL_LEGS),
+                    ];
+
+                    if q["status"] == "all" {
+                        rows.push(response("local", "filled", EQUITY_LEGS));
+                    }
+                    Json(rows)
+                }
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
+            "/v2/positions",
+            get(|| async {
+                Json(json!([{
+                    "symbol":EQUITY_LEGS[0], "asset_class":"us_option", "qty":"1",
+                    "side":"long", "avg_entry_price":"24.50"
+                }]))
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = AlpacaExecutionClientConfig::builder()
+        .api_key("fixture-key".into())
+        .api_secret("fixture-secret".into())
+        .base_url_http(format!("http://{}", listener.local_addr().unwrap()))
+        .build();
+
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let core = ExecutionClientCore::new(
+        "TEST-001".into(),
+        "ALPACA".into(),
+        *ALPACA,
+        OmsType::Netting,
+        config.account_id,
+        AccountType::Margin,
+        None,
+        Rc::new(RefCell::new(cache)),
+    );
+    let client = AlpacaExecutionClient::new(core, &config).unwrap();
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(spread)
+        .client_order_id("local".into())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .price(Price::from("1.95"))
+        .build();
+    order
+        .apply(TestOrderEventStubs::submitted(&order, config.account_id))
+        .unwrap();
+    order
+        .apply(TestOrderEventStubs::accepted(
+            &order,
+            config.account_id,
+            "local-PARENT".into(),
+        ))
+        .unwrap();
+    client.order_state().unwrap().register(&order);
+
+    let leg = client
+        .generate_startup_mass_status(None, &[long])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!queries.try_recv().unwrap());
+    assert!(queries.try_recv().is_err());
+    assert!(leg.order_reports().is_empty());
+    assert!(leg.fill_reports().is_empty());
+    assert_eq!(leg.position_reports().len(), 1);
+    assert_eq!(leg.position_reports()[&long][0].quantity, Quantity::from(1));
+
+    let mass = client
+        .generate_startup_mass_status(None, &[spread, short])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(queries.try_recv().unwrap());
+    assert!(queries.try_recv().unwrap());
+    assert!(queries.try_recv().is_err());
+    assert_eq!(mass.order_reports().len(), 2);
+    assert_eq!(
+        mass.order_reports()[&VenueOrderId::from("external-PARENT")].instrument_id,
+        spread
+    );
+    assert_eq!(mass.fill_reports().len(), 1);
+    assert_eq!(
+        mass.fill_reports()[&VenueOrderId::from("local-PARENT")][0].instrument_id,
+        spread
+    );
+    assert_eq!(mass.position_reports().len(), 1);
+    assert!(mass.position_reports()[&short][0].quantity.is_zero());
+    server.abort();
+}
+
 #[rstest]
 #[case("COMBO-OPEN", OrderSide::Buy, false)]
 #[case("COMBO-CLOSE", OrderSide::Sell, true)]
