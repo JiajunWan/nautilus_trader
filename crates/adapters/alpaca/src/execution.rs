@@ -100,6 +100,7 @@ use self::{
         OrderGroup, extended_hours, option_order_request, order_list_request, order_request,
         replacement_request,
     },
+    reconciliation::FillScope,
     reports::{BrokerOrder, FillActivity},
     updates::{CancelRoute, OrderState, TradeUpdate},
 };
@@ -1207,10 +1208,13 @@ impl ExecutionClient for AlpacaExecutionClient {
             .prepare_startup_orders(&read, &self.http, &self.emitter)
             .await?;
         snapshot
-            .recover_startup_fills(&read, &self.http, &self.core, start, ts_init)
+            .recover_startup_fills(self, start, ts_init, FillScope::Snapshot)
             .await?;
         let (positions, parents, positions_at) = snapshot
             .positions_and_open_parents(&read, &self.http, &spread_legs)
+            .await?;
+        snapshot
+            .recover_startup_fills(self, start, ts_init, FillScope::LateCompletions)
             .await?;
         let account_id = self.core.account_id;
         let mut status =

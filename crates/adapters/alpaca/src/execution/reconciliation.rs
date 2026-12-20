@@ -24,7 +24,7 @@ use anyhow::ensure;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nautilus_common::cache::Cache;
 use nautilus_core::UnixNanos;
-use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
+use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
     enums::{OrderStatus, PositionSide},
     identifiers::{AccountId, ClientOrderId, TradeId, VenueOrderId},
@@ -37,7 +37,7 @@ use nautilus_network::http::HttpClientError;
 use rust_decimal::Decimal;
 
 use super::{
-    combos, lock_state, now,
+    AlpacaExecutionClient, combos, lock_state, now,
     reconnect_fills::{RecoveryStep, missing_quantities, predecessor_quantities, recovery_reads},
     replacements,
     reports::{self, BrokerOrder, FillActivity},
@@ -307,11 +307,19 @@ impl FillCoverage {
     }
 }
 
+pub(super) enum FillScope {
+    Snapshot,
+    LateCompletions,
+}
+
+#[derive(Default)]
 pub(super) struct Snapshot {
     pub(super) orders: BTreeMap<String, BrokerOrder>,
     probed_orders: HashMap<ClientOrderId, String>,
     activities: Vec<FillActivity>,
     fills: Vec<FillReport>,
+    stream_filled: BTreeSet<VenueOrderId>,
+    queried_fills: BTreeSet<VenueOrderId>,
     pub(super) complete: bool,
 }
 
@@ -484,8 +492,8 @@ pub(super) async fn snapshot(
         orders,
         probed_orders,
         activities,
-        fills: Vec::new(),
         complete,
+        ..Default::default()
     })
 }
 
@@ -628,6 +636,10 @@ impl Snapshot {
         state: &OrderState,
     ) -> anyhow::Result<()> {
         for (row, fill) in pending {
+            // A final stream fill can confirm a REST row with the same cumulative quantity
+            if row.status == "filled" {
+                self.stream_filled.insert(fill.venue_order_id);
+            }
             if let Some(rest) = self.orders.get(&row.id) {
                 ensure!(
                     rest.same_product_and_side(&row),
@@ -648,6 +660,7 @@ impl Snapshot {
     }
 
     fn check_fills(
+        &self,
         row: &BrokerOrder,
         report: &OrderStatusReport,
         state: &OrderState,
@@ -661,14 +674,29 @@ impl Snapshot {
             return false;
         }
 
-        // A close arriving during recovery still belongs to a working local order.
-        // The submission window applies only to historical orders.
+        // A close arriving during recovery still belongs to a working local order
         !report.order_status.is_closed()
             || report.client_order_id.is_some_and(|id| {
                 bound == Some(report.venue_order_id)
                     && state.working_order(id, report.venue_order_id).is_some()
             })
             || (row.replaces.is_none() && start.is_some_and(|start| report.ts_accepted >= start))
+            || self.old_order_filled_at_startup(row, report, start)
+    }
+
+    fn old_order_filled_at_startup(
+        &self,
+        row: &BrokerOrder,
+        report: &OrderStatusReport,
+        start: Option<UnixNanos>,
+    ) -> bool {
+        start.is_some_and(|start| report.ts_accepted < start)
+            && report.order_status == OrderStatus::Filled
+            && row.is_simple()
+            && !row.is_notional()
+            && row.replaces.is_none()
+            && (self.stream_filled.contains(&report.venue_order_id)
+                || row.fill_timestamp().is_ok_and(|ts| ts >= report.ts_init))
     }
 
     pub(super) async fn prepare_startup_orders(
@@ -698,24 +726,45 @@ impl Snapshot {
 
     pub(super) async fn recover_startup_fills(
         &mut self,
-        read: &StartupRead<'_>,
-        http: &AlpacaHttpClient,
-        core: &ExecutionClientCore,
+        client: &AlpacaExecutionClient,
         start: Option<UnixNanos>,
         ts_init: UnixNanos,
+        scope: FillScope,
     ) -> anyhow::Result<()> {
+        if matches!(scope, FillScope::LateCompletions)
+            && (start.is_none() || self.stream_filled.is_empty())
+        {
+            return Ok(());
+        }
         let mut known = FillCoverage::default();
         let mut targets = Vec::new();
         {
-            let state = lock_state(read.state)?;
-            let cache = core.cache();
+            let state = client.order_state()?;
+            let cache = client.core.cache();
 
-            for row in self.orders.values().filter(|row| {
+            // After positions, only a final stream fill can make a new order eligible
+            let rows: &mut dyn Iterator<Item = &BrokerOrder> = match scope {
+                FillScope::Snapshot => &mut self.orders.values(),
+                FillScope::LateCompletions => &mut self
+                    .stream_filled
+                    .difference(&self.queried_fills)
+                    .filter_map(|id| self.orders.get(id.as_str())),
+            };
+            for row in rows.filter(|row| {
                 row.supported() && row.replaced_by.is_none() && !row.filled_qty.is_zero()
             }) {
-                if let Some(report) = state.order_report(row, core.account_id, None, ts_init)?
-                    && Self::check_fills(row, &report, &state, start)
-                {
+                let Some(report) =
+                    state.order_report(row, client.core.account_id, None, ts_init)?
+                else {
+                    continue;
+                };
+                let check = match scope {
+                    FillScope::Snapshot => self.check_fills(row, &report, &state, start),
+                    FillScope::LateCompletions => {
+                        self.old_order_filled_at_startup(row, &report, start)
+                    }
+                };
+                if check {
                     known.include_cached(&cache, &report)?;
                     targets.push((row, report));
                 }
@@ -752,10 +801,12 @@ impl Snapshot {
             if !self.complete && history.first().copied().unwrap_or(row).replaces.is_some() {
                 continue;
             }
+            self.queried_fills.insert(report.venue_order_id);
             gaps.push((row, report));
         }
 
         let quantities = &known.by_venue;
+        let http = &client.http;
         let results = stream::iter(gaps)
             .map(|(row, report)| async move {
                 recovery_reads(http, row, report, None, orders, Some(quantities))
@@ -855,7 +906,7 @@ impl Snapshot {
                 Self::ensure_working_order_instrument(cache, &report)?;
                 known.include_cached(cache, &report)?;
 
-                if Self::check_fills(order, &report, state, start) {
+                if self.check_fills(order, &report, state, start) {
                     checked.push((order, report.order_status, report.client_order_id));
                 }
                 self.append_external_history(order, &mut report, state, cache, &mut orders)?;
@@ -1058,11 +1109,9 @@ mod tests {
         }))
         .unwrap();
         let mut snapshot = Snapshot {
-            fills: Vec::new(),
             orders: BTreeMap::from([("parent".into(), open_parent)]),
-            activities: vec![],
-            probed_orders: HashMap::new(),
             complete: true,
+            ..Default::default()
         };
         let filled = Arc::new(AtomicBool::new(false));
         let positions_read = filled.clone();

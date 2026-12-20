@@ -20,7 +20,7 @@ use std::{
     collections::HashMap,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -1711,6 +1711,7 @@ enum FillTiming {
     BeforeRead,
     AfterRead,
     DuringRead,
+    ReplayDuringRead,
     StalePosition,
     BothReads,
 }
@@ -1934,6 +1935,215 @@ async fn startup_counts_stream_executions_once(
     assert_eq!(
         mass.fill_reports()[&VenueOrderId::from("RESTORED")].len(),
         usize::from(total)
+    );
+    server.abort();
+}
+
+#[rstest]
+#[case::rest(FillTiming::AfterRead, false, true)]
+#[case::queued(FillTiming::BeforeRead, true, true)]
+#[case::during_positions(FillTiming::DuringRead, false, true)]
+#[case::claimed_during_positions(FillTiming::DuringRead, true, true)]
+#[case::queued_history_unavailable(FillTiming::BeforeRead, false, false)]
+#[case::late_history_unavailable(FillTiming::DuringRead, true, false)]
+#[case::overlapping_replay(FillTiming::ReplayDuringRead, false, false)]
+#[tokio::test]
+async fn startup_recovers_old_external_order_filled_during_read(
+    #[case] timing: FillTiming,
+    #[case] claimed: bool,
+    #[case] history_available: bool,
+) {
+    let mut instrument = equity_aapl();
+    instrument.id = "AAPL.ALPACA".into();
+    let harness = ExecutionHarness::new(
+        TraderId::from("TEST-001"),
+        ClientId::from("ALPACA"),
+        AccountId::from("ALPACA-001"),
+        instrument.into(),
+    );
+    let cache = harness.cache();
+    let mut manager = ExecutionManager::new(
+        harness.clock().clone(),
+        cache.clone(),
+        ExecutionManagerConfig::default(),
+    )
+    .unwrap();
+    let strategy = if claimed {
+        let strategy = StrategyId::from("TEST-001");
+        manager
+            .claim_external_orders(harness.instrument_id(), strategy)
+            .unwrap();
+        strategy
+    } else {
+        StrategyId::external()
+    };
+
+    let now = || get_atomic_clock_realtime().get_time_ns();
+    let submitted = now() - DurationNanos::from_secs(7200);
+    let first = submitted + DurationNanos::from_secs(3600);
+    let filled_at = Arc::new(OnceLock::new());
+    let in_rest = matches!(timing, FillTiming::AfterRead | FillTiming::ReplayDuringRead);
+    let during_read = matches!(
+        timing,
+        FillTiming::DuringRead | FillTiming::ReplayDuringRead
+    );
+    let row = move |ts: UnixNanos| {
+        json!({
+            "id":"VENUE", "client_order_id":"GTC", "symbol":"AAPL", "asset_class":"us_equity",
+            "type":"limit", "limit_price":"105", "side":"buy", "time_in_force":"gtc",
+            "qty":"100", "filled_qty":"100", "filled_avg_price":"102", "status":"filled",
+            "created_at":submitted.to_rfc3339(), "updated_at":ts.to_rfc3339(),
+            "filled_at":in_rest.then(|| ts.to_rfc3339())
+        })
+    };
+    let (requests, mut queries) = mpsc::unbounded_channel();
+    let (gate, mut reads) = mpsc::unbounded_channel();
+    let count = Arc::new(AtomicUsize::new(0));
+    let position_reads = count.clone();
+    let app = Router::new()
+        .route(
+            "/v2/account",
+            get(|| async { Json(json!({"account_number":"001","currency":"USD","cash":"10000"})) }),
+        )
+        .route("/v2/account/activities", get(|| async { Json(json!([])) }))
+        .route("/v2/orders", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/orders/VENUE",
+            get(move |State(ts): State<Arc<OnceLock<UnixNanos>>>| async move {
+                Json(row(*ts.get().unwrap()))
+            }),
+        )
+        .route("/v2/account/activities/FILL", get(move |State(ts): State<Arc<OnceLock<UnixNanos>>>,
+            Query(query): Query<HashMap<String, String>>| {
+            let scoped = query.contains_key("order_id");
+            requests.send(query).unwrap();
+            async move {
+                if in_rest {
+                    ts.get_or_init(now);
+                }
+                let Some(last) = ts.get() else { return Json(json!([])) };
+                let activity = |qty, cum, price, at: UnixNanos| json!({
+                    "id":format!("trade-{cum}"), "order_id":"VENUE", "symbol":"AAPL", "side":"buy",
+                    "qty":qty, "cum_qty":cum, "price":price, "transaction_time":at.to_rfc3339()
+                });
+                let mut fills = vec![activity("40", "100", "105", *last)];
+                if scoped && history_available {
+                    fills.push(activity("60", "60", "100", first));
+                }
+                Json(json!(fills))
+            }
+        }))
+        .route("/v2/positions", get(move |State(ts): State<Arc<OnceLock<UnixNanos>>>| {
+            let read = position_reads.fetch_add(1, Ordering::Relaxed);
+            let gate = gate.clone();
+            async move {
+                let filled = ts.get().is_some();
+                if read == 1 && during_read {
+                    let (release, wait) = oneshot::channel();
+                    gate.send(release).unwrap();
+                    wait.await.unwrap();
+                }
+                Json(json!([{
+                    "symbol":"AAPL", "asset_class":"us_equity", "side":"long",
+                    "qty":if filled {"100"} else {"60"},
+                    "avg_entry_price":if filled {"102"} else {"100"}
+                }]))
+            }
+        }))
+        .with_state(filled_at.clone());
+    let (client, mut socket, mut events, server) =
+        super::connect(app, cache.clone(), super::CancellationToken::new()).await;
+    harness.register_client(Box::new(client)).unwrap();
+
+    let send = async {
+        let ts = *filled_at.get_or_init(now);
+        socket.send(Message::text(json!({"stream":"trade_updates","data":{
+            "event":"fill", "order":row(ts), "timestamp":ts.to_rfc3339(), "qty":"40", "price":"105"
+        }}).to_string())).await.unwrap();
+        events.recv().await.unwrap()
+    };
+    let (mass, queued) = tokio::time::timeout(Duration::from_secs(5), async {
+        let read = working_order_snapshot(&harness);
+        match timing {
+            FillTiming::BeforeRead => {
+                let queued = send.await;
+                (read.await, queued)
+            }
+            FillTiming::AfterRead => (read.await, send.await),
+            _ => tokio::join!(read, async {
+                let release = reads.recv().await.unwrap();
+                let queued = send.await;
+                release.send(()).unwrap();
+                queued
+            }),
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(mass.reports_complete(), history_available);
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        2 + usize::from(timing == FillTiming::DuringRead)
+    );
+    let venue = VenueOrderId::from("VENUE");
+    let fills = &mass.fill_reports()[&venue];
+    assert!(matches!(
+        &queued,
+        ExecutionEvent::Report(ExecutionReport::OrderWithFills(order, trades))
+            if order.venue_order_id == venue && trades.len() == 1
+                && trades[0].trade_id == fills.last().unwrap().trade_id
+    ));
+    assert!(queries.try_recv().unwrap().contains_key("after"));
+    let scoped = queries.try_recv().unwrap();
+    assert_eq!(scoped["order_id"], "VENUE");
+    assert!(!scoped.contains_key("after"));
+    assert!(queries.try_recv().is_err());
+    if !history_available {
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].last_qty, Quantity::from(40));
+        assert_eq!(
+            mass.order_reports()[&venue].order_status,
+            OrderStatus::Filled
+        );
+        server.abort();
+        return;
+    }
+    assert_eq!(fills.len(), 2);
+    assert_eq!(fills[0].ts_event, first);
+    assert_eq!(fills[1].ts_event, *filled_at.get().unwrap());
+    for (fill, qty, price, cumulative) in [(&fills[0], 60, "100", 60), (&fills[1], 40, "105", 100)]
+    {
+        let digest = blake3::hash(format!("VENUE:{cumulative}").as_bytes()).to_hex();
+        assert_eq!(fill.trade_id.as_str(), &digest.as_str()[..32]);
+        assert_eq!(fill.last_qty, Quantity::from(qty));
+        assert_eq!(fill.last_px, Price::from(price));
+    }
+    let result = manager.reconcile_execution_mass_status(&mass, harness.exec_engine());
+    assert!(result.unresolved_positions.is_empty());
+    AsyncRunner::handle_exec_event(queued);
+
+    let replay = working_order_snapshot(&harness).await;
+    assert!(replay.reports_complete());
+    assert!(replay.fill_reports().is_empty());
+    assert!(queries.try_recv().unwrap().contains_key("after"));
+    assert!(queries.try_recv().is_err());
+    let cache = cache.borrow();
+    assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+    let order = cache.order_ref(&ClientOrderId::from("GTC")).unwrap();
+    assert_eq!(order.strategy_id(), strategy);
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.filled_qty(), Quantity::from(100));
+    assert_eq!(order.avg_px(), Some(Decimal::from(102)));
+    assert_eq!(order.trade_ids().len(), 2);
+    let positions = cache.positions_open(None, None, None, None, None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].quantity, order.filled_qty());
+    assert_eq!(positions[0].avg_px_open, Decimal::from(102));
+    assert!(
+        fills
+            .iter()
+            .all(|fill| positions[0].trade_ids.contains(&fill.trade_id))
     );
     server.abort();
 }

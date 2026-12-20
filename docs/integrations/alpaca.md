@@ -748,6 +748,13 @@ Alpaca already reports as closed. For historical orders, startup also checks
 those without a predecessor submitted and closed inside the lookback.
 Cached trades count toward coverage and stay out of the returned fills.
 
+For standalone stock and single-leg option orders submitted before the lookback,
+startup checks for missing executions if it receives a final private-stream fill
+or Alpaca reports `filled_at` at or after the start of the snapshot. This includes
+both claimed and unclaimed external orders. Startup checks late completions after
+the final position read. This additional check excludes dollar-sized orders,
+linked orders, and replacements.
+
 For a shortfall, startup queries `FILL` activities once per affected broker UUID
 with bounded concurrency. This order-specific query can recover executions before
 the lookback. Confirmed replacement rows split the cumulative quantity by UUID,

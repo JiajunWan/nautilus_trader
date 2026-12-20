@@ -59,7 +59,7 @@ use nautilus_model::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId,
     },
     instruments::stubs::equity_aapl,
-    orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
+    orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
     types::{Price, Quantity},
 };
 use rstest::rstest;
@@ -207,6 +207,114 @@ async fn startup_retains_old_working_orders_and_resolves_fill_only_orders(
         AvgPxReconciliation::OpeningOnly
     );
     fixture.await.unwrap();
+}
+
+#[rstest]
+#[case::complete(StatusCode::OK, true)]
+#[case::empty(StatusCode::OK, false)]
+#[case::unavailable(StatusCode::SERVICE_UNAVAILABLE, false)]
+#[tokio::test]
+async fn startup_limits_old_order_history_to_missing_executions(
+    #[case] status: StatusCode,
+    #[case] complete: bool,
+) {
+    const OLD: &str = "2020-01-01T00:00:00Z";
+    const ORDERS: [&str; 8] = [
+        "stock", "option", "covered", "cached", "earlier", "cash", "group", "amend",
+    ];
+    let before_startup = jiff::Timestamp::now();
+    let symbol = |id: &str| {
+        if id == "option" {
+            "SPY270319C00650000"
+        } else {
+            "SPY"
+        }
+    };
+    let (requests, mut queries) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route("/v2/orders", get(|| async { Json(json!([])) }))
+        .route("/v2/orders/{id}", get(move |Path(id): Path<String>| async move {
+            let now = jiff::Timestamp::now().to_string();
+            let mut row = order_row(&id);
+            row["symbol"] = json!(symbol(&id));
+            row["status"] = json!("filled");
+            row["qty"] = json!("2");
+            row["filled_qty"] = json!("2");
+            row["created_at"] = json!(OLD);
+            row["updated_at"] = json!(now);
+            row["filled_at"] = json!(now);
+            match id.as_str() {
+                "option" => row["asset_class"] = json!("us_option"),
+                "earlier" => row["filled_at"] = json!(before_startup.to_string()),
+                "cash" => {
+                    row["qty"] = json!(null);
+                    row["notional"] = json!("1200");
+                }
+                "group" => row["order_class"] = json!("bracket"),
+                "amend" => row["replaces"] = json!("previous"),
+                _ => {}
+            }
+            Json(row)
+        }))
+        .route("/v2/account/activities/FILL", get(move |Query(q): Query<HashMap<String, String>>| {
+            let requests = requests.clone();
+            async move {
+                let activity = |id: &str, first: bool| {
+                    let at = if first {
+                        OLD.to_owned()
+                    } else if id == "earlier" {
+                        before_startup.to_string()
+                    } else {
+                        jiff::Timestamp::now().to_string()
+                    };
+                    json!({
+                        "id":format!("{id}-{first}"), "order_id":id, "symbol":symbol(id),
+                        "side":"buy", "qty":if id == "covered" {"2"} else {"1"},
+                        "cum_qty":if first {"1"} else {"2"}, "price":"600", "transaction_time":at,
+                    })
+                };
+                let Some(id) = q.get("order_id") else {
+                    assert!(q.contains_key("after"));
+                    return Ok(Json(json!(ORDERS.map(|id| activity(id, false)))));
+                };
+                requests.send(id.clone()).unwrap();
+                assert!(!q.contains_key("after"));
+                if id == "stock" && !complete {
+                    return if status.is_success() { Ok(Json(json!([]))) } else { Err(status) };
+                }
+                Ok(Json(json!([activity(id, true), activity(id, false)])))
+            }
+        }))
+        .route("/v2/positions", get(|| async { Json(json!([])) }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, cache) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let cached = limit_order(
+        client.account_id(),
+        "cached".into(),
+        "cached".into(),
+        2,
+        true,
+    );
+    cache
+        .borrow_mut()
+        .add_order(cached, None, Some(client.client_id()), false)
+        .unwrap();
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let mass = client.generate_mass_status(Some(5)).await.unwrap().unwrap();
+    let mut lookups = std::iter::from_fn(|| queries.try_recv().ok()).collect::<Vec<_>>();
+    lookups.sort();
+    assert_eq!(lookups, ["option", "stock"]);
+    assert_eq!(mass.reports_complete(), complete);
+    assert_eq!(mass.order_reports().len(), ORDERS.len());
+    let fills = mass.fill_reports();
+    assert_eq!(fills.len(), ORDERS.len());
+    assert_eq!(fills[&VenueOrderId::from("cached")].len(), 1);
+    assert_eq!(fills[&VenueOrderId::from("option")].len(), 2);
+    assert_eq!(
+        fills[&VenueOrderId::from("stock")].len(),
+        1 + usize::from(complete)
+    );
+    server.abort();
 }
 
 #[rstest]
@@ -597,22 +705,26 @@ fn order_row(id: &str) -> serde_json::Value {
         "filled_qty":"0", "limit_price":"600.00", "created_at":"2026-11-27T15:30:00Z"})
 }
 
-fn bind_replacement_chain(client: &AlpacaExecutionClient, cache: &RefCell<Cache>, booked: bool) {
+fn limit_order(
+    account: AccountId,
+    local: ClientOrderId,
+    venue: VenueOrderId,
+    quantity: i64,
+    booked: bool,
+) -> OrderAny {
     let instrument = InstrumentId::from("SPY.ALPACA");
-    let local = ClientOrderId::from("LOCAL");
-    let account = client.account_id();
     let mut order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(instrument)
         .client_order_id(local)
         .side(OrderSide::Buy)
         .price(Price::from("600"))
-        .quantity(Quantity::from(4))
+        .quantity(Quantity::from(quantity))
         .build();
     order
         .apply(TestOrderEventStubs::submitted(&order, account))
         .unwrap();
     order
-        .apply(TestOrderEventStubs::accepted(&order, account, "A".into()))
+        .apply(TestOrderEventStubs::accepted(&order, account, venue))
         .unwrap();
     if booked {
         order
@@ -621,7 +733,7 @@ fn bind_replacement_chain(client: &AlpacaExecutionClient, cache: &RefCell<Cache>
                     .instrument_id(instrument)
                     .client_order_id(local)
                     .account_id(account)
-                    .venue_order_id("A".into())
+                    .venue_order_id(venue)
                     .order_type(OrderType::Limit)
                     .last_qty(Quantity::from(1))
                     .last_px(Price::from("600"))
@@ -629,6 +741,14 @@ fn bind_replacement_chain(client: &AlpacaExecutionClient, cache: &RefCell<Cache>
             ))
             .unwrap();
     }
+    order
+}
+
+fn bind_replacement_chain(client: &AlpacaExecutionClient, cache: &RefCell<Cache>, booked: bool) {
+    let account = client.account_id();
+    let local = ClientOrderId::from("LOCAL");
+    let mut order = limit_order(account, local, "A".into(), 4, booked);
+    let instrument = order.instrument_id();
     for id in ["B", "C"] {
         order
             .apply(OrderEventAny::Updated(
