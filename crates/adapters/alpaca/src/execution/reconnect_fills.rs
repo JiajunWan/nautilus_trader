@@ -152,7 +152,8 @@ impl PendingFills {
         let pending = self.orders.remove(&venue);
         let was_pending = pending.is_some();
         let (expected, reads) = if let Some(previous) = pending {
-            if report.ts_last < previous.report.ts_last
+            if order.repeats_close(&previous.order)
+                || report.ts_last < previous.report.ts_last
                 || report.filled_qty < previous.report.filled_qty
                 || (previous.report.order_status.is_closed() && !report.order_status.is_closed())
             {
@@ -626,25 +627,13 @@ fn missing_fills(
     fills: &mut Vec<FillReport>,
 ) -> FillQuantities {
     let mut added = FillCoverage::default();
-    fills.retain_mut(|fill| {
+    added.retain_new(report, fills, |fill| {
         let belongs = fill.venue_order_id == report.venue_order_id
             || (evidence.is_some()
                 && state.is_superseded(fill.venue_order_id)
                 && state.client_for(fill.venue_order_id) == report.client_order_id);
-        let new = belongs
-            && fill.instrument_id == report.instrument_id
-            && fill.account_id == report.account_id
-            && Some(fill.order_side) == report.order_side
-            && !fill.last_qty.is_zero()
-            && !evidence.is_some_and(|e| e.seen.contains(&fill.trade_id))
-            && added.record(fill);
-
-        if new {
-            fill.client_order_id = report.client_order_id;
-        }
-        new
+        belongs && !evidence.is_some_and(|e| e.seen.contains(&fill.trade_id))
     });
-    fills.sort_unstable_by_key(|fill| (fill.ts_event, fill.trade_id));
 
     if let (Some(expected), Some(evidence)) = (expected, evidence) {
         let mut expected = expected.clone();

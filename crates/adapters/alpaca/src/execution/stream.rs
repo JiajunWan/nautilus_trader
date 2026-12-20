@@ -411,6 +411,11 @@ impl StreamTask {
         }
         replacements::bind_snapshot(&snapshot.orders, &mut state, &self.emitter)?;
 
+        // Registration can finish while this snapshot is waiting for the order state lock
+        for close in state.take_registered_closes() {
+            pending_fills.open_gap(&mut state, &self.emitter, close)?;
+        }
+
         let mut fills_by_order: HashMap<_, Vec<_>> = HashMap::new();
         for (activity, order) in snapshot.simple_fills() {
             let venue_id = order.venue_id()?;
@@ -438,12 +443,13 @@ impl StreamTask {
             if order.replaced_by.is_some() {
                 predecessors.insert(id, order);
             } else {
-                let fills = fills_by_order
-                    .remove(&order.venue_id()?)
-                    .unwrap_or_default();
-                if seen.covers(&order)? {
+                let venue = order.venue_id()?;
+                let fills = fills_by_order.remove(&venue).unwrap_or_default();
+                if let Some(report) = state.external_close_report(venue, &self.emitter)? {
+                    state.publish_external_close(report, fills, &self.emitter)?;
+                } else if seen.covers(&order)? {
                     pending_fills.apply_step(
-                        order.venue_id()?,
+                        venue,
                         RecoveryStep::Fills(fills),
                         &mut state,
                         &self.emitter,
@@ -598,7 +604,9 @@ impl StreamTask {
                 if self.session.is_current(epoch) {
                     let mut state = lock_state(&self.state)?;
 
-                    for close in state.take_fill_gaps() {
+                    let mut closes = state.take_fill_gaps();
+                    closes.extend(state.take_registered_closes());
+                    for close in closes {
                         match fills.open_gap(&mut state, &self.emitter, close) {
                             Ok(Some(venue)) => start_read(venue, &fills, &state)?,
                             Ok(None) => {}

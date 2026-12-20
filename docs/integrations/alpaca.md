@@ -901,9 +901,18 @@ After import, a working equity or single-leg option order is tracked under its
 assigned owner and current broker UUID. This includes standalone orders first
 seen on the private stream as `pending_cancel`. The engine accepts the external
 order for tracking and waits for confirmed executions and the cancellation outcome.
-On private-stream reconnect, the adapter queries that UUID when the recent order list
-misses it. This recovers zero-fill cancellations and expiries of orders submitted before
-the reconnect window.
+
+If the first private update for a standalone equity or single-leg option is a
+cancellation or expiry after partial execution, the client keeps the closing
+status while the engine imports the order. The strategy receives acceptance,
+each distinct execution, then the cancellation or expiry. Reconnect recovery
+uses fills from the current snapshot first. Only an imported order with a
+remaining gap triggers an order-specific `FILL` query. Filtered orders do
+not delay recovery.
+
+On private-stream reconnect, the adapter looks up each tracked working order
+missing from the recent order list by UUID. This recovers zero-fill cancellations
+and expiries of orders submitted before the reconnect window.
 A confirmed terminal order drops out of subsequent probes.
 Ownership of previously cached Nautilus orders is preserved.
 

@@ -196,9 +196,9 @@ pub(super) fn append_flat_positions(
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct FillCoverage {
-    seen: HashSet<TradeId>,
+    pub(super) seen: HashSet<TradeId>,
     pub(super) by_venue: HashMap<VenueOrderId, Decimal>,
 }
 
@@ -217,6 +217,28 @@ impl FillCoverage {
         }
         *self.by_venue.entry(venue).or_default() += qty;
         true
+    }
+
+    /// Keeps distinct executions for the reported order in broker time order.
+    pub(super) fn retain_new(
+        &mut self,
+        report: &OrderStatusReport,
+        fills: &mut Vec<FillReport>,
+        eligible: impl Fn(&FillReport) -> bool,
+    ) {
+        fills.retain_mut(|fill| {
+            let new = eligible(fill)
+                && fill.instrument_id == report.instrument_id
+                && fill.account_id == report.account_id
+                && Some(fill.order_side) == report.order_side
+                && !fill.last_qty.is_zero()
+                && self.record(fill);
+            if new {
+                fill.client_order_id = report.client_order_id;
+            }
+            new
+        });
+        fills.sort_unstable_by_key(|fill| (fill.ts_event, fill.trade_id));
     }
 
     fn include_cached(&mut self, cache: &Cache, report: &OrderStatusReport) -> anyhow::Result<()> {

@@ -425,6 +425,24 @@ impl BrokerOrder {
         }
     }
 
+    /// A repeated close cannot change the outcome while its executions are outstanding.
+    pub(super) fn repeats_close(&self, first: &Self) -> bool {
+        if !matches!(first.status.as_str(), "canceled" | "expired")
+            || !matches!(self.status.as_str(), "canceled" | "expired")
+        {
+            return false;
+        }
+        if first.status != self.status {
+            log::warn!(
+                "Conflicting Alpaca close for {}: retaining {} over {}",
+                self.id,
+                first.status,
+                self.status
+            );
+        }
+        true
+    }
+
     /// A group member has its own executions once its broker UUID is bound.
     pub(super) fn supports_fill_recovery(&self, bound: Option<VenueOrderId>) -> bool {
         let bound_member = self.asset_class == "us_equity"

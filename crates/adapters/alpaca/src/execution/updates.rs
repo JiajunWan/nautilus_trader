@@ -23,6 +23,7 @@ use std::{
 use ahash::AHashMap;
 use anyhow::{Context, ensure};
 pub(super) use cancels::CancelRoute;
+use nautilus_common::{cache::fifo::FifoCacheMap, messages::ExecutionReport};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::{ExecutionEventEmitter, execution::failure::CommandFailure};
 use nautilus_model::{
@@ -41,12 +42,13 @@ use tokio::sync::Notify;
 use super::{
     combos,
     orders::{OrderGroup, parse_order_status},
-    reconciliation::StartupFills,
+    reconciliation::{FillCoverage, StartupFills},
     reports::{BrokerOrder, order_side, quantity, report_price, timestamp, trade_id},
 };
 use crate::{option_spread, provider::instrument_id};
 
 const MAX_DEFERRED_GROUP_UPDATES: usize = 256;
+const MAX_DEFERRED_EXTERNAL_CLOSES: usize = 256;
 
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct TradeUpdate {
@@ -149,6 +151,13 @@ struct ActiveOrders {
 struct TerminalOrder {
     venue_id: Option<VenueOrderId>,
     fills: HashSet<TradeId>,
+}
+
+#[derive(Debug)]
+struct DeferredClose {
+    order: BrokerOrder,
+    // Only needed until the tracked order accounts for the queued executions
+    delivered: FillCoverage,
 }
 
 pub(super) fn cached_fill_quantities(order: &OrderAny) -> HashMap<VenueOrderId, Decimal> {
@@ -274,11 +283,14 @@ pub(super) struct OrderState {
     pending_groups: HashMap<OrderListId, (ClientOrderId, &'static str)>,
     cancels: cancels::CancelState,
     deferred_group_updates: Vec<TradeUpdate>,
+    deferred_external_closes:
+        FifoCacheMap<VenueOrderId, Box<DeferredClose>, MAX_DEFERRED_EXTERNAL_CLOSES>,
     pub(super) fill_gap_ready: Arc<Notify>,
 }
 
 impl OrderState {
     pub(super) fn restore<'a>(&mut self, orders: impl Iterator<Item = &'a OrderAny>) {
+        self.deferred_external_closes.clear();
         let mut groups = HashMap::<OrderListId, Vec<&OrderAny>>::new();
         for order in orders {
             if let Some(list) = order.order_list_id() {
@@ -314,6 +326,15 @@ impl OrderState {
 
     pub(super) fn register(&mut self, order: &OrderAny) {
         self.register_cached(order, can_compact(order));
+        if let Some(venue) = order.venue_order_id() {
+            self.notify_external_close(venue);
+        }
+    }
+
+    fn notify_external_close(&self, venue: VenueOrderId) {
+        if self.deferred_external_closes.contains_key(&venue) {
+            self.fill_gap_ready.notify_one();
+        }
     }
 
     pub(super) fn observe_reconciled_order(&mut self, order: &OrderAny, event: &OrderEventAny) {
@@ -356,6 +377,7 @@ impl OrderState {
                 tracked.set_status(order.status(), &mut self.active);
             }
             self.compact_terminal(id);
+            self.notify_external_close(venue_id);
         } else if let OrderEventAny::Filled(fill) = event
             && let Some(terminal) = self.terminal.get_mut(&id)
         {
@@ -436,6 +458,7 @@ impl OrderState {
     }
 
     pub(super) fn bind_predecessor(&mut self, venue: VenueOrderId, client: ClientOrderId) {
+        self.deferred_external_closes.remove(&venue);
         self.active.superseded.insert(venue);
         self.bind_venue_id(venue, client);
     }
@@ -1067,6 +1090,76 @@ impl OrderState {
             .collect()
     }
 
+    /// Releases only registered orders, leaving filtered orders outside the recovery budget.
+    pub(super) fn take_registered_closes(&mut self) -> Vec<BrokerOrder> {
+        let mut ready: Vec<_> = self
+            .deferred_external_closes
+            .iter()
+            .filter_map(|(&venue, close)| {
+                let client = self.client_for(venue)?;
+                let current = self.venue_for(client)?;
+
+                // Acceptance can reach us before the engine has drained our bundled fills
+                if current == venue
+                    && let Some(tracked) = self.tracked.get(&client)
+                    && !close.delivered.seen.is_subset(&tracked.fills)
+                {
+                    return None;
+                }
+                Some((venue, client))
+            })
+            .collect();
+        ready.sort_unstable();
+        ready
+            .into_iter()
+            .filter_map(|(venue, client)| {
+                let close = self.deferred_external_closes.remove(&venue)?;
+                self.working_order(client, venue)?;
+                Some(close.order)
+            })
+            .collect()
+    }
+
+    pub(super) fn external_close_report(
+        &self,
+        venue: VenueOrderId,
+        emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<Option<OrderStatusReport>> {
+        let Some(close) = self.deferred_external_closes.get(&venue) else {
+            return Ok(None);
+        };
+        self.order_report(&close.order, emitter.account_id(), None, super::now())
+    }
+
+    /// Pairs executions received before registration with the original closing status.
+    pub(super) fn publish_external_close(
+        &mut self,
+        report: OrderStatusReport,
+        mut fills: Vec<FillReport>,
+        emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<()> {
+        let venue = report.venue_order_id;
+        let close = self
+            .deferred_external_closes
+            .get_mut(&venue)
+            .context("Missing Alpaca external close")?;
+
+        // Commit coverage only after the engine queue accepts the report
+        let mut delivered = close.delivered.clone();
+        delivered.retain_new(&report, &mut fills, |fill| fill.venue_order_id == venue);
+        if fills.is_empty() {
+            return Ok(());
+        }
+        emitter
+            .try_send_execution_report(ExecutionReport::OrderWithFills(Box::new(report), fills))?;
+        if delivered.by_venue[&venue] >= close.order.filled_qty {
+            self.deferred_external_closes.remove(&venue);
+        } else {
+            close.delivered = delivered;
+        }
+        Ok(())
+    }
+
     pub(super) fn bind_group(
         &mut self,
         root_id: ClientOrderId,
@@ -1249,6 +1342,21 @@ impl OrderState {
         let venue_id = update.order.venue_id()?;
         let ts_event = update.ts_event()?;
         self.confirm_replacement(&update.order, emitter, Some(ts_event))?;
+
+        // Registration may have finished before the stream drains its notification
+        if let Some(close) = self.deferred_external_closes.get(&venue_id) {
+            if update.is_cancel_or_expiry() && update.order.repeats_close(&close.order) {
+                return Ok(false);
+            }
+            if update.is_fill()
+                && let Some(report) = self.external_close_report(venue_id, emitter)?
+            {
+                let fill = update.fill(emitter, report.client_order_id, ts_event)?;
+                self.startup.record(&update.order, &fill);
+                self.publish_external_close(report, vec![fill], emitter)?;
+            }
+            return Ok(false);
+        }
         let Some((client_id, tracked)) =
             client_id.and_then(|id| self.tracked.get_mut(&id).map(|tracked| (id, tracked)))
         else {
@@ -1287,6 +1395,20 @@ impl OrderState {
                 let fill = update.fill(emitter, report.client_order_id, ts_event)?;
                 self.startup.record(&update.order, &fill);
                 emitter.send_order_with_fills(report, vec![fill]);
+            } else if update.is_cancel_or_expiry()
+                && update.order.filled_qty > Decimal::ZERO
+                && update.order.supports_fill_recovery(None)
+                && !self.is_superseded(venue_id)
+            {
+                // The engine accepts the order but defers its close until it has real executions
+                emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
+                self.deferred_external_closes.insert(
+                    venue_id,
+                    Box::new(DeferredClose {
+                        order: update.order.clone(),
+                        delivered: FillCoverage::default(),
+                    }),
+                );
             } else {
                 emitter.send_order_status_report(report);
             }
@@ -1528,6 +1650,164 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[rstest]
+    #[case::canceled("canceled")]
+    #[case::expired("expired")]
+    fn external_close_requires_a_fill_gap_on_the_current_order(#[case] status: &str) {
+        let (mut state, emitter, mut rx) = execution_rig();
+        let mut close = update(status, status, "manual", "manual-client");
+        state.handle(&close, &emitter).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::Order(r)) if r.filled_qty.is_zero()
+        ));
+        assert!(state.deferred_external_closes.is_empty());
+
+        close.order.id = "previous".into();
+        close.order.replaced_by = Some("current".into());
+        close.order.filled_qty = Decimal::new(5, 1);
+        state.handle(&close, &emitter).unwrap();
+        assert!(state.deferred_external_closes.is_empty());
+    }
+
+    #[rstest]
+    fn failed_external_close_delivery_keeps_the_execution_replayable() {
+        let (mut state, mut emitter, rx) = execution_rig();
+        let mut close = update("expired", "expired", "manual", "manual-client");
+        close.order.filled_qty = Decimal::new(5, 1);
+        state.handle(&close, &emitter).unwrap();
+        drop(rx);
+
+        let mut partial = update(
+            "partial_fill",
+            "partially_filled",
+            "manual",
+            "manual-client",
+        );
+        partial.order.filled_qty = close.order.filled_qty;
+        partial.qty = Some(close.order.filled_qty);
+        assert!(state.handle(&partial, &emitter).is_err());
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        emitter.set_sender(tx);
+        state.handle(&partial, &emitter).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(r, fills))
+                if r.order_status == OrderStatus::Expired
+                    && fills.len() == 1 && fills[0].last_qty == Quantity::from("0.5")
+        ));
+        assert!(state.deferred_external_closes.is_empty());
+    }
+
+    #[rstest]
+    fn unregistered_closes_are_bounded_and_cleared_on_restore() {
+        let (mut state, emitter, mut rx) = execution_rig();
+        for index in 0..=MAX_DEFERRED_EXTERNAL_CLOSES {
+            let venue = format!("external-{index}");
+            let mut close = update("expired", "expired", &venue, &venue);
+            close.order.filled_qty = Decimal::new(5, 1);
+            state.handle(&close, &emitter).unwrap();
+            state.handle(&close, &emitter).unwrap();
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ExecutionEvent::Report(ExecutionReport::Order(r)) if r.venue_order_id.as_str() == venue
+            ));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            state.deferred_external_closes.len(),
+            MAX_DEFERRED_EXTERNAL_CLOSES
+        );
+        assert!(
+            !state
+                .deferred_external_closes
+                .contains_key(&"external-0".into())
+        );
+        assert!(
+            state
+                .deferred_external_closes
+                .contains_key(&"external-1".into())
+        );
+        state.restore(std::iter::empty());
+        assert!(state.deferred_external_closes.is_empty());
+    }
+
+    #[rstest]
+    fn external_close_waits_for_queued_fills_before_querying_the_remainder() {
+        use nautilus_model::{
+            instruments::stubs::equity_aapl, orders::stubs::OrderFilledTestBuilder,
+        };
+
+        let (mut state, emitter, mut rx) = execution_rig();
+        let venue = VenueOrderId::from("manual");
+        let client = ClientOrderId::from("manual-client");
+        let mut close = update("expired", "expired", venue.as_str(), client.as_str());
+        close.order.filled_qty = Decimal::new(5, 1);
+        state.handle(&close, &emitter).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::Order(_))
+        ));
+        let mut partial = update(
+            "partial_fill",
+            "partially_filled",
+            venue.as_str(),
+            client.as_str(),
+        );
+        partial.qty = Some(Decimal::new(25, 2));
+        partial.order.filled_qty = partial.qty.unwrap();
+        state.handle(&partial, &emitter).unwrap();
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills)) =
+            rx.try_recv().unwrap()
+        else {
+            panic!("Expected a queued external execution");
+        };
+        state.bind_venue_id(venue, client);
+        assert!(state.take_registered_closes().is_empty());
+
+        let mut instrument = equity_aapl();
+        instrument.id = "SPY.ALPACA".into();
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id)
+            .client_order_id(client)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(1))
+            .price(Price::from("500.00"))
+            .build();
+        let accepted = TestOrderEventStubs::accepted(&order, emitter.account_id(), venue);
+        order.apply(accepted.clone()).unwrap();
+        state.observe_reconciled_order(&order, &accepted);
+        assert!(state.take_registered_closes().is_empty());
+        let fill = OrderFilledTestBuilder::new(&order, &instrument.into())
+            .trade_id(fills[0].trade_id)
+            .last_px(fills[0].last_px)
+            .last_qty(fills[0].last_qty)
+            .build();
+        order.apply(fill.clone()).unwrap();
+        state.observe_reconciled_order(&order, &fill);
+        let mut ready = state.take_registered_closes();
+        assert_eq!(ready.len(), 1);
+        let mut pending = super::super::reconnect_fills::PendingFills::default();
+        assert_eq!(
+            pending
+                .open_gap(&mut state, &emitter, ready.pop().unwrap())
+                .unwrap(),
+            Some(venue)
+        );
+        partial.order.filled_qty = close.order.filled_qty;
+        pending
+            .handle_stream(&mut state, &emitter, &partial)
+            .unwrap();
+        assert!(pending.is_empty());
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(r, fills))
+                if r.order_status == OrderStatus::Expired && fills.len() == 1
+                    && fills[0].last_qty == Quantity::from("0.25")
+        ));
     }
 
     #[test]
