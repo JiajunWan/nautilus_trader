@@ -818,8 +818,19 @@ can read additional pages on accounts with a long order history.
 ### Missing fills during trading
 
 When a periodic check finds more filled quantity than the local order records,
-the live node requests real `FILL` activities for that broker order ID. It applies
-any available fills and defers status changes that depend on missing executions.
+the live node requests real `FILL` activities for the current broker order ID.
+For a confirmed replacement, both bulk and single-order status queries also
+check earlier UUIDs. The client uses the difference between successive cumulative
+quantities to request activities only for predecessors with missing executions.
+Each recovered fill keeps its original broker UUID and trade ID. A delayed
+private-stream copy counts once. Modifications and cancellations still use the
+current UUID.
+
+If a history read fails, the client logs the failure and keeps the available
+reports. The node defers status changes that depend on missing executions.
+Recent order activity can defer the current UUID's fill query to a later check.
+Independent fill report requests keep their order and time filters and publish
+no order events.
 
 The same fill check covers tracked standalone equities, single-leg options and
 bound members of native Bracket, OTO and OCO orders. The client replays early

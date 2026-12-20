@@ -23,6 +23,7 @@ mod account_refresh;
 mod advanced;
 mod combos;
 mod orders;
+mod periodic;
 mod reconciliation;
 mod reconnect_fills;
 mod replacements;
@@ -1057,17 +1058,20 @@ impl ExecutionClient for AlpacaExecutionClient {
             "Alpaca order {} was replaced without a confirmed successor",
             order.id,
         );
+        let collected = self.collect_status_order(order).await?;
+        let order = &collected.order;
         let mut state = self.order_state()?;
         let owner = cmd
             .client_order_id
             .or_else(|| cmd.venue_order_id.and_then(|venue| state.client_for(venue)));
-        if let Some(report) = state.order_report(&order, self.core.account_id, owner, now())? {
-            state.remember_advanced_instructions(&order)?;
-            state.confirm_replacement(&order, &self.emitter, None)?;
-            state.observe_cancel(&order)?;
+        if let Some(report) = state.order_report(order, self.core.account_id, owner, now())? {
+            state.remember_advanced_instructions(order)?;
+            state.confirm_replacement(order, &self.emitter, None)?;
+            state.observe_cancel(order)?;
+            collected.finish(&self.core, &mut state, &self.emitter, &report)?;
             return Ok(Some(report));
         }
-        external_combo_report(&self.core, &state, &order, cmd.instrument_id, now())?
+        external_combo_report(&self.core, &state, order, cmd.instrument_id, now())?
             .with_context(|| {
                 format!(
                     "Cannot confirm Alpaca order {} (status {})",
@@ -1083,21 +1087,19 @@ impl ExecutionClient for AlpacaExecutionClient {
     ) -> Option<ExecutionReportTask<Vec<OrderStatusReport>>> {
         let instrument = cmd.instrument_id;
         // Resolving a pending group can replay execution events.
-        if !self
-            .order_state()
-            .ok()?
-            .pending_group_roots(instrument)
-            .is_empty()
-        {
+        let state = self.order_state().ok()?;
+        if !state.pending_group_roots(instrument).is_empty() {
             return None;
         }
+        let cached = periodic::CachedFills::active(&self.core, &state, instrument);
         let http = self.http.clone();
         let command = cmd.clone();
         let state = Arc::clone(&self.orders);
         let core = self.core.clone();
+        let emitter = self.emitter.clone();
         Some(ExecutionReportTask::new(
-            async move { reports::orders_for_status_reports(&http, &command).await },
-            move |orders| finish_order_reports(&core, &state, orders, instrument),
+            async move { periodic::collect_orders(&http, &command, &cached).await },
+            move |orders| finish_order_reports(&core, &state, &emitter, orders, instrument),
         ))
     }
 
@@ -1121,8 +1123,16 @@ impl ExecutionClient for AlpacaExecutionClient {
                 "Missing Alpaca group parent {root}"
             );
         }
-        let orders = reports::orders_for_status_reports(&self.http, cmd).await?;
-        finish_order_reports(&self.core, &self.orders, orders, cmd.instrument_id)
+        let cached =
+            periodic::CachedFills::active(&self.core, &*self.order_state()?, cmd.instrument_id);
+        let orders = periodic::collect_orders(&self.http, cmd, &cached).await?;
+        finish_order_reports(
+            &self.core,
+            &self.orders,
+            &self.emitter,
+            orders,
+            cmd.instrument_id,
+        )
     }
 
     fn generate_fill_reports_task(
@@ -1292,20 +1302,23 @@ async fn position_reports(
 fn finish_order_reports(
     core: &ExecutionClientCore,
     state: &Mutex<OrderState>,
-    orders: Vec<BrokerOrder>,
+    emitter: &ExecutionEventEmitter,
+    orders: Vec<periodic::CollectedOrder>,
     instrument: Option<InstrumentId>,
 ) -> anyhow::Result<Vec<OrderStatusReport>> {
     let mut state = lock_state(state)?;
     let mut result = Vec::new();
-    for order in orders {
-        let report = match state.order_report(&order, core.account_id, None, now())? {
+    for collected in orders {
+        let order = &collected.order;
+        let report = match state.order_report(order, core.account_id, None, now())? {
             Some(report) => Some(report),
-            None => external_combo_report(core, &state, &order, instrument, now())?,
+            None => external_combo_report(core, &state, order, instrument, now())?,
         };
         if let Some(report) = report
             && instrument.is_none_or(|id| id == report.instrument_id)
         {
-            state.remember_advanced_instructions(&order)?;
+            state.remember_advanced_instructions(order)?;
+            collected.finish(core, &mut state, emitter, &report)?;
             result.push(report);
         }
     }

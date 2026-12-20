@@ -51,7 +51,10 @@ use nautilus_core::UUID4;
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
     enums::{AccountType, AvgPxReconciliation, OmsType, OrderSide, OrderStatus, OrderType},
-    events::OrderEventAny,
+    events::{
+        OrderEventAny,
+        order::spec::{OrderFilledSpec, OrderUpdatedSpec},
+    },
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId,
     },
@@ -592,6 +595,226 @@ fn order_row(id: &str) -> serde_json::Value {
     json!({"id":id, "client_order_id":id, "symbol":"SPY", "asset_class":"us_equity",
         "type":"limit", "side":"buy", "time_in_force":"day", "status":"new", "qty":"1",
         "filled_qty":"0", "limit_price":"600.00", "created_at":"2026-11-27T15:30:00Z"})
+}
+
+fn bind_replacement_chain(client: &AlpacaExecutionClient, cache: &RefCell<Cache>, booked: bool) {
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    let local = ClientOrderId::from("LOCAL");
+    let account = client.account_id();
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument)
+        .client_order_id(local)
+        .side(OrderSide::Buy)
+        .price(Price::from("600"))
+        .quantity(Quantity::from(4))
+        .build();
+    order
+        .apply(TestOrderEventStubs::submitted(&order, account))
+        .unwrap();
+    order
+        .apply(TestOrderEventStubs::accepted(&order, account, "A".into()))
+        .unwrap();
+    if booked {
+        order
+            .apply(OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .instrument_id(instrument)
+                    .client_order_id(local)
+                    .account_id(account)
+                    .venue_order_id("A".into())
+                    .order_type(OrderType::Limit)
+                    .last_qty(Quantity::from(1))
+                    .last_px(Price::from("600"))
+                    .build(),
+            ))
+            .unwrap();
+    }
+    for id in ["B", "C"] {
+        order
+            .apply(OrderEventAny::Updated(
+                OrderUpdatedSpec::builder()
+                    .instrument_id(instrument)
+                    .client_order_id(local)
+                    .account_id(account)
+                    .venue_order_id(id.into())
+                    .quantity(order.quantity())
+                    .price(Price::from("600"))
+                    .build(),
+            ))
+            .unwrap();
+    }
+    let strategy = order.strategy_id();
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(client.client_id()), false)
+        .unwrap();
+    client.register_external_order(local, "C".into(), instrument, strategy, 0.into());
+}
+
+#[rstest]
+#[tokio::test]
+async fn independent_fill_reports_keep_replacement_uuid_and_window(
+    #[values(false, true)] worker: bool,
+) {
+    let (reads, mut requests) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/v2/account/activities/FILL",
+        get(async move |Query(q): Query<HashMap<String, String>>| {
+            reads.send(q["order_id"].clone()).unwrap();
+            let fill = |id: &str, time: &str| {
+                json!({
+                    "id":id, "order_id":id, "symbol":"SPY", "side":"buy", "qty":"1",
+                    "cum_qty":"1", "price":"600", "transaction_time":time,
+                })
+            };
+            Json(vec![
+                fill("A", "2026-11-27T15:30:01Z"),
+                fill("C", "2026-11-27T15:30:01Z"),
+                fill("C", "2026-11-27T15:30:02Z"),
+            ])
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    let (client, cache) = execution_client(origin);
+    bind_replacement_chain(&client, &cache, false);
+    let time = "2026-11-27T15:30:01Z".parse().unwrap();
+    for id in ["C", "A"] {
+        let cmd = GenerateFillReports::new(
+            UUID4::new(),
+            0.into(),
+            Some("SPY.ALPACA".into()),
+            Some(id.into()),
+            Some(time),
+            Some(time),
+            None,
+            None,
+        );
+        let fills = if worker {
+            collect(client.generate_fill_reports_task(&cmd).unwrap()).await
+        } else {
+            client.generate_fill_reports(cmd).await
+        }
+        .unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].venue_order_id, VenueOrderId::from(id));
+        assert_eq!(fills[0].ts_event, time);
+        assert_eq!(requests.try_recv().unwrap(), id);
+        assert!(requests.try_recv().is_err());
+        assert!(events.try_recv().is_err());
+    }
+    server.abort();
+}
+
+#[rstest]
+#[case::only_current([0, 0, 1], false, &[])]
+#[case::booked_predecessor([1, 1, 2], true, &[])]
+#[case::only_missing_middle([1, 2, 3], true, &["B"])]
+#[case::both_predecessors([1, 2, 3], false, &["A", "B"])]
+#[case::complete([1, 1, 1], true, &[])]
+#[tokio::test]
+async fn periodic_reports_read_only_missing_predecessor_fills(
+    #[case] cumulative: [u32; 3],
+    #[case] booked: bool,
+    #[case] expected: &'static [&'static str],
+    #[values(false, true)] worker: bool,
+) {
+    let row = move |id: &str| {
+        let mut row = order_row(id);
+        let (previous, next, qty) = match id {
+            "A" => (None, Some("B"), cumulative[0]),
+            "B" => (Some("A"), Some("C"), cumulative[1]),
+            "C" => (Some("B"), None, cumulative[2]),
+            _ => panic!("Unexpected order lookup {id}"),
+        };
+        row["order_class"] = json!("bracket");
+        row["status"] = json!(if next.is_some() {
+            "replaced"
+        } else {
+            "partially_filled"
+        });
+        row["qty"] = json!("4");
+        row["filled_qty"] = json!(qty.to_string());
+        row["replaces"] = json!(previous);
+        row["replaced_by"] = json!(next);
+        row
+    };
+    let (queries, mut requests) = mpsc::unbounded_channel();
+    let (reads, mut details) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route("/v2/orders", get(async move || Json(vec![row("C")])))
+        .route(
+            "/v2/orders/{id}",
+            get(async move |Path(id): Path<String>| {
+                reads.send(id.clone()).unwrap();
+                Json(row(&id))
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                let id = &q["order_id"];
+                queries.send(id.clone()).unwrap();
+                let fill = json!({"id":id, "order_id":id, "symbol":"SPY", "side":"buy", "qty":"1",
+                "cum_qty":row(id)["filled_qty"], "price":"600",
+                "transaction_time":"2026-11-27T15:30:01Z"});
+                Json(json!([fill]))
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    let (client, cache) = execution_client(origin);
+    bind_replacement_chain(&client, &cache, booked);
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    let cmd = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        0.into(),
+        true,
+        Some(instrument),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    if worker && !expected.is_empty() {
+        // Dropping a completed collection before its deadline check must not consume a trade
+        let task = client.generate_order_status_reports_task(&cmd).unwrap();
+        tokio::spawn(task.collection).await.unwrap();
+        drop(task.finish);
+        assert!(events.try_recv().is_err());
+        let attempts: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+        assert_eq!(attempts, expected);
+    }
+
+    let reports = if worker {
+        collect(client.generate_order_status_reports_task(&cmd).unwrap()).await
+    } else {
+        client.generate_order_status_reports(&cmd).await
+    }
+    .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].venue_order_id, VenueOrderId::from("C"));
+    let actual: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+    assert_eq!(actual, expected);
+    if booked && cumulative[2] == 1 {
+        assert!(details.try_recv().is_err());
+    }
+    for &id in expected {
+        let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = events.try_recv().unwrap() else {
+            panic!("Expected a historical fill");
+        };
+        assert_eq!(fill.venue_order_id, VenueOrderId::from(id));
+        assert_eq!(fill.client_order_id, Some("LOCAL".into()));
+    }
+    assert!(events.try_recv().is_err());
+    server.abort();
 }
 
 fn notional_row(id: &str, status: &str, filled_qty: &str, created_at: &str) -> serde_json::Value {

@@ -564,6 +564,16 @@ pub(super) fn predecessor_quantities<'a>(
     Ok(expected)
 }
 
+pub(super) async fn predecessor_plan(
+    http: &AlpacaHttpClient,
+    order: &BrokerOrder,
+    predecessors: &BTreeMap<String, BrokerOrder>,
+) -> anyhow::Result<(Vec<BrokerOrder>, FillQuantities)> {
+    let history = replacements::read_history(http, order, predecessors).await?;
+    let expected = predecessor_quantities(&history)?;
+    Ok((history, expected))
+}
+
 async fn recovery_plan(
     http: &AlpacaHttpClient,
     order: &BrokerOrder,
@@ -571,13 +581,9 @@ async fn recovery_plan(
     expected: Option<FillQuantities>,
     predecessors: &BTreeMap<String, BrokerOrder>,
 ) -> anyhow::Result<(Vec<BrokerOrder>, FillQuantities)> {
-    let mut history = Vec::new();
-    let mut expected = match expected {
-        Some(expected) => expected,
-        None => {
-            history = replacements::read_history(http, order, predecessors).await?;
-            predecessor_quantities(&history)?
-        }
+    let (history, mut expected) = match expected {
+        Some(expected) => (Vec::new(), expected),
+        None => predecessor_plan(http, order, predecessors).await?,
     };
     set_current_target(report, &mut expected);
     Ok((history, expected))
@@ -597,7 +603,7 @@ fn set_current_target(report: &OrderStatusReport, expected: &mut FillQuantities)
     );
 }
 
-fn publish_fills(
+pub(super) fn publish_fills(
     state: &mut OrderState,
     emitter: &ExecutionEventEmitter,
     fills: Vec<FillReport>,

@@ -1,0 +1,250 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+//! Recovers predecessor executions alongside periodic order status reports.
+
+use std::collections::{BTreeMap, HashMap};
+
+use anyhow::ensure;
+use futures_util::{StreamExt, stream};
+use nautilus_common::{cache::Cache, messages::execution::GenerateOrderStatusReports};
+use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
+use nautilus_model::{
+    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+    orders::Order,
+    reports::{FillReport, OrderStatusReport},
+};
+use rust_decimal::Decimal;
+
+use super::{
+    AlpacaExecutionClient, now, order_fills,
+    reconciliation::MAX_ORDER_LOOKUPS,
+    reconnect_fills::{missing_quantities, predecessor_plan, publish_fills},
+    reports::{self, BrokerOrder},
+    updates::{OrderState, cached_fill_quantities},
+};
+use crate::http::AlpacaHttpClient;
+
+/// Snapshot of one working order before a status request leaves the node thread.
+pub(super) struct CachedFills {
+    account: AccountId,
+    client: ClientOrderId,
+    venue: VenueOrderId,
+    total: Decimal,
+    by_venue: HashMap<VenueOrderId, Decimal>,
+}
+
+impl CachedFills {
+    fn snapshot(
+        cache: &Cache,
+        client: ClientOrderId,
+        venue: VenueOrderId,
+        account: AccountId,
+        instrument: Option<InstrumentId>,
+    ) -> Option<Self> {
+        let order = cache.order_ref(&client)?;
+        if order.is_closed()
+            || order.account_id() != Some(account)
+            || instrument.is_some_and(|id| order.instrument_id() != id)
+        {
+            return None;
+        }
+        let total = order.filled_qty().as_decimal();
+        let by_venue = if total.is_zero() {
+            HashMap::new()
+        } else {
+            cached_fill_quantities(&order)
+        };
+        Some(Self {
+            account,
+            client,
+            venue,
+            total,
+            by_venue,
+        })
+    }
+
+    pub(super) fn active(
+        core: &ExecutionClientCore,
+        state: &OrderState,
+        instrument: Option<InstrumentId>,
+    ) -> HashMap<VenueOrderId, Self> {
+        let cache = core.cache();
+        state
+            .active_orders()
+            .into_iter()
+            .filter_map(|(client, venue)| {
+                let venue = venue?;
+                let known = Self::snapshot(&cache, client, venue, core.account_id, instrument)?;
+                Some((venue, known))
+            })
+            .collect()
+    }
+
+    /// The live node collects the current UUID separately after accepting the status.
+    async fn recover(
+        &self,
+        http: &AlpacaHttpClient,
+        order: &BrokerOrder,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let (_, expected) = predecessor_plan(http, order, &BTreeMap::new()).await?;
+        let missing = missing_quantities(&expected, &self.by_venue);
+        let mut fills = Vec::new();
+        let report = order.to_report(self.account, Some(self.client), now())?;
+        for (venue, gap) in missing {
+            match order_fills(http, &report, venue).await {
+                Ok(rows) => fills.extend(rows),
+                Err(e) => {
+                    log::warn!("Cannot recover Alpaca fills for {venue} (missing {gap}): {e:#}");
+                }
+            }
+        }
+        fills.sort_by_key(|fill| fill.ts_event);
+        Ok(fills)
+    }
+}
+
+pub(super) struct CollectedOrder {
+    pub(super) order: BrokerOrder,
+    // A verified replacement can have no outstanding predecessor fills
+    recovery: Option<(ClientOrderId, Vec<FillReport>)>,
+}
+
+impl CollectedOrder {
+    async fn collect(
+        http: &AlpacaHttpClient,
+        order: BrokerOrder,
+        cached: Option<&CachedFills>,
+    ) -> Self {
+        let mut recovery = None;
+        if let Some(known) = cached
+            && order.filled_qty > known.total
+            && order.supported()
+            && !order.is_notional()
+            && order.supports_fill_recovery(Some(known.venue))
+        {
+            match known.recover(http, &order).await {
+                Ok(fills) => recovery = Some((known.client, fills)),
+                Err(e) => log::warn!(
+                    "Cannot recover Alpaca replacement history for {}: {e:#}",
+                    order.id
+                ),
+            }
+        }
+        Self { order, recovery }
+    }
+
+    /// Rechecks ownership and stream deliveries before enqueueing historical fills.
+    pub(super) fn finish(
+        self,
+        core: &ExecutionClientCore,
+        state: &mut OrderState,
+        emitter: &ExecutionEventEmitter,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<()> {
+        let Some((client, mut fills)) = self.recovery else {
+            return Ok(());
+        };
+        ensure!(
+            report.client_order_id == Some(client),
+            "Alpaca replacement {} changed owner during fill recovery",
+            self.order.id
+        );
+        if state.venue_for(client) != Some(report.venue_order_id) {
+            // The reciprocal replacement link establishes ownership even with a new broker alias
+            state.validate_query_row(
+                &self.order,
+                Some(client),
+                Some(report.instrument_id),
+                false,
+            )?;
+            state.confirm_replacement(&self.order, emitter, None)?;
+            state.observe_cancel(&self.order)?;
+        }
+        if fills.is_empty() {
+            return Ok(());
+        }
+        {
+            let cache = core.cache();
+            let Some(order) = cache.order_ref(&client) else {
+                return Ok(());
+            };
+            ensure!(
+                order.account_id() == Some(core.account_id)
+                    && order.instrument_id() == report.instrument_id
+                    && Some(order.order_side()) == report.order_side,
+                "Alpaca replacement does not match cached order {client}"
+            );
+            let history = order.venue_order_ids();
+            let seen = order.trade_ids();
+            fills.retain(|fill| {
+                let venue = fill.venue_order_id;
+                if !state.is_superseded(venue)
+                    || state.client_for(venue) != Some(client)
+                    || !history.contains(&&venue)
+                {
+                    log::warn!("Ignoring unconfirmed Alpaca predecessor {venue} for {client}");
+                    return false;
+                }
+                !seen.contains(&&fill.trade_id)
+            });
+        }
+        publish_fills(state, emitter, fills)
+    }
+}
+
+impl AlpacaExecutionClient {
+    pub(super) async fn collect_status_order(
+        &self,
+        order: BrokerOrder,
+    ) -> anyhow::Result<CollectedOrder> {
+        let account = self.core.account_id;
+        let known = if order.confirmed_predecessor().is_some() {
+            let state = self.order_state()?;
+            state.broker_order_client_id(&order)?.and_then(|client| {
+                CachedFills::snapshot(
+                    &self.core.cache(),
+                    client,
+                    state.venue_for(client)?,
+                    account,
+                    None,
+                )
+            })
+        } else {
+            None
+        };
+        Ok(CollectedOrder::collect(&self.http, order, known.as_ref()).await)
+    }
+}
+
+pub(super) async fn collect_orders(
+    http: &AlpacaHttpClient,
+    cmd: &GenerateOrderStatusReports,
+    cached: &HashMap<VenueOrderId, CachedFills>,
+) -> anyhow::Result<Vec<CollectedOrder>> {
+    let orders = reports::orders_for_status_reports(http, cmd).await?;
+    Ok(stream::iter(orders)
+        .map(|order| {
+            let known = order.confirmed_predecessor().and_then(|previous| {
+                [order.id.as_str(), previous]
+                    .into_iter()
+                    .find_map(|id| cached.get(&VenueOrderId::new_checked(id).ok()?))
+            });
+            CollectedOrder::collect(http, order, known)
+        })
+        .buffered(MAX_ORDER_LOOKUPS)
+        .collect()
+        .await)
+}
