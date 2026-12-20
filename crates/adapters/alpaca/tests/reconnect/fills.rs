@@ -982,6 +982,141 @@ async fn next_order_event(events: &mut mpsc::UnboundedReceiver<ExecutionEvent>) 
     }
 }
 
+#[rstest]
+#[case::accepted(StatusCode::FORBIDDEN, false)]
+#[case::partial_fill(StatusCode::UNPROCESSABLE_ENTITY, true)]
+#[tokio::test]
+async fn confirmed_bracket_survives_late_submit_rejection(
+    #[case] status: StatusCode,
+    #[case] partial: bool,
+) {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        exercise_late_rejection(status, partial),
+    )
+    .await
+    .expect("The confirmed bracket should remain available for cancellation");
+}
+
+async fn exercise_late_rejection(status: StatusCode, partial: bool) {
+    use nautilus_common::messages::execution::CancelOrder;
+
+    let mut root = bracket_row("ROOT-UUID", "ROOT", "limit", "buy", false);
+    root["qty"] = json!("2");
+    root["limit_price"] = json!("100");
+    if partial {
+        root["status"] = json!("partially_filled");
+        root["filled_qty"] = json!("1");
+    }
+    let profit = bracket_row("EXIT-UUID", "BROKER-PROFIT", "limit", "sell", false);
+    let stop = bracket_row("STOP-UUID", "BROKER-STOP", "stop", "sell", false);
+    let mut nested = root.clone();
+    nested["legs"] = json!([stop, profit]);
+    let (posts, mut submitted) = mpsc::unbounded_channel();
+    let (deletes, mut deleted) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v2/account",
+            get(|| async { Json(json!({"currency":"USD","cash":"10000"})) }),
+        )
+        .route("/v2/positions", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/orders",
+            get(|| async { Json(json!([])) }).post(async move || {
+                let (reply, wait) = oneshot::channel();
+                posts.send(reply).unwrap();
+                wait.await.unwrap();
+                (status, Json(json!({"message":"late rejection"})))
+            }),
+        )
+        .route(
+            "/v2/orders/{id}",
+            get(async move |Path(id): Path<String>| {
+                assert_eq!(id, "ROOT-UUID");
+                Json(nested.clone())
+            })
+            .delete(async move |Path(id): Path<String>| {
+                deletes.send(id).unwrap();
+                StatusCode::NO_CONTENT
+            }),
+        );
+    let mut instrument = equity_aapl();
+    instrument.id = "SPY.ALPACA".into();
+    let trader = TraderId::from("TEST-001");
+    let orders = bracket_orders(trader, instrument.id, 2);
+    let root_id = orders[0].client_order_id();
+    let strategy = orders[0].strategy_id();
+    let harness = ExecutionHarness::new(
+        trader,
+        "ALPACA".into(),
+        "ALPACA-001".into(),
+        instrument.into(),
+    );
+    let (mut client, mut socket, mut events, server) =
+        connect(app, harness.cache().clone(), CancellationToken::new()).await;
+    submit_bracket(&client, harness.cache(), orders);
+    let release = submitted.recv().await.unwrap();
+    let frame = |event, row: &Value| {
+        Message::text(
+            json!({"stream":"trade_updates","data":{
+                "event":event,"order":row,"timestamp":TS,"qty":"1","price":"100"
+            }})
+            .to_string(),
+        )
+    };
+    socket.send(frame("new", &profit)).await.unwrap();
+    socket
+        .send(frame(if partial { "partial_fill" } else { "new" }, &root))
+        .await
+        .unwrap();
+
+    for _ in 0..(4 + usize::from(partial)) {
+        let ExecutionEvent::Order(event) = next_order_event(&mut events).await else {
+            panic!("Expected a tracked bracket event");
+        };
+        harness.exec_engine().borrow_mut().process(&event);
+    }
+
+    // Only the nested lookup after the POST can release the deferred child
+    release.send(()).unwrap();
+    assert!(matches!(
+        next_order_event(&mut events).await,
+        ExecutionEvent::Order(OrderEventAny::Accepted(event))
+            if event.client_order_id.as_str() == "PROFIT" && event.venue_order_id.as_str() == "EXIT-UUID"
+    ));
+    {
+        let cache = harness.cache().borrow();
+        let order = cache.order(&root_id).unwrap();
+        assert_eq!(order.venue_order_id(), Some("ROOT-UUID".into()));
+        assert_eq!(order.filled_qty(), Quantity::from(i64::from(partial)));
+        assert_eq!(
+            order.status(),
+            if partial {
+                OrderStatus::PartiallyFilled
+            } else {
+                OrderStatus::Accepted
+            }
+        );
+    }
+    client
+        .cancel_order(CancelOrder::new(
+            trader,
+            Some(client.client_id()),
+            strategy,
+            harness.instrument_id(),
+            root_id,
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        ))
+        .unwrap();
+    assert_eq!(deleted.recv().await.unwrap(), "ROOT-UUID");
+    client.disconnect().await.unwrap();
+    server.abort();
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredExit {
     RestFill,

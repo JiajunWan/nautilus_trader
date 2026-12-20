@@ -111,6 +111,13 @@ If REST and the private stream both confirm a rejected submission, the first
 confirmation determines the reason. The adapter emits one rejection per order.
 When the stream confirms first, the adapter uses its standard stream message.
 
+If the private stream or reconciliation has already confirmed acceptance or a
+fill, a late rejection of the original POST is logged and leaves the order
+unchanged. For a Bracket, OTO, or OCO submitted in one POST, confirmation of
+one member preserves the group while the client identifies the other members.
+Subsequent order rejections from the private stream and rejections of modify
+or cancel commands still follow their normal event paths.
+
 ## Market data
 
 ### Equity feeds
@@ -514,9 +521,7 @@ replacement pending until an attributable response or order update resolves it.
 
 Single-order queries verify the returned broker UUID and instrument before attributing
 the report to a local order. Each replacement hop must identify its predecessor and
-successor and preserve the instrument and side. A known broker UUID retains its local
-owner if Alpaca echoes a different client order ID. Conflicting identity evidence
-returns a query error so reconciliation can defer the decision.
+successor and preserve the instrument and side.
 
 Single-order queries retain a still-working predecessor report while the
 successor is unconfirmed. If the current UUID and its replacement link do not
@@ -717,6 +722,14 @@ not select its parent. The startup filter leaves instrument discovery during
 connection, private `trade_updates`, and reconnect recovery unchanged.
 
 ### Order replacements and linked orders
+
+The first confirmed Alpaca UUID identifies the local order even if a later
+update echoes a different `client_order_id`. A second UUID with the same
+`client_order_id` needs a verified link to the order. This also applies after
+the order closes. The private stream logs and skips conflicting updates.
+Queries and reconciliation return an error on conflicting ownership.
+New fills on a confirmed UUID after closure retain the local client order ID
+and are delivered once through `FillReport`.
 
 Startup follows confirmed `replaces` and `replaced_by` links for standalone
 equities, single-leg options, and working Bracket and OCO members, even when

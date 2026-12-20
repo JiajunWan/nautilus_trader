@@ -161,7 +161,7 @@ impl OrderState {
         }
     }
 
-    fn submit_venue(&self, id: ClientOrderId) -> Option<VenueOrderId> {
+    pub(super) fn submit_venue(&self, id: ClientOrderId) -> Option<VenueOrderId> {
         self.cancels.submitting.get(&id).copied().flatten()
     }
 
@@ -240,11 +240,11 @@ impl OrderState {
 
     pub(in crate::execution) fn observe_submit_response(
         &mut self,
+        id: ClientOrderId,
         row: &BrokerOrder,
     ) -> anyhow::Result<()> {
-        let Some(id) = self.broker_order_client_id(row)? else {
-            return Ok(());
-        };
+        self.resolve_order(row, Some(id))?;
+        self.remember_advanced_instructions(row)?;
         if row.supported()
             && !self.is_terminal(id)
             && self.venue_for(id).is_none()
@@ -255,9 +255,11 @@ impl OrderState {
             )
             && let Some(bound) = self.cancels.submitting.get_mut(&id)
         {
-            *bound = Some(row.venue_id()?);
+            let venue = row.venue_id()?;
+            self.index.bind(venue, id);
+            *bound = Some(venue);
         }
-        self.observe_cancel(row)
+        self.observe_order_cancel(id, row)
     }
 
     pub(in crate::execution) fn observe_cancel(&mut self, row: &BrokerOrder) -> anyhow::Result<()> {
@@ -331,7 +333,7 @@ impl OrderState {
         self.resolve_cancel(id, Ok(None));
     }
 
-    fn is_terminal(&self, id: ClientOrderId) -> bool {
+    pub(super) fn is_terminal(&self, id: ClientOrderId) -> bool {
         self.terminal.contains_key(&id)
             || self
                 .tracked

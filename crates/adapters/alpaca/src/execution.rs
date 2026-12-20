@@ -259,10 +259,21 @@ impl AlpacaExecutionClient {
         strategy_id: StrategyId,
     ) -> anyhow::Result<()> {
         let mut state = self.order_state()?;
-        state.bind_venue_id(venue_order_id, client_order_id);
         let spread = option_spread::is_spread(instrument_id);
         let cache = self.core.cache();
         let order = cache.try_order_ref(&client_order_id)?;
+
+        // The engine indexes a new external UUID before applying OrderAccepted
+        ensure!(
+            order.instrument_id() == instrument_id
+                && order.strategy_id() == strategy_id
+                && cache.client_order_id(&venue_order_id) == Some(&client_order_id)
+                && state
+                    .client_for(venue_order_id)
+                    .is_none_or(|id| id == client_order_id),
+            "Alpaca recovered order identity mismatch for {client_order_id}"
+        );
+        state.bind_venue_id(venue_order_id, client_order_id);
         let track = if spread {
             !strategy_id.is_external() && !order.is_closed()
         } else {
@@ -271,10 +282,6 @@ impl AlpacaExecutionClient {
         if !track {
             return Ok(());
         }
-        ensure!(
-            order.instrument_id() == instrument_id && order.strategy_id() == strategy_id,
-            "Alpaca recovered order identity mismatch for {client_order_id}"
-        );
         let existing = state
             .working_order(client_order_id, venue_order_id)
             .is_some();
@@ -385,21 +392,15 @@ impl AlpacaExecutionClient {
                                     state.replay_group_updates(&emitter);
                                 })
                             } else if combo {
+                                state.resolve_order(&order, Some(client_ids[0]))?;
                                 state.handle_combo(&order, &emitter, None)?;
                                 state.observe_cancel(&order)
                             } else {
-                                state.remember_advanced_instructions(&order)?;
-                                state.observe_submit_response(&order)
+                                state.observe_submit_response(client_ids[0], &order)
                             }
                         }
                         Err(e) => {
-                            let failure = classify(&e);
-                            if matches!(failure, CommandFailure::VenueRejected(_))
-                                && let Some(root) = group_root
-                            {
-                                state.forget_group(root);
-                            }
-                            state.submit_failed(client_ids.iter().copied(), failure, &emitter);
+                            state.submit_failed(client_ids.iter().copied(), classify(&e), &emitter);
                             Err(e)
                         }
                     }
@@ -435,8 +436,8 @@ impl AlpacaExecutionClient {
                 CommandFailure::not_sent(error.to_string()),
                 &self.emitter,
             );
-            if let Some(root) = group_root {
-                state.forget_group(root);
+
+            if group_root.is_some() {
                 state.replay_group_updates(&self.emitter);
             }
             return Err(error);
@@ -903,6 +904,7 @@ impl ExecutionClient for AlpacaExecutionClient {
             {
                 Ok(replacement) => {
                     let mut state = lock_state(&state)?;
+                    state.resolve_order(&replacement, Some(cmd.client_order_id))?;
                     state.remember_advanced_instructions(&replacement)?;
                     state.confirm_replacement(&replacement, &emitter, None)?;
                     state.observe_cancel(&replacement)
@@ -1884,7 +1886,9 @@ async fn supported_fills(
             *supported
         } else {
             let order = reports::exact_order(http, venue_id).await?;
-            lock_state(state)?.ensure_group_resolved(&order)?;
+            let state = lock_state(state)?;
+            state.ensure_group_resolved(&order)?;
+            state.resolve_order(&order, None)?;
             // A position sweep dispatches each execution in isolation. Import a new
             // notional order with its fills first so no synthetic order is created.
             let supported =

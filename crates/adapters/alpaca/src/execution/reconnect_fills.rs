@@ -218,13 +218,15 @@ impl PendingFills {
         for fill in &mut fills {
             fill.client_order_id = report.client_order_id;
         }
-        if self.query_client.is_some() {
-            state.remember_advanced_instructions(&order)?;
-            state.observe_cancel(&order)?;
-        } else {
+
+        if self.query_client.is_none() {
             state.apply_snapshot(&order, &report)?;
         }
         state.remember_report_acceptance(&report);
+        if self.query_client.is_some() {
+            state.remember_advanced_instructions(&order)?;
+            state.observe_cancel(&order)?;
+        }
         let execution_report = if self.query_client.is_some() && fills.is_empty() {
             ExecutionReport::Order(Box::new(report))
         } else {

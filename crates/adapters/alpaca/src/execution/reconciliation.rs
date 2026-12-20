@@ -1004,7 +1004,7 @@ impl Snapshot {
                 }
                 continue;
             };
-            let id = order.report_client_id(state.broker_order_client_id(order)?)?;
+            let id = order.report_client_id(state.resolve_order(order, None)?)?;
             let fill = activity.order_fill(order, account_id, Some(id), ts_init)?;
             fills.push(fill);
         }

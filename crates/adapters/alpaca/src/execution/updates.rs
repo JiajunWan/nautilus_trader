@@ -142,9 +142,16 @@ pub(super) struct FillEvidence<'a> {
 }
 
 #[derive(Debug, Default)]
-struct ActiveOrders {
+struct OrderIndex {
+    owners: AHashMap<VenueOrderId, ClientOrderId>,
     current: HashMap<ClientOrderId, Option<VenueOrderId>>,
     superseded: HashSet<VenueOrderId>,
+}
+
+impl OrderIndex {
+    fn bind(&mut self, venue: VenueOrderId, client: ClientOrderId) {
+        self.owners.entry(venue).or_insert(client);
+    }
 }
 
 #[derive(Debug)]
@@ -191,6 +198,19 @@ fn can_compact(order: &OrderAny) -> bool {
 }
 
 impl TrackedOrder {
+    fn submission_confirmed(&self) -> bool {
+        self.accepted
+            || !self.fills.is_empty()
+            || matches!(
+                self.status,
+                OrderStatus::Accepted
+                    | OrderStatus::PartiallyFilled
+                    | OrderStatus::Filled
+                    | OrderStatus::Canceled
+                    | OrderStatus::Expired
+            )
+    }
+
     fn remember_fill(&mut self, fill: &FillReport) -> bool {
         self.record_fill(
             fill.trade_id,
@@ -232,9 +252,9 @@ impl TrackedOrder {
         self.status = OrderStatus::Accepted;
     }
 
-    fn set_status(&mut self, status: OrderStatus, active: &mut ActiveOrders) {
+    fn set_status(&mut self, status: OrderStatus, index: &mut OrderIndex) {
         if status.is_closed() {
-            active.current.remove(&self.order.client_order_id());
+            index.current.remove(&self.order.client_order_id());
         }
         self.status = status;
     }
@@ -257,13 +277,16 @@ impl TrackedOrder {
         true
     }
 
-    fn set_venue_id(&mut self, venue_id: VenueOrderId, active: &mut ActiveOrders) {
+    fn set_venue_id(&mut self, venue_id: VenueOrderId, index: &mut OrderIndex) {
+        let client_id = self.order.client_order_id();
+        index.bind(venue_id, client_id);
         if let Some(previous) = self.active_venue_id.replace(venue_id)
             && previous != venue_id
         {
-            active.superseded.insert(previous);
+            index.superseded.insert(previous);
         }
-        if let Some(id) = active.current.get_mut(&self.order.client_order_id()) {
+
+        if let Some(id) = index.current.get_mut(&client_id) {
             *id = Some(venue_id);
         }
     }
@@ -274,9 +297,8 @@ pub(super) struct OrderState {
     pub(super) startup: StartupFills,
     tracked: AHashMap<ClientOrderId, TrackedOrder>,
     terminal: AHashMap<ClientOrderId, TerminalOrder>,
-    active: ActiveOrders,
+    index: OrderIndex,
     combos: HashSet<ClientOrderId>,
-    venue_client_ids: AHashMap<VenueOrderId, ClientOrderId>,
     broker_client_ids: HashMap<String, ClientOrderId>,
     advanced_instructions: HashMap<VenueOrderId, Value>,
     pending_advanced_instructions: HashMap<String, Value>,
@@ -309,7 +331,7 @@ impl OrderState {
                 .filter(|group| {
                     members.iter().any(|order| {
                         order.client_order_id() != group.root.client_order_id()
-                            && self.active.current.get(&order.client_order_id()) == Some(&None)
+                            && self.index.current.get(&order.client_order_id()) == Some(&None)
                     })
                 });
             for order in members.iter().copied().filter(|order| order.is_closed()) {
@@ -374,7 +396,7 @@ impl OrderState {
                 return;
             }
             if !tracked.status.is_closed() {
-                tracked.set_status(order.status(), &mut self.active);
+                tracked.set_status(order.status(), &mut self.index);
             }
             self.compact_terminal(id);
             self.notify_external_close(venue_id);
@@ -387,10 +409,28 @@ impl OrderState {
 
     fn register_cached(&mut self, order: &OrderAny, compact_closed: bool) {
         let client_id = order.client_order_id();
-        self.broker_client_ids
-            .insert(client_id.to_string(), client_id);
         let venue_id = order.venue_order_id();
-        for previous in order.venue_order_ids() {
+        let history = order.venue_order_ids();
+        let different_owner = history.iter().any(|&&venue| {
+            self.client_for(venue)
+                .is_some_and(|owner| owner != client_id)
+        });
+        let unrelated =
+            self.venue_for(client_id)
+                .zip(venue_id)
+                .is_some_and(|(current, incoming)| {
+                    current != incoming
+                        && !self.is_superseded(incoming)
+                        && !history.contains(&&current)
+                });
+
+        if different_owner || unrelated {
+            log::warn!("Ignoring conflicting Alpaca cache binding for {client_id}");
+            return;
+        }
+        self.register_alias(client_id.to_string(), client_id);
+
+        for previous in history {
             if Some(*previous) == venue_id {
                 self.bind_venue_id(*previous, client_id);
             } else {
@@ -399,6 +439,11 @@ impl OrderState {
         }
         let entry = self.tracked.entry(client_id).and_modify(|tracked| {
             tracked.accepted |= order.ts_accepted().is_some();
+            if tracked.active_venue_id.is_none()
+                && let Some(venue) = venue_id
+            {
+                tracked.set_venue_id(venue, &mut self.index);
+            }
         });
         if let Entry::Vacant(entry) = entry {
             if order.is_closed() && compact_closed {
@@ -418,7 +463,7 @@ impl OrderState {
                 fills.extend(terminal.fills);
             }
             if !order.is_closed() {
-                self.active.current.insert(client_id, venue_id);
+                self.index.current.insert(client_id, venue_id);
             }
             if option_spread::is_spread(order.instrument_id()) {
                 self.combos.insert(client_id);
@@ -454,17 +499,20 @@ impl OrderState {
     }
 
     pub(super) fn bind_venue_id(&mut self, venue_id: VenueOrderId, client_id: ClientOrderId) {
-        self.venue_client_ids.insert(venue_id, client_id);
+        self.index.bind(venue_id, client_id);
+        if let Some(terminal) = self.terminal.get_mut(&client_id) {
+            terminal.venue_id.get_or_insert(venue_id);
+        }
     }
 
     pub(super) fn bind_predecessor(&mut self, venue: VenueOrderId, client: ClientOrderId) {
         self.deferred_external_closes.remove(&venue);
-        self.active.superseded.insert(venue);
-        self.bind_venue_id(venue, client);
+        self.index.superseded.insert(venue);
+        self.index.bind(venue, client);
     }
 
     pub(super) fn register_alias(&mut self, broker_id: String, client_id: ClientOrderId) {
-        self.broker_client_ids.insert(broker_id, client_id);
+        self.broker_client_ids.entry(broker_id).or_insert(client_id);
     }
 
     pub(super) fn stage_advanced_instructions(
@@ -487,16 +535,33 @@ impl OrderState {
 
     pub(super) fn submit_failed(
         &mut self,
-        client_ids: impl IntoIterator<Item = ClientOrderId>,
+        client_ids: impl IntoIterator<Item = ClientOrderId> + Clone,
         failure: CommandFailure,
         emitter: &ExecutionEventEmitter,
     ) {
         let reason = match failure {
-            CommandFailure::NotSent(reason) | CommandFailure::VenueRejected(reason) => reason,
             CommandFailure::Ambiguous(_) => return,
+            CommandFailure::NotSent(reason) => reason,
+            CommandFailure::VenueRejected(reason) => {
+                // A native order list has one POST, so check all members before closing any
+                if let Some(id) = client_ids.clone().into_iter().find(|id| {
+                    self.tracked
+                        .get(id)
+                        .is_some_and(TrackedOrder::submission_confirmed)
+                }) {
+                    log::warn!(
+                        "Ignoring late Alpaca submit rejection for confirmed order {id}: {reason}"
+                    );
+                    return;
+                }
+                reason
+            }
         };
         let ts_event = super::now();
         for id in client_ids {
+            if let Some(list) = self.tracked.get(&id).and_then(|t| t.order.order_list_id()) {
+                self.pending_groups.remove(&list);
+            }
             self.forget_advanced_request(id.as_str());
             self.reject_order(id, &reason, emitter, ts_event);
         }
@@ -512,7 +577,7 @@ impl OrderState {
         if let Some(tracked) = self.tracked.get_mut(&client_id)
             && !tracked.status.is_closed()
         {
-            tracked.set_status(OrderStatus::Rejected, &mut self.active);
+            tracked.set_status(OrderStatus::Rejected, &mut self.index);
             emitter.emit_order_rejected(&tracked.order, reason, ts_event, false);
             self.compact_terminal(client_id);
             self.resolve_terminal_cancel(client_id);
@@ -527,16 +592,24 @@ impl OrderState {
         &mut self,
         order: &BrokerOrder,
     ) -> anyhow::Result<()> {
-        let staged = self
-            .pending_advanced_instructions
-            .remove(&order.client_order_id);
+        let venue = order.venue_id()?;
+        let alias = &order.client_order_id;
+        let staged = if self.pending_advanced_instructions.is_empty()
+            || self
+                .client_for(venue)
+                .zip(self.broker_client_ids.get(alias))
+                .is_some_and(|(owner, echo)| owner != *echo)
+        {
+            None
+        } else {
+            self.pending_advanced_instructions.remove(alias)
+        };
         let reported = order
             .advanced_instructions
             .as_ref()
             .filter(|instructions| instructions["algorithm"].is_string());
         if let Some(instructions) = reported.cloned().or(staged) {
-            self.advanced_instructions
-                .insert(order.venue_id()?, instructions);
+            self.advanced_instructions.insert(venue, instructions);
         } else if let Some(replaces) = &order.replaces
             && let Some(original) = self
                 .advanced_instructions
@@ -544,9 +617,7 @@ impl OrderState {
                 .cloned()
         {
             // The broker can omit preserved instructions on a replacement
-            self.advanced_instructions
-                .entry(order.venue_id()?)
-                .or_insert(original);
+            self.advanced_instructions.entry(venue).or_insert(original);
         }
         Ok(())
     }
@@ -590,23 +661,64 @@ impl OrderState {
     }
 
     pub(super) fn client_for(&self, venue_id: VenueOrderId) -> Option<ClientOrderId> {
-        self.venue_client_ids.get(&venue_id).copied()
+        self.index.owners.get(&venue_id).copied()
     }
 
     pub(super) fn broker_order_client_id(
         &self,
         order: &BrokerOrder,
     ) -> anyhow::Result<Option<ClientOrderId>> {
-        let current_venue_id = order.venue_id()?;
-        let original_venue_id = order
+        let venue = order.venue_id()?;
+        let owner = self
+            .client_for(venue)
+            .or_else(|| self.broker_client_ids.get(&order.client_order_id).copied());
+        let previous = order
             .replaces
             .as_deref()
             .map(VenueOrderId::new_checked)
-            .transpose()?;
-        Ok(self
-            .client_for(current_venue_id)
-            .or_else(|| self.broker_client_ids.get(&order.client_order_id).copied())
-            .or_else(|| original_venue_id.and_then(|id| self.client_for(id))))
+            .transpose()?
+            .and_then(|id| self.client_for(id));
+        ensure!(
+            previous
+                .zip(owner)
+                .is_none_or(|(prior, current)| prior == current),
+            "Alpaca order {venue} names a predecessor belonging to another order"
+        );
+        Ok(owner.or(previous))
+    }
+
+    // A client ID can identify a candidate while a replacement chain is being assembled.
+    // Only a linked successor can take over an established order.
+    pub(super) fn resolve_order(
+        &self,
+        row: &BrokerOrder,
+        expected: Option<ClientOrderId>,
+    ) -> anyhow::Result<Option<ClientOrderId>> {
+        let owner = self.broker_order_client_id(row)?;
+        let Some(id) = expected.or(owner) else {
+            return Ok(None);
+        };
+        let venue = row.venue_id()?;
+        ensure!(
+            owner.map_or_else(|| row.client_order_id == id.as_str(), |client| client == id),
+            "Alpaca order {venue} does not match client order {id}"
+        );
+
+        if !self.is_superseded(venue)
+            && let Some(active) = self.venue_for(id).or_else(|| self.submit_venue(id))
+            && active != venue
+        {
+            // A registered PATCH alias can identify a successor across a missing hop
+            let alias = row.client_order_id != id.as_str()
+                && self.broker_client_ids.get(&row.client_order_id) == Some(&id);
+            ensure!(
+                !self.is_terminal(id)
+                    && (row.replaces.as_deref() == Some(active.as_str())
+                        || (alias && row.confirmed_predecessor().is_some())),
+                "Alpaca order {venue} has no confirmed link to order {active} for {id}"
+            );
+        }
+        Ok(Some(id))
     }
 
     pub(super) fn validate_query_row(
@@ -622,42 +734,31 @@ impl OrderState {
             "Alpaca notional order {venue} has unknown share quantity (status {})",
             row.status,
         );
-        let bound = self.client_for(venue);
-        let owner = bound.or_else(|| self.broker_client_ids.get(&row.client_order_id).copied());
-        if let Some(id) = client_id {
-            let matches = match owner {
-                Some(owner) => owner == id,
-                None => !require_owner || row.client_order_id == id.as_str(),
-            };
+        let target = if require_owner {
+            let target = self.resolve_order(row, client_id)?;
+
+            if self.client_for(venue).is_none()
+                && let Some(active) = target.and_then(|id| self.venue_for(id))
+            {
+                ensure!(
+                    row.replaces.as_deref() == Some(active.as_str())
+                        && self.broker_client_ids.contains_key(&row.client_order_id),
+                    "Alpaca order {venue} has no confirmed link to active order {active}"
+                );
+            }
+            target
+        } else {
+            // A replacement chain establishes the owner across all its rows
+            let owner = self.broker_order_client_id(row)?;
             ensure!(
-                matches,
-                "Alpaca order {venue} does not match client order {id}"
+                owner
+                    .zip(client_id)
+                    .is_none_or(|(known, requested)| known == requested),
+                "Alpaca order {venue} does not match client order {client_id:?}"
             );
-        }
-        let previous = row
-            .replaces
-            .as_deref()
-            .map(VenueOrderId::new_checked)
-            .transpose()?;
-        let previous_owner = previous.and_then(|id| self.client_for(id));
-        let target = client_id.or(owner);
-        ensure!(
-            previous_owner
-                .zip(target)
-                .is_none_or(|(prior, current)| prior == current),
-            "Alpaca order {venue} names a predecessor belonging to another order"
-        );
-        if require_owner
-            && bound.is_none()
-            && let Some(active) = target.or(previous_owner).and_then(|id| self.venue_for(id))
-        {
-            ensure!(
-                previous == Some(active) && target.is_some(),
-                "Alpaca order {venue} has no confirmed link to active order {active}"
-            );
-        }
+            owner.or(client_id)
+        };
         let tracked = target
-            .or(previous_owner)
             .and_then(|id| self.tracked.get(&id))
             .map(|tracked| &tracked.order);
         if let Some(expected) = instrument.or_else(|| tracked.map(Order::instrument_id)) {
@@ -730,8 +831,7 @@ impl OrderState {
                 && report.order_side == Some(tracked.order.order_side()),
             "Alpaca replacement {venue_id} does not match order {client_id}",
         );
-        tracked.set_venue_id(venue_id, &mut self.active);
-        self.venue_client_ids.insert(venue_id, client_id);
+        tracked.set_venue_id(venue_id, &mut self.index);
         emitter.emit_order_updated(
             &tracked.order,
             venue_id,
@@ -749,7 +849,7 @@ impl OrderState {
             return Ok(None);
         }
         Ok(self
-            .broker_order_client_id(order)?
+            .resolve_order(order, None)?
             .and_then(|id| self.tracked.get(&id))
             .map(|tracked| &tracked.order)
             .filter(|order| option_spread::is_spread(order.instrument_id())))
@@ -785,7 +885,7 @@ impl OrderState {
     }
 
     pub(super) fn is_superseded(&self, venue_id: VenueOrderId) -> bool {
-        self.active.superseded.contains(&venue_id)
+        self.index.superseded.contains(&venue_id)
     }
 
     pub(super) fn order_report(
@@ -801,7 +901,7 @@ impl OrderState {
             order.warn_unknown_quantity();
             return Ok(None);
         }
-        let client_id = client_id.or(self.broker_order_client_id(order)?);
+        let client_id = self.resolve_order(order, client_id)?;
         if order.replaces.is_some()
             && order.confirmed_predecessor().is_none()
             && let Some(active) = client_id.and_then(|id| self.venue_for(id))
@@ -844,14 +944,12 @@ impl OrderState {
         }
         if tracked.active_venue_id.is_some_and(|id| id != venue_id) {
             // Ignore stale or unconfirmed snapshots. A known predecessor's fill still counts.
-            if status != OrderStatus::Filled
-                || self.venue_client_ids.get(&venue_id) != Some(&client_id)
+            if status != OrderStatus::Filled || self.index.owners.get(&venue_id) != Some(&client_id)
             {
                 return Ok(());
             }
         } else {
-            self.venue_client_ids.insert(venue_id, client_id);
-            tracked.set_venue_id(venue_id, &mut self.active);
+            tracked.set_venue_id(venue_id, &mut self.index);
         }
         let filled = if status == OrderStatus::Filled {
             let ts_init = get_atomic_clock_realtime().get_time_ns();
@@ -903,15 +1001,15 @@ impl OrderState {
                     LiquiditySide::NoLiquiditySide,
                     parent.ts_event,
                 );
-                tracked.set_status(OrderStatus::Filled, &mut self.active);
+                tracked.set_status(OrderStatus::Filled, &mut self.index);
             }
             OrderStatus::Canceled => {
                 emitter.emit_order_canceled(order, Some(venue_id), ts_event);
-                tracked.set_status(status, &mut self.active);
+                tracked.set_status(status, &mut self.index);
             }
             OrderStatus::Expired => {
                 emitter.emit_order_expired(order, Some(venue_id), ts_event);
-                tracked.set_status(status, &mut self.active);
+                tracked.set_status(status, &mut self.index);
             }
             OrderStatus::Rejected => {
                 self.reject_order(
@@ -931,7 +1029,7 @@ impl OrderState {
     }
 
     pub(super) fn active_orders(&self) -> Vec<(ClientOrderId, Option<VenueOrderId>)> {
-        self.active
+        self.index
             .current
             .iter()
             .map(|(&client_id, &venue_id)| (client_id, venue_id))
@@ -943,23 +1041,28 @@ impl OrderState {
         order: &BrokerOrder,
         report: &OrderStatusReport,
     ) -> anyhow::Result<()> {
+        if self.is_superseded(report.venue_order_id) {
+            return Ok(());
+        }
+        self.resolve_order(order, report.client_order_id)?;
         self.remember_advanced_instructions(order)?;
         if let Some(client_id) = report.client_order_id {
-            self.bind_venue_id(report.venue_order_id, client_id);
             if let Some(tracked) = self.tracked.get_mut(&client_id)
                 && tracked.accepts_snapshot(order, report)
             {
-                if let Some(previous) = order.confirmed_predecessor() {
-                    let previous = VenueOrderId::new_checked(previous)?;
-                    self.active.superseded.insert(previous);
-                    self.venue_client_ids.insert(previous, client_id);
-                }
-                tracked.set_venue_id(report.venue_order_id, &mut self.active);
+                tracked.set_venue_id(report.venue_order_id, &mut self.index);
                 tracked.last_update = report.ts_last;
-                tracked.set_status(report.order_status, &mut self.active);
+                tracked.set_status(report.order_status, &mut self.index);
+
+                if let Some(previous) = order.confirmed_predecessor() {
+                    self.bind_predecessor(VenueOrderId::new_checked(previous)?, client_id);
+                }
+
                 if report.order_status.is_closed() {
                     self.compact_terminal(client_id);
                 }
+            } else {
+                self.bind_venue_id(report.venue_order_id, client_id);
             }
         }
         self.observe_cancel(order)
@@ -974,6 +1077,10 @@ impl OrderState {
             .client_order_id
             .and_then(|id| self.tracked.get_mut(&id))
         {
+            // A single-order query can establish ownership before the private stream
+            if tracked.active_venue_id.is_none() {
+                tracked.set_venue_id(report.venue_order_id, &mut self.index);
+            }
             tracked.accepted = true;
         }
     }
@@ -1046,16 +1153,6 @@ impl OrderState {
         self.pending_groups.get(&list).map(|(root, _)| *root)
     }
 
-    pub(super) fn forget_group(&mut self, root: ClientOrderId) {
-        if let Some(list) = self
-            .tracked
-            .get(&root)
-            .and_then(|tracked| tracked.order.order_list_id())
-        {
-            self.pending_groups.remove(&list);
-        }
-    }
-
     fn possible_group_child(&self, order: &BrokerOrder) -> bool {
         self.pending_groups.values().any(|(root, class)| {
             order.order_class.as_deref() == Some(*class)
@@ -1102,7 +1199,7 @@ impl OrderState {
                     && update
                         .order
                         .venue_id()
-                        .is_ok_and(|id| self.venue_client_ids.contains_key(&id))
+                        .is_ok_and(|id| self.index.owners.contains_key(&id))
             })
             .map(|update| update.order)
             .collect()
@@ -1270,10 +1367,9 @@ impl OrderState {
             );
         }
         for (broker, id, venue) in bindings {
-            self.bind_venue_id(venue, id);
             self.register_alias(broker.client_order_id.clone(), id);
             if let Some(tracked) = self.tracked.get_mut(&id) {
-                tracked.set_venue_id(venue, &mut self.active);
+                tracked.set_venue_id(venue, &mut self.index);
             }
             self.observe_order_cancel(id, broker)?;
         }
@@ -1297,7 +1393,7 @@ impl OrderState {
         };
         if replacement_rejected {
             let alias = &update.order.client_order_id;
-            if let Some(id) = self.broker_client_ids.get(alias).copied() {
+            if let Some(id) = self.broker_order_client_id(&update.order)? {
                 self.reject_replacement(
                     id,
                     alias,
@@ -1345,8 +1441,7 @@ impl OrderState {
             return Ok(false);
         }
 
-        self.remember_advanced_instructions(&update.order)?;
-        let client_id = self.broker_order_client_id(&update.order)?;
+        let client_id = self.resolve_order(&update.order, None)?;
         if client_id.is_none() && self.possible_group_child(&update.order) {
             // An exact nested lookup is required before attributing a broker-generated ID
             if self.deferred_group_updates.len() < MAX_DEFERRED_GROUP_UPDATES {
@@ -1360,6 +1455,7 @@ impl OrderState {
         let venue_id = update.order.venue_id()?;
         let ts_event = update.ts_event()?;
         self.confirm_replacement(&update.order, emitter, Some(ts_event))?;
+        self.remember_advanced_instructions(&update.order)?;
 
         // Registration may have finished before the stream drains its notification
         if let Some(close) = self.deferred_external_closes.get(&venue_id) {
@@ -1381,12 +1477,15 @@ impl OrderState {
             if let Some(id) = client_id
                 && let Some(terminal) = self.terminal.get_mut(&id)
             {
-                self.venue_client_ids.insert(venue_id, id);
                 if update.is_fill() {
                     let fill = update.fill(emitter, Some(id), ts_event)?;
                     if terminal.fills.insert(fill.trade_id) {
                         emitter.send_fill_report(fill);
                     }
+                }
+
+                if terminal.venue_id.is_none() {
+                    self.bind_venue_id(venue_id, id);
                 }
                 return Ok(false);
             }
@@ -1433,13 +1532,16 @@ impl OrderState {
             return Ok(false);
         };
 
-        self.venue_client_ids.insert(venue_id, client_id);
         let fill = if update.is_fill() {
             Some(update.fill(emitter, Some(client_id), ts_event)?)
         } else {
             None
         };
         if tracked.status.is_closed() {
+            if tracked.active_venue_id.is_none() {
+                tracked.set_venue_id(venue_id, &mut self.index);
+            }
+
             if let Some(fill) = fill
                 && tracked.fills.insert(fill.trade_id)
             {
@@ -1453,7 +1555,7 @@ impl OrderState {
             .is_some_and(|active| active != venue_id)
         {
             if let Some(fill) = fill
-                && self.active.superseded.contains(&venue_id)
+                && self.index.superseded.contains(&venue_id)
                 && tracked.remember_fill(&fill)
             {
                 self.startup.record(&update.order, &fill);
@@ -1481,8 +1583,16 @@ impl OrderState {
             } else {
                 ts_event
             };
+            tracked.set_venue_id(venue_id, &mut self.index);
             tracked.accept(venue_id, ts_accepted, emitter);
-            tracked.set_venue_id(venue_id, &mut self.active);
+        } else if tracked.active_venue_id.is_none()
+            && (update.event == "rejected" || update.is_cancel_or_expiry())
+        {
+            // A rejection or an inactive group exit can close before acceptance
+            tracked.set_venue_id(venue_id, &mut self.index);
+        } else if update.event == "pending_new" {
+            // Keep the UUID for later echoes while the cancel still awaits confirmation
+            self.index.bind(venue_id, client_id);
         }
 
         if let Some(fill) = fill
@@ -1505,7 +1615,7 @@ impl OrderState {
                     ts_event,
                 );
             }
-            tracked.set_status(OrderStatus::PartiallyFilled, &mut self.active);
+            tracked.set_status(OrderStatus::PartiallyFilled, &mut self.index);
         }
         if (update.event == "fill" || update.is_cancel_or_expiry())
             && tracked.filled_qty < update.order.filled_qty
@@ -1520,14 +1630,14 @@ impl OrderState {
             }
         }
         match update.event.as_str() {
-            "fill" => tracked.set_status(OrderStatus::Filled, &mut self.active),
+            "fill" => tracked.set_status(OrderStatus::Filled, &mut self.index),
             "canceled" if update.order.replaced_by.is_none() => {
                 emitter.emit_order_canceled(&tracked.order, Some(venue_id), ts_event);
-                tracked.set_status(OrderStatus::Canceled, &mut self.active);
+                tracked.set_status(OrderStatus::Canceled, &mut self.index);
             }
             "expired" => {
                 emitter.emit_order_expired(&tracked.order, Some(venue_id), ts_event);
-                tracked.set_status(OrderStatus::Expired, &mut self.active);
+                tracked.set_status(OrderStatus::Expired, &mut self.index);
             }
             "rejected" => {
                 self.reject_order(
@@ -2000,6 +2110,126 @@ mod tests {
     }
 
     #[rstest]
+    #[case::working("new", "new")]
+    #[case::filled("fill", "filled")]
+    #[case::rejected("rejected", "rejected")]
+    fn unrelated_uuid_cannot_claim_an_existing_client_id(
+        #[case] event: &str,
+        #[case] status: &str,
+    ) {
+        let (mut state, emitter, mut rx) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        let original = update(event, status, "original", id.as_str());
+        state.handle(&original, &emitter).unwrap();
+
+        while rx.try_recv().is_ok() {}
+
+        let mut other = update("fill", "filled", "other", id.as_str());
+        let venue = other.order.venue_id().unwrap();
+        other.order.advanced_instructions = Some(serde_json::json!({"algorithm":"VWAP"}));
+        assert!(state.handle(&other, &emitter).is_err());
+        assert!(
+            state
+                .order_report(&other.order, emitter.account_id(), None, 0.into())
+                .is_err()
+        );
+        assert_eq!(state.client_for(venue), None);
+        assert_eq!(state.venue_for(id), Some("original".into()));
+        assert!(state.advanced_instructions(venue).is_none());
+        assert!(rx.try_recv().is_err());
+
+        other.order.client_order_id = "external".into();
+        state.handle(&other, &emitter).unwrap();
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) =
+            rx.try_recv().unwrap()
+        else {
+            panic!("Expected an external order with its fill");
+        };
+        assert_eq!(report.client_order_id, Some("external".into()));
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].client_order_id, report.client_order_id);
+        assert_eq!(fills[0].venue_order_id, venue);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn conflicting_snapshot_does_not_retarget_the_order() {
+        let (mut state, emitter, _) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        let other = update("new", "new", "other", id.as_str()).order;
+        let report = state
+            .order_report(&other, emitter.account_id(), None, 0.into())
+            .unwrap()
+            .unwrap();
+        state
+            .handle(&update("new", "new", "original", id.as_str()), &emitter)
+            .unwrap();
+        assert!(state.apply_snapshot(&other, &report).is_err());
+        assert_eq!(state.venue_for(id), Some("original".into()));
+        assert_eq!(state.client_for(report.venue_order_id), None);
+        assert!(!state.is_superseded("original".into()));
+    }
+
+    #[rstest]
+    fn cache_registration_requires_the_existing_owner_and_history() {
+        let (mut state, emitter, _rx) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        state
+            .handle(&update("new", "new", "original", id.as_str()), &emitter)
+            .unwrap();
+
+        for (client, venue) in [(id, "other"), ("another-client".into(), "original")] {
+            let mut order = OrderTestBuilder::new(OrderType::Market)
+                .instrument_id(instrument_id("SPY").unwrap())
+                .client_order_id(client)
+                .quantity(Quantity::from(1))
+                .build();
+            order
+                .apply(TestOrderEventStubs::submitted(&order, emitter.account_id()))
+                .unwrap();
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    emitter.account_id(),
+                    venue.into(),
+                ))
+                .unwrap();
+            state.register(&order);
+        }
+        assert_eq!(state.active_orders(), vec![(id, Some("original".into()))]);
+        assert_eq!(state.client_for("other".into()), None);
+        assert_eq!(state.client_for("original".into()), Some(id));
+    }
+
+    #[rstest]
+    fn submit_receipt_identifies_the_uuid_without_accepting_the_order() {
+        let (mut state, emitter, mut rx) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        let receipt = update("pending_new", "pending_new", "original", id.as_str());
+        state.begin_submit(id);
+        state.observe_submit_response(id, &receipt.order).unwrap();
+        state.finish_submit(id);
+        assert_eq!(state.active_orders(), vec![(id, None)]);
+        assert!(!state.tracked[&id].submission_confirmed());
+
+        let other = update("new", "new", "other", id.as_str());
+        assert!(state.handle(&other, &emitter).is_err());
+        assert_eq!(state.submit_venue(id), Some("original".into()));
+        assert!(rx.try_recv().is_err());
+
+        state.register_alias("different".into(), "different".into());
+        let staged = serde_json::json!({"algorithm":"VWAP"});
+        state.stage_advanced_instructions("different".into(), staged.clone());
+        let accepted = update("new", "new", "original", "different");
+        state.handle(&accepted, &emitter).unwrap();
+        assert!(matches!(rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(event)) if event.client_order_id == id));
+        assert_eq!(state.venue_for(id), Some("original".into()));
+        assert!(state.advanced_instructions("original".into()).is_none());
+        assert_eq!(state.pending_advanced_instructions["different"], staged);
+    }
+
+    #[rstest]
     #[case("SPY", "us_equity")]
     #[case("SPY261120C00745000", "us_option")]
     fn emits_acceptance_before_early_fill_and_deduplicates_replay(
@@ -2379,6 +2609,128 @@ mod tests {
             if fill.client_order_id == Some(id) && fill.venue_order_id == VenueOrderId::from("venue-a"))
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::accepted("new", "new", OrderStatus::Accepted)]
+    #[case::partial("partial_fill", "partially_filled", OrderStatus::PartiallyFilled)]
+    #[case::filled("fill", "filled", OrderStatus::Filled)]
+    fn late_submit_rejection_preserves_stream_evidence(
+        #[case] event: &str,
+        #[case] status: &str,
+        #[case] expected: OrderStatus,
+    ) {
+        let (mut state, emitter, mut rx) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        let mut notice = update(event, status, "venue", id.as_str());
+        if event == "partial_fill" {
+            notice.qty = Some(Decimal::new(5, 1));
+            notice.order.filled_qty = notice.qty.unwrap();
+        }
+        state.handle(&notice, &emitter).unwrap();
+        state.submit_failed(
+            [id],
+            CommandFailure::venue_rejected("late refusal"),
+            &emitter,
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ));
+
+        if notice.is_fill() {
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ExecutionEvent::Order(OrderEventAny::Filled(_))
+            ));
+        }
+        assert!(rx.try_recv().is_err());
+        if expected.is_closed() {
+            assert!(state.terminal.contains_key(&id));
+        } else {
+            assert_eq!(state.tracked[&id].status, expected);
+            assert_eq!(state.tracked[&id].filled_qty, notice.order.filled_qty);
+            assert_eq!(state.active_orders(), vec![(id, Some("venue".into()))]);
+        }
+    }
+
+    #[rstest]
+    fn late_submit_rejection_keeps_pending_group_members() {
+        let (mut state, emitter, mut rx) = execution_rig();
+        let (profit, stop) = cached_oco_orders();
+        let root = profit.client_order_id();
+        let child = stop.client_order_id();
+        state.restore([&profit, &stop].into_iter());
+        state.submit_failed(
+            [root, child],
+            CommandFailure::venue_rejected("late refusal"),
+            &emitter,
+        );
+        assert_eq!(state.pending_group_root(child), Some(root));
+        assert_eq!(state.tracked[&child].status, OrderStatus::Submitted);
+        assert_eq!(state.tracked[&root].status, OrderStatus::Accepted);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::pending_new("pending_new")]
+    #[case::pending_cancel("pending_cancel")]
+    fn pending_status_alone_does_not_hide_a_submit_rejection(#[case] status: &str) {
+        let (mut state, emitter, mut rx) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        let row = update(status, status, "venue", id.as_str()).order;
+        let report = state
+            .order_report(&row, emitter.account_id(), None, 0.into())
+            .unwrap()
+            .unwrap();
+        state.apply_snapshot(&row, &report).unwrap();
+        state.submit_failed(
+            [id],
+            CommandFailure::venue_rejected("invalid price"),
+            &emitter,
+        );
+        assert!(matches!(rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Rejected(event)) if event.reason == "invalid price"));
+        assert!(state.active_orders().is_empty());
+    }
+
+    #[rstest]
+    fn reconciled_acceptance_suppresses_only_the_initial_post_rejection(
+        #[values(false, true)] query: bool,
+    ) {
+        let (mut state, emitter, mut rx) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        let row = update("new", "new", "venue", id.as_str()).order;
+        if query {
+            let mut pending = super::super::reconnect_fills::PendingFills::query(id);
+            pending
+                .apply(&mut state, &emitter, row, Vec::new())
+                .unwrap();
+            assert!(matches!(rx.try_recv().unwrap(),
+                ExecutionEvent::Report(ExecutionReport::Order(report))
+                    if report.order_status == OrderStatus::Accepted));
+        } else {
+            let report = state
+                .order_report(&row, emitter.account_id(), None, 0.into())
+                .unwrap()
+                .unwrap();
+            state.apply_snapshot(&row, &report).unwrap();
+            state.remember_report_acceptance(&report);
+        }
+        state.submit_failed(
+            [id],
+            CommandFailure::venue_rejected("late refusal"),
+            &emitter,
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(state.venue_for(id), Some("venue".into()));
+        assert!(state.tracked[&id].accepted);
+
+        let rejected = update("rejected", "rejected", "venue", id.as_str());
+        state.handle(&rejected, &emitter).unwrap();
+        assert!(matches!(rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Rejected(event)) if event.client_order_id == id));
+        assert!(state.active_orders().is_empty());
     }
 
     #[rstest]
