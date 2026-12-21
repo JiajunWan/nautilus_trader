@@ -30,6 +30,7 @@ use nautilus_model::{
 };
 use nautilus_network::{
     RECONNECTED,
+    error::SendError,
     websocket::{WebSocketClient, WebSocketConfig},
 };
 use option_wire::OptionMessage;
@@ -495,7 +496,7 @@ impl StockStream {
                 .await
             {
                 Ok(()) => state.pending = Some(request),
-                Err(e) if !self.session.is_current(epoch) => {
+                Err(e) if subscription_interrupted(&e, self.session.is_current(epoch)) => {
                     log::debug!("Alpaca {} subscription interrupted: {e}", self.feed);
                 }
                 Err(e) => return Err(e),
@@ -503,6 +504,15 @@ impl StockStream {
         }
         Ok(())
     }
+}
+
+// The writer can report a failed write before it signals reconnect
+fn subscription_interrupted(error: &anyhow::Error, connection_current: bool) -> bool {
+    !connection_current
+        || matches!(
+            error.downcast_ref::<SendError>(),
+            Some(SendError::ConnectionChanged | SendError::BrokenPipe(_) | SendError::WriteTimeout)
+        )
 }
 
 struct MarketHandshake<'a> {
@@ -960,6 +970,23 @@ mod tests {
             state.handle_response("test", SubscriptionResponse::Confirmed(confirmed));
         }
         assert!(state.next_request().is_none());
+    }
+
+    #[rstest]
+    #[case::connection_changed(SendError::ConnectionChanged.into(), true)]
+    #[case::broken_pipe(SendError::BrokenPipe("connection reset".into()).into(), true)]
+    #[case::write_timeout(SendError::WriteTimeout.into(), true)]
+    #[case::wait_timeout(SendError::Timeout.into(), false)]
+    #[case::buffer_full(SendError::BufferFull.into(), false)]
+    #[case::invalid_input(SendError::InvalidInput("invalid key".into()).into(), false)]
+    #[case::closed(SendError::Closed.into(), false)]
+    #[case::serialization(anyhow::anyhow!("serialization failed"), false)]
+    fn subscription_errors_respect_connection_state(
+        #[case] error: anyhow::Error,
+        #[case] interrupted: bool,
+    ) {
+        assert_eq!(subscription_interrupted(&error, true), interrupted);
+        assert!(subscription_interrupted(&error, false));
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
