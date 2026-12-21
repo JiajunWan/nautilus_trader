@@ -660,6 +660,20 @@ impl OrderState {
             .map(|tracked| &tracked.order)
     }
 
+    /// Returns the active UUID and delivered quantity for a read-only status lookup.
+    pub(super) fn status_target(&self, client: ClientOrderId) -> Option<(VenueOrderId, Decimal)> {
+        let tracked = self.tracked.get(&client)?;
+        let venue = tracked.active_venue_id?;
+        if tracked.status.is_closed()
+            || option_spread::is_spread(tracked.order.instrument_id())
+            || self.pending_group_root(client).is_some()
+            || self.pending_replacement(client).is_some()
+        {
+            return None;
+        }
+        Some((venue, tracked.filled_qty))
+    }
+
     pub(super) fn client_for(&self, venue_id: VenueOrderId) -> Option<ClientOrderId> {
         self.index.owners.get(&venue_id).copied()
     }

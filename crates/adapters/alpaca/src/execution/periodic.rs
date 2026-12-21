@@ -15,11 +15,17 @@
 
 //! Recovers predecessor executions alongside periodic order status reports.
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Mutex,
+};
 
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use futures_util::{StreamExt, stream};
-use nautilus_common::{cache::Cache, messages::execution::GenerateOrderStatusReports};
+use nautilus_common::{
+    cache::Cache,
+    messages::execution::{GenerateOrderStatusReport, GenerateOrderStatusReports},
+};
 use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
 use nautilus_model::{
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
@@ -29,9 +35,10 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use super::{
-    AlpacaExecutionClient, now, order_fills,
+    AlpacaExecutionClient, OrderLookup, external_combo_report, lock_state, now, order_fills,
     reconciliation::MAX_ORDER_LOOKUPS,
-    reconnect_fills::{missing_quantities, predecessor_plan, publish_fills},
+    reconnect_fills::{missing_quantities, predecessor_quantities, publish_fills},
+    replacements::{self, Chain},
     reports::{self, BrokerOrder},
     updates::{OrderState, cached_fill_quantities},
 };
@@ -93,13 +100,33 @@ impl CachedFills {
             .collect()
     }
 
+    fn is_current(&self, cache: &Cache, state: &OrderState, observed: Decimal) -> bool {
+        let Some((venue, filled)) = state.status_target(self.client) else {
+            return false;
+        };
+        let Some(order) = cache.order_ref(&self.client) else {
+            return false;
+        };
+        venue == self.venue
+            && !order.is_closed()
+            && order.account_id() == Some(self.account)
+            && order
+                .venue_order_id()
+                .is_none_or(|id| id == venue || state.is_superseded(id))
+            && filled.max(order.filled_qty().as_decimal()) <= observed
+    }
+
     /// The live node collects the current UUID separately after accepting the status.
     async fn recover(
         &self,
         http: &AlpacaHttpClient,
         order: &BrokerOrder,
+        previous: &[BrokerOrder],
     ) -> anyhow::Result<Vec<FillReport>> {
-        let (_, expected) = predecessor_plan(http, order, &BTreeMap::new()).await?;
+        // A targeted lookup already read every successor of the cached UUID
+        let oldest = previous.first().unwrap_or(order);
+        let history = replacements::read_history(http, oldest, &BTreeMap::new()).await?;
+        let expected = predecessor_quantities(history.iter().chain(previous))?;
         let missing = missing_quantities(&expected, &self.by_venue);
         let mut fills = Vec::new();
         let report = order.to_report(self.account, Some(self.client), now())?;
@@ -113,6 +140,97 @@ impl CachedFills {
         }
         fills.sort_by_key(|fill| fill.ts_event);
         Ok(fills)
+    }
+
+    async fn collect_recovery(
+        &self,
+        http: &AlpacaHttpClient,
+        order: &BrokerOrder,
+        previous: &[BrokerOrder],
+    ) -> Option<(ClientOrderId, Vec<FillReport>)> {
+        // A verified path from a bound group member identifies its successor before binding
+        let bound = if previous.is_empty() {
+            Some(self.venue)
+        } else {
+            order.venue_id().ok()
+        };
+        if order.confirmed_predecessor().is_some()
+            && order.filled_qty > self.total
+            && order.supported()
+            && !order.is_notional()
+            && order.supports_fill_recovery(bound)
+        {
+            match self.recover(http, order, previous).await {
+                Ok(fills) => return Some((self.client, fills)),
+                Err(e) => log::warn!(
+                    "Cannot recover Alpaca replacement history for {}: {e:#}",
+                    order.id
+                ),
+            }
+        }
+        None
+    }
+}
+
+pub(super) struct StatusQuery {
+    lookup: OrderLookup,
+    cached: CachedFills,
+}
+
+impl StatusQuery {
+    pub(super) async fn collect(self, http: &AlpacaHttpClient) -> anyhow::Result<CollectedStatus> {
+        let chain = self.lookup.read(http).await?;
+        let recovery = match &chain {
+            Some(chain) => {
+                self.cached
+                    .collect_recovery(http, &chain.current, &chain.previous)
+                    .await
+            }
+            None => None,
+        };
+        Ok(CollectedStatus {
+            query: self,
+            chain,
+            recovery,
+        })
+    }
+}
+
+pub(super) struct CollectedStatus {
+    query: StatusQuery,
+    chain: Option<Chain>,
+    recovery: Option<(ClientOrderId, Vec<FillReport>)>,
+}
+
+impl CollectedStatus {
+    pub(super) fn finish(
+        self,
+        core: &ExecutionClientCore,
+        state: &Mutex<OrderState>,
+        emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<Option<OrderStatusReport>> {
+        let StatusQuery { lookup, cached } = self.query;
+        let client = cached.client;
+        let mut state = lock_state(state)?;
+
+        // The stream or the node can supersede the lookup, including a negative result
+        let observed = self
+            .chain
+            .as_ref()
+            .map_or(cached.total, |chain| chain.current.filled_qty);
+        ensure!(
+            cached.is_current(&core.cache(), &state, observed),
+            "Alpaca status lookup for {client} is no longer current"
+        );
+        let Some(order) = lookup.confirm(self.chain, &mut state, emitter)? else {
+            return Ok(None);
+        };
+        CollectedOrder {
+            order,
+            recovery: self.recovery,
+        }
+        .finish_status(core, &mut state, emitter, lookup.client, lookup.instrument)
+        .map(Some)
     }
 }
 
@@ -128,22 +246,40 @@ impl CollectedOrder {
         order: BrokerOrder,
         cached: Option<&CachedFills>,
     ) -> Self {
-        let mut recovery = None;
-        if let Some(known) = cached
-            && order.filled_qty > known.total
-            && order.supported()
-            && !order.is_notional()
-            && order.supports_fill_recovery(Some(known.venue))
-        {
-            match known.recover(http, &order).await {
-                Ok(fills) => recovery = Some((known.client, fills)),
-                Err(e) => log::warn!(
-                    "Cannot recover Alpaca replacement history for {}: {e:#}",
-                    order.id
-                ),
-            }
-        }
+        let recovery = match cached {
+            Some(known) => known.collect_recovery(http, &order, &[]).await,
+            None => None,
+        };
         Self { order, recovery }
+    }
+
+    pub(super) fn finish_status(
+        self,
+        core: &ExecutionClientCore,
+        state: &mut OrderState,
+        emitter: &ExecutionEventEmitter,
+        owner: Option<ClientOrderId>,
+        instrument: Option<InstrumentId>,
+    ) -> anyhow::Result<OrderStatusReport> {
+        let order = &self.order;
+        ensure!(
+            order.status != "replaced",
+            "Alpaca order {} was replaced without a confirmed successor",
+            order.id,
+        );
+        if let Some(report) = state.order_report(order, core.account_id, owner, now())? {
+            state.remember_advanced_instructions(order)?;
+            state.confirm_replacement(order, emitter, None)?;
+            state.observe_cancel(order)?;
+            self.finish(core, state, emitter, &report)?;
+            return Ok(report);
+        }
+        external_combo_report(core, state, order, instrument, now())?.with_context(|| {
+            format!(
+                "Cannot confirm Alpaca order {} (status {})",
+                order.id, order.status
+            )
+        })
     }
 
     /// Rechecks ownership and stream deliveries before enqueueing historical fills.
@@ -206,6 +342,30 @@ impl CollectedOrder {
 }
 
 impl AlpacaExecutionClient {
+    pub(super) fn status_query(&self, cmd: &GenerateOrderStatusReport) -> Option<StatusQuery> {
+        let state = self.order_state().ok()?;
+        let lookup = OrderLookup::resolve(
+            &state,
+            cmd.client_order_id,
+            cmd.venue_order_id,
+            cmd.instrument_id,
+        )
+        .ok()?;
+        let client = lookup.client?;
+        let (venue, _) = state.status_target(client)?;
+        if lookup.group.is_some() || lookup.venue != Some(venue) {
+            return None;
+        }
+        let cached = CachedFills::snapshot(
+            &self.core.cache(),
+            client,
+            venue,
+            self.core.account_id,
+            cmd.instrument_id,
+        )?;
+        Some(StatusQuery { lookup, cached })
+    }
+
     pub(super) async fn collect_status_order(
         &self,
         order: BrokerOrder,

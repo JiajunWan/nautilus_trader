@@ -1039,10 +1039,30 @@ impl ExecutionClient for AlpacaExecutionClient {
         Ok(())
     }
 
+    fn generate_order_status_report_task(
+        &self,
+        cmd: &GenerateOrderStatusReport,
+    ) -> Option<ExecutionReportTask<Option<OrderStatusReport>>> {
+        let query = self.status_query(cmd)?;
+        let http = self.http.clone();
+        let core = self.core.clone();
+        let state = Arc::clone(&self.orders);
+        let emitter = self.emitter.clone();
+        Some(ExecutionReportTask::new(
+            async move { query.collect(&http).await },
+            move |collected| collected.finish(&core, &state, &emitter),
+        ))
+    }
+
     async fn generate_order_status_report(
         &self,
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
+        if let Some(query) = self.status_query(cmd) {
+            let collected = query.collect(&self.http).await?;
+            return collected.finish(&self.core, &self.orders, &self.emitter);
+        }
+
         let Some(order) = lookup_order(
             &self.http,
             &self.orders,
@@ -1055,32 +1075,19 @@ impl ExecutionClient for AlpacaExecutionClient {
         else {
             return Ok(None);
         };
-        // A replaced UUID alone cannot establish the logical order's terminal status.
-        ensure!(
-            order.status != "replaced",
-            "Alpaca order {} was replaced without a confirmed successor",
-            order.id,
-        );
         let collected = self.collect_status_order(order).await?;
-        let order = &collected.order;
         let mut state = self.order_state()?;
         let owner = cmd
             .client_order_id
             .or_else(|| cmd.venue_order_id.and_then(|venue| state.client_for(venue)));
-        if let Some(report) = state.order_report(order, self.core.account_id, owner, now())? {
-            state.remember_advanced_instructions(order)?;
-            state.confirm_replacement(order, &self.emitter, None)?;
-            state.observe_cancel(order)?;
-            collected.finish(&self.core, &mut state, &self.emitter, &report)?;
-            return Ok(Some(report));
-        }
-        external_combo_report(&self.core, &state, order, cmd.instrument_id, now())?
-            .with_context(|| {
-                format!(
-                    "Cannot confirm Alpaca order {} (status {})",
-                    order.id, order.status
-                )
-            })
+        collected
+            .finish_status(
+                &self.core,
+                &mut state,
+                &self.emitter,
+                owner,
+                cmd.instrument_id,
+            )
             .map(Some)
     }
 
@@ -1383,16 +1390,21 @@ fn external_combo_report(
     )?))
 }
 
-async fn lookup_order(
-    http: &AlpacaHttpClient,
-    state: &Mutex<OrderState>,
-    emitter: &ExecutionEventEmitter,
-    client_id: Option<ClientOrderId>,
-    venue_id: Option<VenueOrderId>,
+struct OrderLookup {
+    client: Option<ClientOrderId>,
+    venue: Option<VenueOrderId>,
     instrument: Option<InstrumentId>,
-) -> anyhow::Result<Option<BrokerOrder>> {
-    let (group, target, known_venue, pending, mut unverified_venue) = {
-        let state = lock_state(state)?;
+    unverified: Option<VenueOrderId>,
+    group: Option<(ClientOrderId, ClientOrderId)>,
+}
+
+impl OrderLookup {
+    fn resolve(
+        state: &OrderState,
+        client_id: Option<ClientOrderId>,
+        venue_id: Option<VenueOrderId>,
+        instrument: Option<InstrumentId>,
+    ) -> anyhow::Result<Self> {
         let bound = venue_id.and_then(|venue| state.client_for(venue));
         ensure!(
             client_id
@@ -1406,16 +1418,78 @@ async fn lookup_order(
         });
         let child = group.is_some_and(|(root, member)| root != member);
         let root = group.map(|(root, _)| root).or(client_id);
-        let target = root.or(bound);
-        let known_venue = root
+        let venue = root
             .and_then(|id| state.venue_for(id))
             .or(venue_id.filter(|_| !child));
-        let unverified = venue_id.filter(|v| !child && Some(*v) != known_venue && bound.is_none());
-        let pending = target.filter(|_| group.is_none()).and_then(|id| {
-            let (previous, alias) = state.pending_replacement(id)?;
-            Some((id, previous, alias.to_owned()))
-        });
-        (group, target, known_venue, pending, unverified)
+        Ok(Self {
+            client: root.or(bound),
+            venue,
+            instrument,
+            unverified: venue_id.filter(|v| !child && Some(*v) != venue && bound.is_none()),
+            group,
+        })
+    }
+
+    async fn read(&self, http: &AlpacaHttpClient) -> anyhow::Result<Option<replacements::Chain>> {
+        replacements::lookup(http, self.client, self.venue, &BTreeMap::new()).await
+    }
+
+    /// Validates the entire response before binding any successor.
+    fn confirm(
+        &self,
+        result: Option<replacements::Chain>,
+        state: &mut OrderState,
+        emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<Option<BrokerOrder>> {
+        let mut unverified = self.unverified;
+        if let Some(chain) = &result {
+            for (index, row) in chain.previous.iter().chain([&chain.current]).enumerate() {
+                if unverified.is_some_and(|venue| row.id == venue.as_str()) {
+                    unverified = None;
+                }
+                state.validate_query_row(row, self.client, self.instrument, index == 0)?;
+            }
+        }
+        ensure!(
+            unverified.is_none(),
+            "Alpaca order lookup did not confirm the requested venue order {unverified:?}"
+        );
+        let Some(chain) = result else {
+            return Ok(None);
+        };
+        if self.group.is_none()
+            && chain.current.supported()
+            && chain.current.confirmed_predecessor().is_some()
+        {
+            replacements::bind_rows(
+                chain.previous.iter().chain([&chain.current]),
+                state,
+                emitter,
+            )?;
+        }
+        Ok(Some(chain.current))
+    }
+}
+
+async fn lookup_order(
+    http: &AlpacaHttpClient,
+    state: &Mutex<OrderState>,
+    emitter: &ExecutionEventEmitter,
+    client_id: Option<ClientOrderId>,
+    venue_id: Option<VenueOrderId>,
+    instrument: Option<InstrumentId>,
+) -> anyhow::Result<Option<BrokerOrder>> {
+    let (lookup, pending) = {
+        let state = lock_state(state)?;
+        let lookup = OrderLookup::resolve(&state, client_id, venue_id, instrument)?;
+        let pending = lookup
+            .client
+            .filter(|_| lookup.group.is_none())
+            .and_then(|id| {
+                let (previous, alias) = state.pending_replacement(id)?;
+                Some((id, previous, alias.to_owned()))
+            });
+        (lookup, pending)
     };
     if let Some((id, predecessor, alias)) = pending {
         return lookup_replacement(
@@ -1424,40 +1498,18 @@ async fn lookup_order(
             emitter,
             (id, predecessor, &alias),
             instrument,
-            unverified_venue,
+            lookup.unverified,
         )
         .await
         .map(Some);
     }
-    let result = replacements::lookup(http, target, known_venue, &BTreeMap::new()).await?;
+    let result = lookup.read(http).await?;
     let mut state = lock_state(state)?;
-
-    if let Some(chain) = &result {
-        for (index, row) in chain.previous.iter().chain([&chain.current]).enumerate() {
-            if unverified_venue.is_some_and(|venue| row.id == venue.as_str()) {
-                unverified_venue = None;
-            }
-            state.validate_query_row(row, target, instrument, index == 0)?;
-        }
-    }
-    ensure!(
-        unverified_venue.is_none(),
-        "Alpaca order lookup did not confirm the requested venue order {venue_id:?}"
-    );
-    let Some((root, member)) = group else {
-        if let Some(chain) = &result
-            && chain.current.supported()
-            && chain.current.confirmed_predecessor().is_some()
-        {
-            replacements::bind_rows(
-                chain.previous.iter().chain([&chain.current]),
-                &mut state,
-                emitter,
-            )?;
-        }
-        return Ok(result.map(|chain| chain.current));
+    let order = lookup.confirm(result, &mut state, emitter)?;
+    let Some((root, member)) = lookup.group else {
+        return Ok(order);
     };
-    let Some(order) = result.map(|chain| chain.current) else {
+    let Some(order) = order else {
         ensure!(
             root == member,
             "Cannot identify Alpaca child {member}: group parent {root} was not found",

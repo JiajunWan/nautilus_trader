@@ -66,7 +66,7 @@ async fn cancels_only_the_confirmed_working_order(
     .expect("Cancel test did not finish");
 }
 
-async fn update(socket: &mut WebSocketStream<TcpStream>, event: &str, row: &Value) {
+pub(super) async fn update(socket: &mut WebSocketStream<TcpStream>, event: &str, row: &Value) {
     socket
         .send(Message::text(
             json!({
@@ -402,6 +402,7 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
                     None,
                     None,
                 );
+                assert!(client.generate_order_status_report_task(&command).is_none());
                 let (report, ()) =
                     tokio::join!(client.generate_order_status_report(&command), respond);
                 if matches!(

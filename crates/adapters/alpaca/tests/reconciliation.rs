@@ -34,10 +34,13 @@ use axum::{
 };
 use nautilus_alpaca::{
     common::ALPACA_VENUE, config::AlpacaExecutionClientConfig, execution::AlpacaExecutionClient,
+    factories::AlpacaExecutionClientFactory,
 };
 use nautilus_common::{
     cache::Cache,
     clients::{ExecutionClient, ExecutionReportTask},
+    clock::VirtualClock,
+    factories::ExecutionClientFactory,
     live::runner::set_exec_event_sender,
     messages::{
         ExecutionEvent, ExecutionReport,
@@ -57,10 +60,12 @@ use nautilus_model::{
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId,
+        new_generic_spread_id,
     },
     instruments::{InstrumentAny, stubs::equity_aapl},
     orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
     position::Position,
+    reports::OrderStatusReport,
     types::{Price, Quantity},
 };
 use rstest::rstest;
@@ -76,6 +81,34 @@ use url::Url;
 async fn collect<T: 'static>(task: ExecutionReportTask<T>) -> anyhow::Result<T> {
     tokio::spawn(task.collection).await.unwrap();
     (task.finish)()
+}
+
+fn status_query(
+    instrument: InstrumentId,
+    client: ClientOrderId,
+    venue: Option<VenueOrderId>,
+) -> GenerateOrderStatusReport {
+    GenerateOrderStatusReport::new(
+        UUID4::new(),
+        0.into(),
+        Some(instrument),
+        Some(client),
+        venue,
+        None,
+        None,
+    )
+}
+
+async fn targeted_report(
+    client: &AlpacaExecutionClient,
+    query: &GenerateOrderStatusReport,
+    worker: bool,
+) -> anyhow::Result<Option<OrderStatusReport>> {
+    if worker {
+        collect(client.generate_order_status_report_task(query).unwrap()).await
+    } else {
+        client.generate_order_status_report(query).await
+    }
 }
 
 fn execution_client(origin: String) -> (AlpacaExecutionClient, Rc<RefCell<Cache>>) {
@@ -96,6 +129,47 @@ fn execution_client(origin: String) -> (AlpacaExecutionClient, Rc<RefCell<Cache>
         cache.clone(),
     );
     (AlpacaExecutionClient::new(core, &config).unwrap(), cache)
+}
+
+#[tokio::test]
+async fn startup_reports_preserve_the_configured_execution_client() {
+    let app = Router::new()
+        .route("/v2/orders", get(|| async { Json([order_row("working")]) }))
+        .fallback(|| async { Json(json!([])) });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let account = AccountId::from("ALPACA-042");
+    let config = AlpacaExecutionClientConfig::builder()
+        .api_key("fixture-key".into())
+        .api_secret("fixture-secret".into())
+        .base_url_http(format!("http://{}", listener.local_addr().unwrap()))
+        .account_id(account)
+        .build();
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let client = AlpacaExecutionClientFactory
+        .create(
+            TraderId::from("TEST-001"),
+            "ALPACA-EXEC",
+            &config,
+            Rc::new(RefCell::new(Cache::default())).into(),
+            Rc::new(RefCell::new(VirtualClock::new())),
+        )
+        .unwrap();
+    let mass = client
+        .generate_startup_mass_status(Some(5), &["SPY.ALPACA".into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(client.client_id(), ClientId::from("ALPACA-EXEC"));
+    assert_eq!(client.account_id(), account);
+    assert_eq!(client.venue(), *ALPACA_VENUE);
+    assert_eq!(mass.client_id, client.client_id());
+    assert_eq!(mass.account_id, account);
+    assert_eq!(mass.venue, *ALPACA_VENUE);
+    assert_eq!(
+        mass.order_reports()[&VenueOrderId::from("working")].account_id,
+        account
+    );
+    server.abort();
 }
 
 #[rstest]
@@ -893,6 +967,108 @@ fn order_row(id: &str) -> serde_json::Value {
         "filled_qty":"0", "limit_price":"600.00", "created_at":"2026-11-27T15:30:00Z"})
 }
 
+#[tokio::test]
+async fn bound_spread_status_stays_inline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, cache) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, Router::new()).into_future());
+    let spread = new_generic_spread_id(&[
+        ("SPY270115C00600000.ALPACA".into(), 1),
+        ("SPY270115C00605000.ALPACA".into(), -1),
+    ])
+    .unwrap();
+    let venue = VenueOrderId::from("PARENT");
+    let local = ClientOrderId::from("LOCAL");
+    bind_order(&client, &cache, spread, venue, local);
+    let query = status_query(spread, local, Some(venue));
+    assert!(client.generate_order_status_report_task(&query).is_none());
+    server.abort();
+}
+
+#[rstest]
+#[case::equity("SPY", "us_equity", "simple", StatusCode::OK)]
+#[case::option("SPY270115C00600000", "us_option", "simple", StatusCode::OK)]
+#[case::bracket("SPY", "us_equity", "bracket", StatusCode::OK)]
+#[case::oto("SPY", "us_equity", "oto", StatusCode::OK)]
+#[case::oco("SPY", "us_equity", "oco", StatusCode::OK)]
+#[case::absent("SPY", "us_equity", "simple", StatusCode::NOT_FOUND)]
+#[case::unavailable("SPY", "us_equity", "simple", StatusCode::SERVICE_UNAVAILABLE)]
+#[tokio::test]
+async fn targeted_report_for_a_bound_order(
+    #[case] symbol: &'static str,
+    #[case] asset: &'static str,
+    #[case] class: &'static str,
+    #[case] status: StatusCode,
+    #[values(false, true)] worker: bool,
+) {
+    let (calls, mut requests) = mpsc::unbounded_channel();
+    let app = Router::new().fallback(move |uri: axum::http::Uri| {
+        calls.send(uri).unwrap();
+        async move {
+            let mut row = order_row("broker");
+            row["symbol"] = json!(symbol);
+            row["asset_class"] = json!(asset);
+            row["order_class"] = json!(class);
+            (status, Json(row))
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, cache) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let instrument = InstrumentId::from(format!("{symbol}.ALPACA").as_str());
+    let venue = VenueOrderId::from("broker");
+    let local = ClientOrderId::from("LOCAL");
+    let query = status_query(instrument, local, None);
+    assert!(client.generate_order_status_report_task(&query).is_none());
+    bind_order(&client, &cache, instrument, venue, local);
+    let result = targeted_report(&client, &query, worker).await;
+    match status {
+        StatusCode::NOT_FOUND => assert!(result.unwrap().is_none()),
+        StatusCode::OK => {
+            let report = result.unwrap().unwrap();
+            assert_eq!(report.instrument_id, instrument);
+            assert_eq!(report.client_order_id, Some(local));
+            assert_eq!(report.venue_order_id, venue);
+            assert_eq!(report.order_status, OrderStatus::Accepted);
+            assert_eq!(report.quantity, Quantity::from(1));
+            assert_eq!(report.filled_qty, Quantity::from(0));
+        }
+        _ => assert!(result.is_err()),
+    }
+    assert_eq!(requests.try_recv().unwrap().path(), "/v2/orders/broker");
+    assert!(requests.try_recv().is_err());
+    server.abort();
+}
+
+#[rstest]
+#[case::stale_order(StatusCode::OK)]
+#[case::stale_absence(StatusCode::NOT_FOUND)]
+#[tokio::test]
+async fn targeted_status_rechecks_the_cached_order_at_finish(#[case] status: StatusCode) {
+    let app = Router::new().route(
+        "/v2/orders/A",
+        get(async move || (status, Json(order_row("A")))),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, cache) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let local = ClientOrderId::from("LOCAL");
+    let venue = VenueOrderId::from("A");
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    bind_order(&client, &cache, instrument, venue, local);
+    let query = status_query(instrument, local, Some(venue));
+    let task = client.generate_order_status_report_task(&query).unwrap();
+    tokio::spawn(task.collection).await.unwrap();
+    let close = TestOrderEventStubs::canceled(
+        &cache.borrow().order_ref(&local).unwrap(),
+        client.account_id(),
+        Some(venue),
+    );
+    cache.borrow_mut().update_order(&close).unwrap();
+    assert!((task.finish)().is_err());
+    server.abort();
+}
+
 fn limit_order(
     account: AccountId,
     local: ClientOrderId,
@@ -1029,6 +1205,7 @@ async fn periodic_reports_read_only_missing_predecessor_fills(
     #[case] booked: bool,
     #[case] expected: &'static [&'static str],
     #[values(false, true)] worker: bool,
+    #[values(false, true)] targeted: bool,
 ) {
     let row = move |id: &str| {
         let mut row = order_row(id);
@@ -1091,7 +1268,7 @@ async fn periodic_reports_read_only_missing_predecessor_fills(
         None,
     );
 
-    if worker && !expected.is_empty() {
+    if worker && !targeted && !expected.is_empty() {
         // Dropping a completed collection before its deadline check must not consume a trade
         let task = client.generate_order_status_reports_task(&cmd).unwrap();
         tokio::spawn(task.collection).await.unwrap();
@@ -1101,7 +1278,12 @@ async fn periodic_reports_read_only_missing_predecessor_fills(
         assert_eq!(attempts, expected);
     }
 
-    let reports = if worker {
+    let reports = if targeted {
+        let query = status_query(instrument, "LOCAL".into(), Some("C".into()));
+        targeted_report(&client, &query, worker)
+            .await
+            .map(|report| report.into_iter().collect())
+    } else if worker {
         collect(client.generate_order_status_reports_task(&cmd).unwrap()).await
     } else {
         client.generate_order_status_reports(&cmd).await
@@ -1111,6 +1293,9 @@ async fn periodic_reports_read_only_missing_predecessor_fills(
     assert_eq!(reports[0].venue_order_id, VenueOrderId::from("C"));
     let actual: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
     assert_eq!(actual, expected);
+    if targeted {
+        assert_eq!(details.try_recv().unwrap(), "C");
+    }
     if booked && cumulative[2] == 1 {
         assert!(details.try_recv().is_err());
     }
@@ -1121,6 +1306,113 @@ async fn periodic_reports_read_only_missing_predecessor_fills(
         assert_eq!(fill.venue_order_id, VenueOrderId::from(id));
         assert_eq!(fill.client_order_id, Some("LOCAL".into()));
     }
+    assert!(events.try_recv().is_err());
+    server.abort();
+}
+
+#[rstest]
+#[case::standalone("simple")]
+#[case::bound_member("bracket")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn targeted_recovery_waits_for_an_accepted_result(#[case] class: &'static str) {
+    let (reads, mut details) = mpsc::unbounded_channel();
+    let (replies, mut pending) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v2/orders/{id}",
+            get(async move |Path(id): Path<String>| {
+                reads.send(id.clone()).unwrap();
+                let mut row = order_row(&id);
+                row["qty"] = json!("3");
+                row["filled_qty"] = json!("1");
+                row["order_class"] = json!(class);
+                if id == "A" {
+                    row["status"] = json!("replaced");
+                    row["replaced_by"] = json!("B");
+                } else {
+                    assert_eq!(id, "B");
+                    row["status"] = json!("partially_filled");
+                    row["replaces"] = json!("A");
+                }
+                Json(row)
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                assert_eq!(q["order_id"], "A");
+                let (release, wait) = tokio::sync::oneshot::channel();
+                replies.send(release).unwrap();
+                let _ = wait.await;
+                Json(json!([{"id":"fill","order_id":"A","symbol":"SPY","side":"buy",
+                    "qty":"1","cum_qty":"1","price":"600","transaction_time":"2026-11-27T15:30:01Z"}]))
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    let (client, cache) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let local = ClientOrderId::from("LOCAL");
+    let order = limit_order(client.account_id(), local, "A".into(), 3, false);
+    let strategy = order.strategy_id();
+    let instrument = order.instrument_id();
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(client.client_id()), false)
+        .unwrap();
+    client.register_external_order(local, "A".into(), instrument, strategy, 0.into());
+    let query = status_query(instrument, local, Some("A".into()));
+    let caller = std::thread::current().id();
+    let start = || {
+        let task = client.generate_order_status_report_task(&query).unwrap();
+        let worker = tokio::spawn(async move {
+            assert_ne!(std::thread::current().id(), caller);
+            task.collection.await;
+        });
+        (worker, task.finish)
+    };
+    let deadline = Duration::from_secs(3);
+
+    // Cancel after the replacement is known but while its predecessor fill is still in flight
+    let (worker, finish) = start();
+    let reply = timeout(deadline, pending.recv()).await.unwrap().unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    drop(reply);
+    assert!(finish().is_err());
+    assert!(events.try_recv().is_err());
+
+    for discard in [true, false] {
+        let (worker, finish) = start();
+        timeout(deadline, pending.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .send(())
+            .unwrap();
+        timeout(deadline, worker).await.unwrap().unwrap();
+        assert!(events.try_recv().is_err());
+        if discard {
+            drop(finish);
+            continue;
+        }
+        let report = finish().unwrap().unwrap();
+        assert_eq!(report.venue_order_id, VenueOrderId::from("B"));
+        assert_eq!(report.client_order_id, Some(local));
+    }
+    let lookups: Vec<_> = std::iter::from_fn(|| details.try_recv().ok()).collect();
+    assert_eq!(lookups, ["A", "B", "A", "B", "A", "B"]);
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        ExecutionEvent::Order(OrderEventAny::Updated(event))
+            if event.venue_order_id == Some("B".into())
+    ));
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        ExecutionEvent::Report(ExecutionReport::Fill(fill))
+            if fill.venue_order_id.as_str() == "A" && fill.client_order_id == Some(local)
+    ));
     assert!(events.try_recv().is_err());
     server.abort();
 }
@@ -1438,6 +1730,7 @@ async fn startup_marks_omitted_combo_leg_fills_incomplete(
 async fn replaced_order_without_current_status_is_inconclusive(
     #[case] linked: bool,
     #[case] unresolved: &str,
+    #[values(false, true)] worker: bool,
 ) {
     let mut original = order_row("original");
     original["status"] = json!("replaced");
@@ -1461,19 +1754,8 @@ async fn replaced_order_without_current_status_is_inconclusive(
     let venue = VenueOrderId::from("original");
     let local = ClientOrderId::from("LOCAL");
     bind_order(&client, &cache, instrument, venue, local);
-    let query = GenerateOrderStatusReport::new(
-        UUID4::new(),
-        0.into(),
-        Some(instrument),
-        Some(local),
-        Some(venue),
-        None,
-        None,
-    );
-    let error = client
-        .generate_order_status_report(&query)
-        .await
-        .unwrap_err();
+    let query = status_query(instrument, local, Some(venue));
+    let error = targeted_report(&client, &query, worker).await.unwrap_err();
     assert!(error.to_string().contains(unresolved));
     server.abort();
 }
@@ -1573,6 +1855,7 @@ async fn bound_fills_and_position_errors_match_inline_reports() {
 async fn targeted_order_checks_identity_before_applying_a_replacement(
     #[case] scenario: &'static str,
     #[case] valid: bool,
+    #[values(false, true)] worker: bool,
 ) {
     let app = Router::new().route(
         "/v2/orders/{id}",
@@ -1658,7 +1941,7 @@ async fn targeted_order_checks_identity_before_applying_a_replacement(
         None,
         None,
     );
-    let result = client.generate_order_status_report(&query).await;
+    let result = targeted_report(&client, &query, worker).await;
     if valid {
         let report = result.unwrap().unwrap();
         assert_eq!(report.client_order_id, Some(local));

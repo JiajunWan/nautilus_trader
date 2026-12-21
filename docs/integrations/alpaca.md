@@ -701,7 +701,11 @@ instruction object in the broker response when available.
 ## Execution reconciliation
 
 Enable `LiveNode` startup reconciliation to restore Alpaca orders, executions,
-and positions. Set `LiveExecutionEngineConfig.reconciliation_instrument_ids`
+and positions. Keep the same execution client name across restarts. If it
+conflicts with a [cached execution-client origin](../concepts/execution/reconciliation.md#execution-client-origins),
+the node stops during startup.
+
+Set `LiveExecutionEngineConfig.reconciliation_instrument_ids`
 to a list of exact instrument IDs such as `["AAPL.ALPACA", "SPY.ALPACA"]`.
 An empty or omitted list includes all instruments. If the list contains only
 other venues, the Alpaca client returns an empty startup snapshot without
@@ -886,9 +890,12 @@ an incomplete status for a subsequent update or query.
 
 During runtime reconciliation, the live node collects positions, bulk orders with
 resolved group bindings, and fills for a specific bound single-leg order on a
-worker. Bulk order reports use current local order identities when collection
-finishes. Queries that need to bind group members or replay execution events
-continue through the execution client on the node thread.
+worker. It also uses a worker to check the status of a bound equity or single-leg
+option order, including a resolved group member. The node checks the current
+order identity before confirming replacements or publishing recovered fills.
+Discarded worker results leave order state unchanged. Single-order checks for
+unbound orders, pending replacements, unresolved groups and option spreads run
+on the node thread.
 
 ### Private stream recovery
 

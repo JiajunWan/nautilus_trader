@@ -354,6 +354,15 @@ async fn restores_submitted_exits_of_a_filled_bracket(
         None,
         None,
     );
+    if periodic_first && complete_legs {
+        let task = client.generate_order_status_report_task(&query).unwrap();
+        tokio::spawn(task.collection).await.unwrap();
+        let report = (task.finish)().unwrap().unwrap();
+        assert_eq!(report.client_order_id, Some(stop));
+        assert_eq!(report.venue_order_id, stop_uuid);
+    } else if !complete_legs {
+        assert!(client.generate_order_status_report_task(&query).is_none());
+    }
     let targeted = client.generate_order_status_report(&query).await;
     if complete_legs {
         let report = targeted.unwrap().unwrap();

@@ -20,7 +20,7 @@ use std::sync::atomic::AtomicUsize;
 use nautilus_alpaca::factories::AlpacaExecutionClientFactory;
 use nautilus_common::{
     actor::DataActor,
-    messages::execution::{CancelOrder, TradingCommand},
+    messages::execution::{CancelOrder, GenerateOrderStatusReport, TradingCommand},
     msgbus::{self, MessagingSwitchboard},
     testing::wait_until_async,
 };
@@ -153,6 +153,128 @@ async fn hold_response(
     let (release, wait) = oneshot::channel();
     requests.send((endpoint, release)).unwrap();
     wait.await.unwrap();
+}
+
+#[rstest]
+#[case::new_uuid("new", StatusCode::OK)]
+#[case::stale_absence("new", StatusCode::NOT_FOUND)]
+#[case::partial_fill("partial_fill", StatusCode::OK)]
+#[case::terminal("canceled", StatusCode::OK)]
+#[tokio::test]
+async fn targeted_lookup_preserves_newer_stream_evidence(
+    #[case] event: &str,
+    #[case] status: StatusCode,
+) {
+    let (deletes, mut canceled) = mpsc::unbounded_channel();
+    let app = periodic_broker()
+        .route("/v2/orders", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/orders/{id}",
+            get(async move |Path(id): Path<String>| {
+                assert_eq!(id, "A");
+                let mut row = order("A", false);
+                row["qty"] = json!("2");
+                (status, Json(row))
+            })
+            .delete(async move |Path(id): Path<String>| {
+                deletes.send(id).unwrap();
+                StatusCode::NO_CONTENT
+            }),
+        );
+    let trader = TraderId::from("TEST-001");
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    let id = ClientOrderId::from("A");
+    let local = OrderTestBuilder::new(OrderType::Market)
+        .trader_id(trader)
+        .instrument_id(instrument)
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(2))
+        .build();
+    let strategy = local.strategy_id();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_order(
+            startup::accept_order(local, "ALPACA-001".into(), "A"),
+            None,
+            Some("ALPACA".into()),
+            false,
+        )
+        .unwrap();
+    let (mut client, mut socket, mut events, server) =
+        connect(app, cache, CancellationToken::new()).await;
+    let query = GenerateOrderStatusReport::new(
+        UUID4::new(),
+        0.into(),
+        Some(instrument),
+        Some(id),
+        Some("A".into()),
+        None,
+        None,
+    );
+    let task = client.generate_order_status_report_task(&query).unwrap();
+    tokio::spawn(task.collection).await.unwrap();
+
+    let mut row = order("A", false);
+    row["qty"] = json!("2");
+    match event {
+        "new" => {
+            row["id"] = json!("B");
+            row["client_order_id"] = json!("alias");
+            row["replaces"] = json!("A");
+        }
+        "partial_fill" => {
+            row["status"] = json!("partially_filled");
+            row["filled_qty"] = json!("1");
+        }
+        _ => row["status"] = json!("canceled"),
+    }
+    cancels::update(&mut socket, event, &row).await;
+    let deadline = Duration::from_secs(3);
+    let received = tokio::time::timeout(deadline, events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        (event, received),
+        ("new", ExecutionEvent::Order(OrderEventAny::Updated(_)))
+            | (
+                "partial_fill",
+                ExecutionEvent::Order(OrderEventAny::Filled(_))
+            )
+            | (
+                "canceled",
+                ExecutionEvent::Order(OrderEventAny::Canceled(_))
+            )
+    ));
+    assert!((task.finish)().is_err());
+
+    if event == "new" {
+        client
+            .cancel_order(CancelOrder::new(
+                trader,
+                Some(client.client_id()),
+                strategy,
+                instrument,
+                id,
+                Some("A".into()),
+                UUID4::new(),
+                0.into(),
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(deadline, canceled.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "B"
+        );
+    }
+    client.disconnect().await.unwrap();
+    server.abort();
 }
 
 #[rstest]
