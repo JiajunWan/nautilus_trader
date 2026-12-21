@@ -30,7 +30,7 @@ use nautilus_live::{
     node::LiveNode,
 };
 use nautilus_model::{
-    events::OrderFilled,
+    events::{OrderCanceled, OrderFilled},
     identifiers::{StrategyId, VenueOrderId},
     instruments::{Equity, InstrumentAny, stubs::equity_aapl},
     orders::stubs::TestOrderEventStubs,
@@ -40,12 +40,13 @@ use nautilus_trading::{StrategyConfig, StrategyCore, nautilus_strategy};
 use super::*;
 
 #[derive(Debug)]
-struct FillObserver {
+struct OrderObserver {
     core: StrategyCore,
     fills: mpsc::UnboundedSender<OrderFilled>,
+    cancels: mpsc::UnboundedSender<OrderCanceled>,
 }
 
-nautilus_strategy!(FillObserver, {
+nautilus_strategy!(OrderObserver, {
     fn external_order_instrument_ids(&self) -> Option<Vec<InstrumentId>> {
         Some(vec![InstrumentId::from("SPY.ALPACA")])
     }
@@ -53,11 +54,20 @@ nautilus_strategy!(FillObserver, {
     fn on_order_filled(&mut self, fill: &OrderFilled) {
         self.fills.send(fill.clone()).unwrap();
     }
+
+    fn on_order_canceled(&mut self, cancel: &OrderCanceled) {
+        self.cancels.send(*cancel).unwrap();
+    }
 });
 
-impl DataActor for FillObserver {}
+impl DataActor for OrderObserver {}
 
-fn periodic_broker() -> Router {
+struct OrderEvents {
+    fills: mpsc::UnboundedReceiver<OrderFilled>,
+    cancels: mpsc::UnboundedReceiver<OrderCanceled>,
+}
+
+fn periodic_broker(positions: Value) -> Router {
     Router::new()
         .route(
             "/v2/account",
@@ -65,7 +75,7 @@ fn periodic_broker() -> Router {
                 Json(json!({"account_number":"TEST","currency":"USD","cash":"10000"}))
             }),
         )
-        .route("/v2/positions", get(|| async { Json(json!([])) }))
+        .route("/v2/positions", get(async move || Json(positions.clone())))
         .route("/v2/account/activities", get(|| async { Json(json!([])) }))
         .route(
             "/v2/assets/SPY",
@@ -81,7 +91,7 @@ fn periodic_node(
     ws: &TcpListener,
     strategy_id: StrategyId,
     open_check_threshold_ms: u32,
-) -> (LiveNode, AccountId, mpsc::UnboundedReceiver<OrderFilled>) {
+) -> (LiveNode, AccountId, OrderEvents) {
     let config = AlpacaExecutionClientConfig::builder()
         .api_key("fixture-key".into())
         .api_secret("fixture-secret".into())
@@ -111,16 +121,60 @@ fn periodic_node(
         .unwrap()
         .build()
         .unwrap();
-    let (fills, recv) = mpsc::unbounded_channel();
-    node.add_strategy(FillObserver {
+    let (fills, fill_rx) = mpsc::unbounded_channel();
+    let (cancels, cancel_rx) = mpsc::unbounded_channel();
+    node.add_strategy(OrderObserver {
         core: StrategyCore::new(StrategyConfig {
             strategy_id: Some(strategy_id),
             ..StrategyConfig::default()
         }),
         fills,
+        cancels,
     })
     .unwrap();
-    (node, account, recv)
+    let events = OrderEvents {
+        fills: fill_rx,
+        cancels: cancel_rx,
+    };
+    (node, account, events)
+}
+
+fn cache_spy(cache: &RefCell<Cache>) -> InstrumentId {
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::Equity(Equity {
+            id: instrument,
+            raw_symbol: instrument.symbol,
+            ..equity_aapl()
+        }))
+        .unwrap();
+    instrument
+}
+
+fn cache_accepted_order(
+    cache: &RefCell<Cache>,
+    mut order: OrderAny,
+    account: AccountId,
+    venue: VenueOrderId,
+    now: UnixNanos,
+) {
+    order
+        .apply(TestOrderEventStubs::submitted(&order, account))
+        .unwrap();
+    let OrderEventAny::Accepted(mut acceptance) =
+        TestOrderEventStubs::accepted(&order, account, venue)
+    else {
+        unreachable!("Expected cached order acceptance");
+    };
+    // Missing-order checks only consider orders updated inside the lookback window.
+    acceptance.ts_event = now;
+    acceptance.ts_init = now;
+    order.apply(OrderEventAny::Accepted(acceptance)).unwrap();
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some("ALPACA".into()), false)
+        .unwrap();
 }
 
 fn cancel_order(cache: &RefCell<Cache>, id: ClientOrderId, now: UnixNanos) {
@@ -146,13 +200,260 @@ fn cancel_order(cache: &RefCell<Cache>, id: ClientOrderId, now: UnixNanos) {
     );
 }
 
-async fn hold_response(
-    requests: &mpsc::UnboundedSender<(&'static str, oneshot::Sender<()>)>,
-    endpoint: &'static str,
-) {
+async fn hold_response<T>(requests: &mpsc::UnboundedSender<(T, oneshot::Sender<()>)>, endpoint: T) {
     let (release, wait) = oneshot::channel();
     requests.send((endpoint, release)).unwrap();
     wait.await.unwrap();
+}
+
+struct OcoLeg {
+    client: ClientOrderId,
+    venue: VenueOrderId,
+    row: Value,
+}
+
+fn cache_oco_exits(
+    node: &LiveNode,
+    account: AccountId,
+    strategy: StrategyId,
+    accepted: UnixNanos,
+) -> [OcoLeg; 2] {
+    let cache = node.kernel().cache();
+    let instrument = cache_spy(&cache);
+    let profit = ClientOrderId::from("PROFIT");
+    let stop = ClientOrderId::from("STOP");
+    let leg = |kind, client, sibling| {
+        let mut builder = OrderTestBuilder::new(kind);
+        builder
+            .trader_id(node.kernel().trader_id())
+            .strategy_id(strategy)
+            .instrument_id(instrument)
+            .client_order_id(client)
+            .order_list_id("OCO".into())
+            .contingency_type(ContingencyType::Oco)
+            .linked_order_ids(vec![sibling])
+            .side(OrderSide::Sell)
+            .time_in_force(TimeInForce::Day)
+            .quantity(Quantity::from(1));
+        builder
+    };
+    let mut profit_row = bracket_row("PROFIT-UUID", "PROFIT", "limit", "sell", false);
+    profit_row["limit_price"] = json!("120");
+    let mut stop_row = bracket_row("STOP-UUID", "BROKER-STOP", "stop", "sell", false);
+    stop_row["stop_price"] = json!("95");
+    let profit_order = leg(OrderType::Limit, profit, stop)
+        .price(Price::from("120"))
+        .build();
+    let stop_order = leg(OrderType::StopMarket, stop, profit)
+        .trigger_price(Price::from("95"))
+        .build();
+
+    [(profit_order, profit_row), (stop_order, stop_row)].map(|(order, mut row)| {
+        let client = order.client_order_id();
+        let venue = VenueOrderId::from(row["id"].as_str().unwrap());
+        row["order_class"] = json!("oco");
+        row["created_at"] = json!(accepted.to_rfc3339());
+        cache_accepted_order(&cache, order, account, venue, accepted);
+        OcoLeg { client, venue, row }
+    })
+}
+
+struct OcoBroker {
+    closed: tokio::sync::watch::Sender<bool>,
+    listings: mpsc::UnboundedReceiver<String>,
+    deletes: mpsc::UnboundedReceiver<String>,
+    lookups: mpsc::UnboundedReceiver<(String, oneshot::Sender<()>)>,
+}
+
+fn oco_broker(now: UnixNanos, open: Vec<Value>, detail: Value) -> (Router, OcoBroker) {
+    // The startup snapshot accounts for the share protected by the OCO.
+    let bought = (now - DurationNanos::from_secs(60)).to_rfc3339();
+    let mut entry = order("ENTRY", true);
+    entry["created_at"] = json!(bought);
+    entry["filled_at"] = json!(bought);
+    entry["filled_avg_price"] = json!("100");
+    let fill = json!({
+        "id":"entry-fill","order_id":"ENTRY","symbol":"SPY","side":"buy",
+        "qty":"1","cum_qty":"1","price":"100","transaction_time":bought
+    });
+    let positions = json!([{
+        "symbol":"SPY","asset_class":"us_equity","side":"long","qty":"1","avg_entry_price":"100"
+    }]);
+    let (closed, listing) = tokio::sync::watch::channel(false);
+    let (listed, listings) = mpsc::unbounded_channel();
+    let (deleted, deletes) = mpsc::unbounded_channel();
+    let (held, lookups) = mpsc::unbounded_channel();
+    let app = periodic_broker(positions)
+        .route(
+            "/v2/orders",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                if *listing.borrow() {
+                    listed.send(q["status"].clone()).unwrap();
+                    return Json(Vec::new());
+                }
+                let mut rows = open.clone();
+                if q["status"] == "all" {
+                    rows.insert(0, entry.clone());
+                }
+                Json(rows)
+            }),
+        )
+        .route(
+            "/v2/orders/{id}",
+            get(async move |Path(id): Path<String>| {
+                hold_response(&held, id).await;
+                Json(detail.clone())
+            })
+            .delete(async move |Path(id): Path<String>| {
+                deleted.send(id).unwrap();
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                Json(if q.get("order_id").is_none_or(|id| id == "ENTRY") {
+                    json!([fill])
+                } else {
+                    json!([])
+                })
+            }),
+        );
+    let broker = OcoBroker {
+        closed,
+        listings,
+        deletes,
+        lookups,
+    };
+    (app, broker)
+}
+
+fn assert_protected_position(cache: &Cache) {
+    let positions = cache.positions_refs(None, None, None, None, None);
+    assert_eq!(positions.len(), 1);
+    let position = &positions[0];
+    assert_eq!(position.opening_order_id, ClientOrderId::from("ENTRY"));
+    assert!(position.is_long());
+    assert_eq!(position.quantity, Quantity::from(1));
+    assert_eq!(position.trade_ids.len(), 1);
+}
+
+#[rstest]
+#[case::take_profit(true)]
+#[case::stop_loss(false)]
+#[tokio::test]
+async fn periodic_reconciliation_recovers_missing_oco_cancel(#[case] cancel_profit: bool) {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let strategy = StrategyId::from("PERIODIC-001");
+    let (mut node, account, mut events) = periodic_node(&http, &ws, strategy, 0);
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let [profit, stop] =
+        cache_oco_exits(&node, account, strategy, now - DurationNanos::from_secs(10));
+    let open = vec![profit.row.clone(), stop.row.clone()];
+    let (mut target, mut peer) = if cancel_profit {
+        (profit, stop)
+    } else {
+        (stop, profit)
+    };
+    let requested_at = now - DurationNanos::from_millis(1);
+    for (leg, time) in [(&mut target, requested_at), (&mut peer, now)] {
+        leg.row["status"] = json!("canceled");
+        leg.row["updated_at"] = json!(time.to_rfc3339());
+    }
+    let (app, mut broker) = oco_broker(now, open, peer.row.clone());
+    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let cache = node.kernel().cache();
+    let handle = node.handle();
+    let close = |row: &Value| {
+        Message::text(
+            json!({"stream":"trade_updates","data":{
+                "event":row["status"],"order":row,"timestamp":row["updated_at"]
+            }})
+            .to_string(),
+        )
+    };
+    let fixture = async {
+        let mut socket = accept_private(&ws).await;
+        wait_until_async(|| async { handle.is_running() }, Duration::from_secs(5)).await;
+        let status = |id| cache.borrow().order_ref(&id).unwrap().status();
+        assert_eq!(status(target.client), OrderStatus::Accepted);
+        assert_eq!(status(peer.client), OrderStatus::Accepted);
+        assert_protected_position(&cache.borrow());
+        cancel_order(&cache, target.client, requested_at);
+        assert_eq!(broker.deletes.recv().await.unwrap(), target.venue.as_str());
+
+        // Only the requested leg's cancellation reaches the private stream.
+        socket.send(close(&target.row)).await.unwrap();
+        let first = events.cancels.recv().await.unwrap();
+        assert_eq!(first.client_order_id, target.client);
+        assert_eq!(first.venue_order_id, Some(target.venue));
+        assert_eq!(first.ts_event, requested_at);
+        assert!(!first.reconciliation);
+        broker.closed.send(true).unwrap();
+
+        // Only the peer's own order record confirms its cancellation.
+        let (id, release) = broker.lookups.recv().await.unwrap();
+        assert_eq!(broker.listings.try_recv().unwrap(), "open");
+        assert_eq!(id, peer.venue.as_str());
+        assert_eq!(status(target.client), OrderStatus::Canceled);
+        assert_eq!(status(peer.client), OrderStatus::Accepted);
+        assert!(events.cancels.try_recv().is_err());
+        assert!(broker.deletes.try_recv().is_err());
+        release.send(()).unwrap();
+        let second = events.cancels.recv().await.unwrap();
+        assert_eq!(second.client_order_id, peer.client);
+        assert_eq!(second.venue_order_id, Some(peer.venue));
+        assert_eq!(second.ts_event, now);
+        assert!(second.reconciliation);
+
+        // A later order on the same socket confirms the replay has been processed.
+        socket.send(close(&peer.row)).await.unwrap();
+        let mut marker = order("AFTER-REPLAY", false);
+        marker["status"] = json!("expired");
+        marker["updated_at"] = json!(now.to_rfc3339());
+        socket.send(close(&marker)).await.unwrap();
+        wait_until_async(
+            || async {
+                cache
+                    .borrow()
+                    .order_ref(&"AFTER-REPLAY".into())
+                    .is_some_and(|order| order.status() == OrderStatus::Expired)
+            },
+            Duration::from_secs(3),
+        )
+        .await;
+        handle.stop();
+        socket
+    };
+    let (result, _socket) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(node.run(), fixture)
+    })
+    .await
+    .expect("OCO cancellation recovery stalled");
+    result.unwrap();
+    assert!(
+        broker.deletes.try_recv().is_err(),
+        "Unexpected extra cancel request"
+    );
+    assert!(
+        events.cancels.try_recv().is_err(),
+        "Duplicate strategy cancel"
+    );
+    assert!(events.fills.try_recv().is_err());
+    {
+        let cache = cache.borrow();
+        assert_protected_position(&cache);
+        for leg in [target, peer] {
+            let order = cache.order_ref(&leg.client).unwrap();
+            assert_eq!(order.status(), OrderStatus::Canceled);
+            assert_eq!(order.venue_order_id(), Some(leg.venue));
+            assert_eq!(order.filled_qty(), Quantity::from(0));
+            assert!(order.trade_ids().is_empty());
+        }
+    }
+    node.dispose();
+    server.abort();
 }
 
 #[rstest]
@@ -166,7 +467,7 @@ async fn targeted_lookup_preserves_newer_stream_evidence(
     #[case] status: StatusCode,
 ) {
     let (deletes, mut canceled) = mpsc::unbounded_channel();
-    let app = periodic_broker()
+    let app = periodic_broker(json!([]))
         .route("/v2/orders", get(|| async { Json(json!([])) }))
         .route(
             "/v2/orders/{id}",
@@ -330,7 +631,7 @@ async fn periodic_reconciliation_recovers_fills_once(
     let (held, mut holding) = mpsc::unbounded_channel();
     let (del, mut deleted) = mpsc::unbounded_channel();
     let status_held = held.clone();
-    let app = periodic_broker()
+    let app = periodic_broker(json!([]))
         .route(
             "/v2/orders",
             get(move || {
@@ -396,22 +697,14 @@ async fn periodic_reconciliation_recovers_fills_once(
         );
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client_id = ClientId::from("ALPACA");
     let strategy_id = StrategyId::from("PERIODIC-001");
-    let (mut node, account, mut recv) = periodic_node(&http, &ws, strategy_id, 0);
+    let (mut node, account, events) = periodic_node(&http, &ws, strategy_id, 0);
+    let mut recv = events.fills;
     let server = tokio::spawn(axum::serve(http, app).into_future());
     let handle = node.handle();
     let cache = node.kernel().cache();
     if managed {
-        let instrument = InstrumentId::from("SPY.ALPACA");
-        cache
-            .borrow_mut()
-            .add_instrument(InstrumentAny::Equity(Equity {
-                id: instrument,
-                raw_symbol: instrument.symbol,
-                ..equity_aapl()
-            }))
-            .unwrap();
+        let instrument = cache_spy(&cache);
         for (id, qty) in [("TARGET", 2_u32), ("RESTING", 1)] {
             let mut builder = OrderTestBuilder::new(if id == "RESTING" {
                 OrderType::Limit
@@ -423,28 +716,14 @@ async fn periodic_reconciliation_recovers_fills_once(
                     .price(Price::from("450.00"))
                     .time_in_force(TimeInForce::Gtc);
             }
-            let mut cached = builder
+            let cached = builder
                 .instrument_id(instrument)
                 .trader_id(TraderId::from("TRADER-001"))
                 .strategy_id(strategy_id)
                 .client_order_id(ClientOrderId::from(id))
                 .quantity(Quantity::from(qty))
                 .build();
-            cached
-                .apply(TestOrderEventStubs::submitted(&cached, account))
-                .unwrap();
-            let OrderEventAny::Accepted(mut acceptance) =
-                TestOrderEventStubs::accepted(&cached, account, VenueOrderId::from(id))
-            else {
-                unreachable!("Expected cached order acceptance");
-            };
-            acceptance.ts_event = now;
-            acceptance.ts_init = now;
-            cached.apply(OrderEventAny::Accepted(acceptance)).unwrap();
-            cache
-                .borrow_mut()
-                .add_order(cached, None, Some(client_id), false)
-                .unwrap();
+            cache_accepted_order(&cache, cached, account, id.into(), now);
         }
     }
     let fixture = async {
@@ -616,19 +895,13 @@ async fn periodic_reconciliation_recovers_predecessor_fill(
     } else {
         0
     };
-    let (mut node, account, mut fills) = periodic_node(&http, &ws, strategy, threshold);
+    let (mut node, account, events) = periodic_node(&http, &ws, strategy, threshold);
+    let mut fills = events.fills;
     let cache = node.kernel().cache();
     let local = ClientOrderId::from("A");
     let instrument = InstrumentId::from("SPY.ALPACA");
     if managed {
-        cache
-            .borrow_mut()
-            .add_instrument(InstrumentAny::Equity(Equity {
-                id: instrument,
-                raw_symbol: instrument.symbol,
-                ..equity_aapl()
-            }))
-            .unwrap();
+        cache_spy(&cache);
         let original = OrderTestBuilder::new(OrderType::Limit)
             .trader_id(node.kernel().trader_id())
             .strategy_id(strategy)
@@ -680,7 +953,7 @@ async fn periodic_reconciliation_recovers_predecessor_fill(
     let replaced = Arc::new(AtomicBool::new(false));
     let advanced = replaced.clone();
     let (cancel, mut canceled) = mpsc::unbounded_channel();
-    let app = periodic_broker()
+    let app = periodic_broker(json!([]))
         .route(
             "/v2/orders",
             get(async move || {
