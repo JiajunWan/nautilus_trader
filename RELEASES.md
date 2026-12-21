@@ -6,11 +6,15 @@ Released on TBD (UTC).
 
 - Added portable bindings for `Strategy::modify_order`, `ExecutionAlgorithm::spawn_limit`, and `ExecutionAlgorithm::submit_order`
 - Added `shutdown.reason` to backtest result summaries (#5913), thanks for reporting @luk911
+- Added `SplitAlgorithm` for immediate quantity-capped market and limit order splitting
 - Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
+- Added Lighter Core binary options REST event queries and typed REST and WebSocket wire models
+- Added opt-in Lighter Core binary options event discovery and `BinaryOption` instrument mapping
 - Added Polymarket `--v2-pusd-max` for maximum V2 pUSD approvals from an EOA
 
 ### Breaking Changes
 
+- Removed Python `PositionStatusReport.strategy_id`. Use `instrument_id` for the value it returned
 - Removed Hyperliquid `WsDispatchState::buffer_submission_rejection`. Route reports via `dispatch_order_event`
 - Renamed Polymarket `parse_trade_tick` to `parse_trade`
 - Changed `RateLimiter::await_keys_ready` to return `Result`. Handle `BurstCapacityError`
@@ -27,6 +31,9 @@ Released on TBD (UTC).
 - Changed live startup and `ExecutionManager` to reject origin conflicts. Check cached IDs and config, thanks @Tickwhiz
 - Changed Polymarket `parse_trade` and `determine_trade_id`. Pass a mutable suffix map per trade stream
 - Changed Binance Spot `BinanceSpotWsTradingMessage`. Handle `CancelReplaceListAccepted` and `RequestNotSent` in exhaustive matches
+- Changed Lighter `LighterWsFrame`. Handle new variants and match `Positions` or `Malformed` for `bo_positions`
+- Changed Lighter `LighterOrderMarketType`. Handle the `BinaryOptions` variant in exhaustive matches
+- Changed Lighter `LighterAccountDetail`. Set `bo_positions: None` when no payload is available
 
 ### Security
 
@@ -39,6 +46,8 @@ Released on TBD (UTC).
 - Fixed TLS socket frames getting stuck under backpressure during sends and reconnect replay
 - Fixed R2 publishing to keep the newest complete `develop` build and exclude partial uploads from the wheel index
 - Fixed Python `LiveNode.add_strategy_from_config()` ignoring `oms_type` (#5910), thanks for reporting @Tickwhiz
+- Fixed Python `LiveNode.dispose()` ignoring writer close errors, including failed catalog promotion
+- Fixed node disposal skipping remaining components after hook failures and swallowing cleanup errors
 - Fixed double-counting fills for orders pending cancellation at startup (#5908), thanks for reporting @Tickwhiz
 - Fixed replay adding exposure for NETTING fills already in a position snapshot by clearing their `position_id`
 - Fixed Redis cache loads failing after an interrupted currency write (#5886), thanks @zhaow-de
@@ -47,11 +56,22 @@ Released on TBD (UTC).
 - Fixed active synthetic quote and trade feeds ignoring formula and component updates
 - Fixed internal bar aggregation failing to start for synthetic instruments
 - Fixed synthetic formulas treating numeric component IDs as constants
+- Fixed historical data requests with `skip_catalog_data` failing on catalog coverage lookup errors
 - Fixed `BacktestNode` build failures from changed instrument definitions at different `ts_init` values
 - Fixed backtest venue validation and instrument setup to use the same explicit bar types as replay
 - Fixed premature and double rounding when deserializing decimals in scientific notation
 - Fixed `YieldCurve::get_rate` returning the previous tenor's rate for closely spaced tenors
 - Fixed `iso8601_to_unix_nanos` accepting numeric strings as Unix timestamps
+- Fixed Feather staging for native Windows UNC paths and explicit UNC file URIs
+- Fixed L1 books keeping worse prices from depth snapshots
+- Fixed L3 `OrderBook` best sizes to sum each level and return `None` when the exact total cannot fit
+- Fixed C `orderbook_get_quantity_at_level` aborts on invalid queries. Check for `QUANTITY_UNDEF`
+- Fixed C `orderbook_get_all_crossed_levels` aborts on invalid queries. Check for a null `CVec.ptr`
+- Fixed Python order books applying deltas and depth snapshots for other instruments
+- Fixed incorrect scaling of order book quantities and quote midpoints at 17 and 18 decimal places
+- Fixed bid and ask rounding skipping valid prices on fixed and tiered tick grids
+- Fixed `BetPosition` realized PnL when reversing a position
+- Fixed pending order commands restoring `PARTIALLY_FILLED` after all fills were voided
 - Fixed Binance Futures algo order rejections dropping the venue reason
 - Fixed Binance Spot OCO list-status decoding after the SBE schema `3:6` rollout
 - Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing
@@ -61,6 +81,7 @@ Released on TBD (UTC).
 - Fixed Lighter WebSocket reports clearing another order's pending cancel when client order IDs collide
 - Fixed rejected OKX reduce-only stop and touched orders in net mode (#5932), thanks for reporting @luka7110-sketch
 - Fixed Polymarket public trade ID collisions by numbering each occurrence of the same trade hash
+- Fixed failed Polymarket data requests remaining pending (#5883), thanks for reporting @SaneSanders
 - Fixed Polymarket NEX taker fills failing on 32-byte hex trade IDs (#5918), thanks for reporting @Welith
 - Fixed Binance Spot REST cancels and WebSocket cancel-replace failing to decode order-list replies
 - Fixed Binance Spot losing trade IDs and fees when status precedes fills, thanks for reporting @oxarbitrage
@@ -75,6 +96,8 @@ Released on TBD (UTC).
 ### Internal Improvements
 
 - Optimized typed message publication
+- Optimized market data replay for backtests without simulation modules
+- Optimized order book snapshot export, market-by-order deletion, and price grouping
 - Upgraded `cargo-deny` tool to v0.22.3
 - Upgraded `cargo-hack` tool to v0.6.48
 - Upgraded `cargo-llvm-cov` tool to v0.9.4

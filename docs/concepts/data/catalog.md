@@ -215,11 +215,15 @@ With the `streaming` feature enabled, register catalogs through `LiveNodeConfig.
 `DataCatalogConfig` entries. Historical requests read available catalog intervals and request missing
 intervals from the data client.
 
+For historical requests routed by catalog coverage, such as quote, trade, and bar requests, set
+`params={"skip_catalog_data": True}` to skip catalog coverage checks and reads. The data client
+receives the full time window.
+
 Quote and trade requests with an explicit `params["schema"]` bypass catalog reads and write-back.
 Source schemas can change sampling or trade IDs, but catalog keys do not distinguish them.
 
 Set `params={"update_catalog": True}` to write successful source responses back to the catalog.
-Use `"catalog_name"` to select a registered catalog explicitly.
+You can combine it with `skip_catalog_data`. Use `"catalog_name"` to select a registered catalog.
 
 Write-back requires a client that reports completion explicitly, such as Databento, OKX, or a Python adapter.
 OKX reports completion only for instrument requests whose fetches and parsing all succeeded, and for bar, trade, and
@@ -442,8 +446,8 @@ All of these query methods use UNIX nanosecond time bounds and accept a DataFusi
 
 :::warning[Time-zone database mismatch]
 With the current `Cargo.lock`, DataFusion SQL temporal functions resolve named time zones with the
-transitive `chrono-tz` 0.10.4 database (IANA 2025b). Rust core time-zone operations use Jiff 0.2.38
-with its bundled IANA 2026e database. Zone results can differ when zone rules change or historical
+transitive `chrono-tz` 0.10.4 database (IANA 2025b). Rust core time-zone operations use Jiff 0.2.46
+with its bundled IANA 2026f database. Zone results can differ when zone rules change or historical
 data is corrected after 2025b until DataFusion migrates.
 
 Maintain the `chrono` and `chrono-tz` unmaintained advisory exceptions in `.cargo/audit.toml` and
