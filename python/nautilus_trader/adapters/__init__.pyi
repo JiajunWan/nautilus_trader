@@ -15,6 +15,7 @@ from . import deribit
 from . import derive
 from . import dydx
 from . import finfeed
+from . import gridnews
 from . import hyperliquid
 from . import interactive_brokers
 from . import kalshi
@@ -40,6 +41,7 @@ __all__ = [
     "derive",
     "dydx",
     "finfeed",
+    "gridnews",
     "hyperliquid",
     "interactive_brokers",
     "kalshi",

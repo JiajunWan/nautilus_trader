@@ -7,8 +7,12 @@ Released on TBD (UTC).
 - Added portable bindings for `Strategy::modify_order`, `ExecutionAlgorithm::spawn_limit`, and `ExecutionAlgorithm::submit_order`
 - Added `shutdown.reason` to backtest result summaries (#5913), thanks for reporting @luk911
 - Added `SplitAlgorithm` for immediate quantity-capped market and limit order splitting
+- Added reversible logging bypass for node sessions with a running writer via `logging_clear_bypass`
 - Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
+- Added GridNews adapter for historical search and live streaming of news and press releases
 - Added Lighter Core binary options REST event queries and typed REST and WebSocket wire models
+- Added Lighter Core binary options market data, lifecycle status, and execution-coordinated close barrier support
+- Added Lighter Core binary options limit and market order execution and taker-delay handling
 - Added opt-in Lighter Core binary options event discovery and `BinaryOption` instrument mapping
 - Added Polymarket `--v2-pusd-max` for maximum V2 pUSD approvals from an EOA
 
@@ -34,6 +38,11 @@ Released on TBD (UTC).
 - Changed Lighter `LighterWsFrame`. Handle new variants and match `Positions` or `Malformed` for `bo_positions`
 - Changed Lighter `LighterOrderMarketType`. Handle the `BinaryOptions` variant in exhaustive matches
 - Changed Lighter `LighterAccountDetail`. Set `bo_positions: None` when no payload is available
+- Changed Lighter `NautilusWsMessage`, `LighterWsChannel`, and `LighterWsChannelKind`. Handle `BinaryOptionMarketStats`
+- Changed Lighter `parse_trade_tick` to reject `market-settlement` rows. Filter them before parsing raw trades
+- Changed Polymarket `Error::Http` to add `retry_after_ms`. Update exhaustive patterns and literals
+- Changed Polymarket `Error` to add `NotSent`. Handle the variant in exhaustive matches
+- Changed Polymarket `PolymarketTradeReport` to add `match_time_micro`. Set it to `None` if unknown
 
 ### Security
 
@@ -92,6 +101,10 @@ Released on TBD (UTC).
 - Fixed Binance COIN-M instrument loading warnings for contracts in delivery
 - Fixed Polymarket NEX remainder cancels, duplicate cancel events, and FOK quantity rounding
 - Fixed Polymarket IOC limit orders staying submitted during venue post-only mode (#5943), thanks @SoYuCry
+- Fixed Polymarket retries counting HTTP 425 `Retry-After` waits against the request timeout
+- Fixed Polymarket rate-limit waits leaving unsent orders and cancels with unknown outcomes
+- Fixed Polymarket cancel retries rejecting cancels after an earlier attempt with an unknown outcome
+- Fixed Polymarket fill reports and mass status dropping fills in window boundary seconds
 
 ### Internal Improvements
 
@@ -108,25 +121,36 @@ Released on TBD (UTC).
 - Upgraded `uv` tool to v0.13.13
 - Upgraded `hadolint` pre-commit hook to v2.16.1
 - Upgraded `mermaid-lint` pre-commit hook to v0.68.0
-- Upgraded `ruff` pre-commit hook to v0.17.7
 - Upgraded `uv` pre-commit hook to v0.13.13
 - Upgraded `ahash` crate to v0.8.17
 - Upgraded `alloy` crate to v2.8.0
+- Upgraded `alloy-primitives` crate to v1.8.1
 - Upgraded `aws-lc-rs` crate to v1.20.0
+- Upgraded `databento` crate to v0.65.1
 - Upgraded `hyper` crate to v1.13.1
+- Upgraded `hyper-rustls` crate to v0.27.11
 - Upgraded `hyper-util` crate to v0.1.22
 - Upgraded `indexmap` crate to v2.15.0
+- Upgraded `pem` crate to v4.0.1
 - Upgraded `rand` crate to v0.10.5
 - Upgraded `rcgen` crate to v0.14.12
+- Upgraded `redis` crate to v1.8.5
 - Upgraded `rustls` crate to v0.23.49
 - Upgraded `serde` crate to v1.0.230
 - Upgraded `socket2` crate to v0.6.7
 - Upgraded `tokio` crate to v1.54.2
+- Upgraded `tracing` crate to v0.1.45
+- Upgraded `tracing-subscriber` crate to v0.3.24
+- Upgraded `pytest-xdist` package (test) to v3.9.0
+- Upgraded `ruff` package (dev) and pre-commit hook to v0.17.7
+- Upgraded `ty` package (dev) to v1.4.0
 - Upgraded `uvicorn` package (test) to v0.56.0
+- Upgraded `uvloop` package (test) to v0.24.0
 
 ### Documentation Updates
 
 - Added a delta-neutral options tutorial for Bybit, Deribit, Derive, and OKX with execution off by default
+- Updated Polymarket rate-limit docs for Data API v2, WebSocket connections, and the tier multiplier
 
 ### Deprecations
 

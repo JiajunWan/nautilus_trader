@@ -36,6 +36,7 @@ adapters = [
   "dep:nautilus-derive",
   "dep:nautilus-dydx",
   "dep:nautilus-finfeed",
+  "dep:nautilus-gridnews",
   "dep:nautilus-hyperliquid",
   "dep:nautilus-interactive-brokers",
   "dep:nautilus-kalshi",
@@ -82,6 +83,7 @@ extension-module = [
   "nautilus-dydx?/extension-module",
   "nautilus-execution/extension-module",
   "nautilus-finfeed?/extension-module",
+  "nautilus-gridnews?/extension-module",
   "nautilus-hyperliquid?/extension-module",
   "nautilus-indicators/extension-module",
   "nautilus-infrastructure/extension-module",
@@ -191,6 +193,7 @@ nautilus-deribit = { workspace = true, optional = true, features = ["python"] }
 nautilus-derive = { workspace = true, optional = true, features = ["python"] }
 nautilus-dydx = { workspace = true, optional = true, features = ["python"] }
 nautilus-finfeed = { workspace = true, optional = true, features = ["python"] }
+nautilus-gridnews = { workspace = true, optional = true, features = ["python"] }
 nautilus-hyperliquid = { workspace = true, optional = true, features = [
   "python",
 ] }

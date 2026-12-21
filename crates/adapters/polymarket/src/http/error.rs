@@ -74,13 +74,20 @@ pub enum Error {
     Decode(String),
 
     #[error("HTTP error {status}: {message}")]
-    Http { status: u16, message: String },
+    Http {
+        status: u16,
+        message: String,
+        retry_after_ms: Option<u64>,
+    },
 
     #[error("URL parse error: {0}")]
     UrlParse(#[from] url::ParseError),
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("not sent: {0}")]
+    NotSent(String),
 }
 
 impl Error {
@@ -142,6 +149,10 @@ impl Error {
         Self::BadRequest(msg.into())
     }
 
+    pub fn not_sent(msg: impl Into<String>) -> Self {
+        Self::NotSent(msg.into())
+    }
+
     pub fn exchange(msg: impl Into<String>) -> Self {
         Self::Exchange(msg.into())
     }
@@ -154,6 +165,15 @@ impl Error {
         Self::Http {
             status,
             message: message.into(),
+            retry_after_ms: None,
+        }
+    }
+
+    pub fn too_early_from_body(retry_after_ms: Option<u64>, body: &[u8]) -> Self {
+        Self::Http {
+            status: 425,
+            message: venue_error_message(body),
+            retry_after_ms,
         }
     }
 
@@ -204,7 +224,8 @@ impl Error {
             | Self::BadRequest(_)
             | Self::BurstExceeded { .. }
             | Self::Exchange(_)
-            | Self::UrlParse(_) => false,
+            | Self::UrlParse(_)
+            | Self::NotSent(_) => false,
         }
     }
 
@@ -216,6 +237,10 @@ impl Error {
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::RateLimit {
+                retry_after_ms: Some(retry_after_ms),
+                ..
+            }
+            | Self::Http {
                 retry_after_ms: Some(retry_after_ms),
                 ..
             } => Some(Duration::from_millis(*retry_after_ms)),

@@ -50,7 +50,7 @@ use crate::{
         parse::{
             checked_taker_trade_id, composite_trade_id_value, compute_commission,
             compute_commission_unrounded, determine_order_side, instrument_fee_exponent,
-            instrument_taker_fee, parse_timestamp,
+            instrument_taker_fee, parse_timestamp, parse_trade_match_time,
         },
         reconciliation::{
             checked_venue_order_id, validate_instrument_binding, validate_price_evidence,
@@ -279,7 +279,8 @@ fn admit_owned_legs(
 /// their exact wire precision rather than the instrument precision. A price off the instrument
 /// precision only by settlement rounding snaps to it on both transports. `match_time_source`
 /// keeps the raw `match_time` for validation messages, and `ts_event` is the venue match
-/// timestamp parsed from it, with the WebSocket `timestamp` as fallback.
+/// timestamp parsed from it, refined by REST `match_time_micro` and falling back to the
+/// WebSocket `timestamp`.
 /// Counterparty executions used to aggregate a taker fill allow historical price precision on
 /// both transports; the resulting fill must preserve the settlement notional.
 struct NormalizedTrade<'a> {
@@ -350,7 +351,7 @@ fn normalize_rest(trade: &PolymarketTradeReport) -> NormalizedTrade<'_> {
         maker_orders: &trade.maker_orders,
         from_rest: true,
         match_time_source: &trade.match_time,
-        ts_event: parse_timestamp(&trade.match_time),
+        ts_event: parse_trade_match_time(trade),
     }
 }
 
@@ -408,13 +409,6 @@ fn admit_taker_leg(
             &format!("taker trade {} size", trade.id),
             false,
         )?;
-        let last_px = validate_price(
-            trade,
-            trade.taker_price,
-            trade.taker_size,
-            instrument,
-            &format!("taker trade {} price", trade.id),
-        )?;
         // Fee inputs are the wire size and price; snapped last_px can cross the 5-decimal floor
         let retained = ctx
             .fee_bases
@@ -429,7 +423,15 @@ fn admit_taker_leg(
             }
         };
 
+        // With counterparty evidence the top-level price is unused, and the venue can report it as 1
         let (last_px, commission) = if matches.is_empty() {
+            let last_px = validate_price(
+                trade,
+                trade.taker_price,
+                trade.taker_size,
+                instrument,
+                &format!("taker trade {} price", trade.id),
+            )?;
             let commission = compute_commission(
                 basis.rate,
                 basis.exponent,
@@ -1116,6 +1118,44 @@ mod tests {
         let error = admit_trade_evidence(evidence, &context(&instruments)).unwrap_err();
 
         assert!(error.to_string().contains(message), "{error}");
+    }
+
+    #[rstest]
+    #[case::zero("0")]
+    #[case::one("1")]
+    fn taker_ignores_boundary_top_level_price_only_with_matches(
+        #[case] price: &str,
+        #[values(false, true)] with_matches: bool,
+        #[values(false, true)] rest: bool,
+    ) {
+        let instruments = instruments();
+        let mut trade = multilevel_trade(true, false);
+        trade.price = price.to_string();
+        if !with_matches {
+            trade.maker_orders.clear();
+        }
+
+        let report: PolymarketTradeReport =
+            serde_json::from_value(serde_json::to_value(&trade).unwrap()).unwrap();
+        let evidence = if rest {
+            TradeEvidence::Rest(&report)
+        } else {
+            TradeEvidence::Stream(&trade)
+        };
+
+        let result = admit_trade_evidence(evidence, &context(&instruments));
+
+        if with_matches {
+            let admitted = result.unwrap();
+            assert_eq!(admitted.legs[0].last_qty.as_decimal(), dec!(40));
+            assert_eq!(admitted.legs[0].last_px.as_decimal(), dec!(0.99225));
+            assert_eq!(admitted.legs[0].commission.as_decimal(), dec!(0.01537));
+        } else {
+            assert!(
+                matches!(result, Err(AdmissionError::Invalid(_))),
+                "{result:?}"
+            );
+        }
     }
 
     #[rstest]
