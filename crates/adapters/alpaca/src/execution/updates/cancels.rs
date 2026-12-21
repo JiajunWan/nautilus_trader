@@ -26,7 +26,7 @@ use nautilus_model::{
 };
 use tokio::sync::oneshot;
 
-use super::{BrokerOrder, OrderState};
+use super::{BrokerOrder, OrderState, awaits_acceptance};
 
 type CancelTarget = Result<Option<VenueOrderId>, &'static str>;
 
@@ -65,6 +65,20 @@ impl std::fmt::Debug for PendingCancel {
 }
 
 impl OrderState {
+    pub(in crate::execution) fn is_cancel_all_target(&self, order: &OrderAny) -> bool {
+        let id = order.client_order_id();
+
+        if order.has_pending_cancel_command() || self.cancels.waiting.contains_key(&id) {
+            return false;
+        }
+
+        // Open orders can be imported directly into the cache. Earlier states need a local handoff.
+        order.is_open()
+            || (self.index.current.contains_key(&id)
+                && order.emulation_trigger().is_none()
+                && awaits_acceptance(order.status()))
+    }
+
     pub(in crate::execution) fn plan_cancel(
         &mut self,
         order: &OrderAny,

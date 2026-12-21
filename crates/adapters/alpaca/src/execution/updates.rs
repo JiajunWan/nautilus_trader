@@ -188,6 +188,14 @@ pub(super) fn cached_fill_quantities(order: &OrderAny) -> HashMap<VenueOrderId, 
     quantities
 }
 
+fn awaits_acceptance(status: OrderStatus) -> bool {
+    // We can register the order before the cache processes OrderSubmitted
+    matches!(
+        status,
+        OrderStatus::Initialized | OrderStatus::Released | OrderStatus::Submitted
+    )
+}
+
 fn can_compact(order: &OrderAny) -> bool {
     // Groups and spreads still use the order definition to resolve legs and late updates
     order.order_list_id().is_none()
@@ -978,16 +986,15 @@ impl OrderState {
         };
 
         let ts_event = stream_time.map_or_else(|| snapshot.last_update_time(), Ok)?;
-        if matches!(
-            tracked.status,
-            OrderStatus::Initialized | OrderStatus::Submitted
-        ) && matches!(
-            status,
-            OrderStatus::Accepted
-                | OrderStatus::PendingCancel
-                | OrderStatus::Filled
-                | OrderStatus::Expired
-        ) {
+        if awaits_acceptance(tracked.status)
+            && matches!(
+                status,
+                OrderStatus::Accepted
+                    | OrderStatus::PendingCancel
+                    | OrderStatus::Filled
+                    | OrderStatus::Expired
+            )
+        {
             // An expiry can be the first confirmation, but its timestamp is the close time
             let ts_accepted = match stream_time {
                 Some(ts) if status != OrderStatus::Expired => ts,
@@ -1578,11 +1585,8 @@ impl OrderState {
             return Ok(false);
         }
 
-        let awaiting_acceptance = tracked.active_venue_id.is_none()
-            || matches!(
-                tracked.status,
-                OrderStatus::Initialized | OrderStatus::Submitted
-            );
+        let awaiting_acceptance =
+            tracked.active_venue_id.is_none() || awaits_acceptance(tracked.status);
         // A held exit can be canceled before it ever becomes active.
         let confirms_acceptance = matches!(update.event.as_str(), "new" | "accepted")
             || update.is_fill()

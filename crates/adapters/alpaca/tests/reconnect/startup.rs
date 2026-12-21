@@ -376,7 +376,7 @@ impl DataActor for ClosingStrategy {
 
 nautilus_strategy!(ClosingStrategy);
 
-fn accepted_order(
+pub(super) fn accepted_order(
     trader: TraderId,
     strategy: StrategyId,
     account: AccountId,

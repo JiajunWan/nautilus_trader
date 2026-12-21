@@ -15,7 +15,9 @@
 
 use nautilus_common::{
     actor::DataActor,
-    messages::execution::{BatchCancelOrders, CancelOrder, GenerateOrderStatusReport, ModifyOrder},
+    messages::execution::{
+        BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateOrderStatusReport, ModifyOrder,
+    },
 };
 use nautilus_live::{
     builder::LiveNodeBuilder,
@@ -28,6 +30,9 @@ use nautilus_model::{
 use nautilus_trading::{Strategy, StrategyConfig, StrategyCore, nautilus_strategy};
 
 use super::*;
+
+#[path = "cancel_all.rs"]
+mod cancel_all;
 
 #[path = "cancel_rejections.rs"]
 mod rejections;
@@ -845,6 +850,7 @@ async fn reconnect_cancels_the_latest_replacement(
     #[case] class: &'static str,
     #[case] pending: Option<&str>,
     #[case] in_window: bool,
+    #[values(false, true)] cancel_all: bool,
 ) {
     use nautilus_model::orders::stubs::TestOrderEventStubs;
 
@@ -998,20 +1004,37 @@ async fn reconnect_cancels_the_latest_replacement(
         assert_eq!(report.client_order_id, Some(local));
         assert_eq!(report.venue_order_id, VenueOrderId::from("C"));
         assert_eq!(report.price, Some(Price::from("122")));
-        client
-            .cancel_order(CancelOrder::new(
-                trader,
-                Some(client_id),
-                strategy,
-                instrument,
-                local,
-                Some("A".into()),
-                UUID4::new(),
-                0.into(),
-                None,
-                None,
-            ))
-            .unwrap();
+
+        if cancel_all {
+            client
+                .cancel_all_orders(CancelAllOrders::new(
+                    trader,
+                    Some(client_id),
+                    strategy,
+                    instrument,
+                    None,
+                    UUID4::new(),
+                    0.into(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+        } else {
+            client
+                .cancel_order(CancelOrder::new(
+                    trader,
+                    Some(client_id),
+                    strategy,
+                    instrument,
+                    local,
+                    Some("A".into()),
+                    UUID4::new(),
+                    0.into(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+        }
         assert_eq!(deleted.recv().await.unwrap(), "C");
     };
 

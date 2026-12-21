@@ -27,7 +27,7 @@ use nautilus_common::{
 };
 use nautilus_model::{
     enums::{AccountType, OptionKind, OrderSide, OrderStatus, OrderType, TimeInForce},
-    events::OrderEventAny,
+    events::{OrderEventAny, order::spec::OrderReleasedSpec},
     identifiers::{TraderId, new_generic_spread_id},
     instruments::OptionContract,
     orders::OrderTestBuilder,
@@ -769,6 +769,7 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
     #[case] symbols: [&'static str; 2],
     #[case] asset_class: AssetClass,
     #[case] extended: bool,
+    #[values(false, true)] released: bool,
 ) {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -843,7 +844,7 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
     };
     for &(name, side, price, reduce_only, filled) in orders {
         let mut builder = OrderTestBuilder::new(OrderType::Limit);
-        let order = builder
+        let mut order = builder
             .instrument_id(id)
             .client_order_id(ClientOrderId::from(name))
             .side(side)
@@ -852,6 +853,15 @@ async fn submits_and_reconciles_combo_parent_and_leg_fills_then_cancels_by_paren
             .time_in_force(TimeInForce::Day)
             .reduce_only(reduce_only)
             .build();
+        if released {
+            let event = OrderReleasedSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(id)
+                .client_order_id(order.client_order_id())
+                .build();
+            order.apply(OrderEventAny::Released(event)).unwrap();
+        }
         let mut cmd = SubmitOrder::from_order(
             &order,
             trader_id,

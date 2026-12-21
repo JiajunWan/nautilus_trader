@@ -509,6 +509,71 @@ impl AlpacaExecutionClient {
         Ok((venue_id, payload))
     }
 
+    fn cancel_all_targets(&self, cmd: &CancelAllOrders) -> anyhow::Result<Vec<CancelOrder>> {
+        let cache = self.core.cache();
+        let venue = Some(&*ALPACA);
+        let instrument = Some(&cmd.instrument_id);
+        let account = Some(&self.core.account_id);
+        let open = cache.iter_client_order_ids_open(venue, instrument, None, account);
+        let inflight = cache.iter_client_order_ids_inflight(venue, instrument, None, account);
+
+        // A dispatched order can still lack an account until OrderSubmitted reaches the cache.
+        let dispatched = cache
+            .iter_client_order_ids_active_local(venue, instrument, None, None)
+            .filter(|id| cache.is_order_dispatched(id));
+        let mut ids: Vec<_> = open.chain(inflight).chain(dispatched).collect();
+        ids.sort_unstable();
+        ids.dedup();
+
+        let state = self.order_state()?;
+        let mut cancels = Vec::new();
+
+        for id in ids {
+            let Some(order) = cache.order_ref(&id) else {
+                continue;
+            };
+
+            if cache.client_id(&id) != Some(&self.core.client_id)
+                || order
+                    .account_id()
+                    .is_some_and(|id| id != self.core.account_id)
+                || cmd
+                    .order_side
+                    .is_some_and(|side| side != order.order_side())
+                || !state.is_cancel_all_target(&order)
+            {
+                continue;
+            }
+
+            cancels.push(CancelOrder::new(
+                cmd.trader_id,
+                cmd.client_id,
+                order.strategy_id(),
+                cmd.instrument_id,
+                id,
+                order.venue_order_id(),
+                cmd.causation_id.unwrap_or(cmd.command_id),
+                cmd.ts_init,
+                cmd.params.clone(),
+                cmd.correlation_id,
+            ));
+        }
+
+        Ok(cancels)
+    }
+
+    fn dispatch_cancel_orders(&self, cancels: Vec<CancelOrder>) -> anyhow::Result<()> {
+        let mut first_error = None;
+
+        for cancel in cancels {
+            if let Err(e) = self.cancel_order(cancel) {
+                first_error.get_or_insert(e);
+            }
+        }
+
+        first_error.map_or(Ok(()), Err)
+    }
+
     fn ensure_trading_ready(&self) -> anyhow::Result<()> {
         if self.is_connected() {
             return Ok(());
@@ -1002,41 +1067,11 @@ impl ExecutionClient for AlpacaExecutionClient {
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
-        let orders: Vec<(ClientOrderId, Option<VenueOrderId>)> = self
-            .core
-            .cache()
-            .orders_open_refs(
-                Some(&*ALPACA),
-                Some(&cmd.instrument_id),
-                Some(&cmd.strategy_id),
-                Some(&self.core.account_id),
-                cmd.order_side,
-            )
-            .iter()
-            .map(|order| (order.client_order_id(), order.venue_order_id()))
-            .collect();
-        for (client_id, venue_id) in orders {
-            self.cancel_order(CancelOrder::new(
-                cmd.trader_id,
-                cmd.client_id,
-                cmd.strategy_id,
-                cmd.instrument_id,
-                client_id,
-                venue_id,
-                cmd.causation_id.unwrap_or(cmd.command_id),
-                cmd.ts_init,
-                cmd.params.clone(),
-                cmd.correlation_id,
-            ))?;
-        }
-        Ok(())
+        self.dispatch_cancel_orders(self.cancel_all_targets(&cmd)?)
     }
 
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
-        for cancel in cmd.cancels {
-            self.cancel_order(cancel)?;
-        }
-        Ok(())
+        self.dispatch_cancel_orders(cmd.cancels)
     }
 
     fn generate_order_status_report_task(

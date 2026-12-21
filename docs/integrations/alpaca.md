@@ -506,6 +506,20 @@ standard Nautilus modification command.
 
 See [Alpaca's replace endpoint](https://docs.alpaca.markets/us/reference/patchorderbyorderid-1).
 
+### Cancel all orders
+
+Use `strategy_only=True` to cancel only the calling strategy's orders. With
+`strategy_only=False`, the selected Alpaca client takes a snapshot of matching
+orders across strategies for its account, the instrument, and the optional
+order side. **This includes imported manual orders owned by `EXTERNAL`.**
+Orders outside the cache and orders submitted after the snapshot stay untouched.
+
+The snapshot includes orders already dispatched to Alpaca, even before
+`OrderSubmitted` reaches the cache. The client skips pending cancels and
+sends an individual DELETE for each confirmed target. A delay or rejection
+on one order does not block the others. The adapter never calls Alpaca's
+account-wide cancel endpoint.
+
 ### Cancel during submission or replacement
 
 Use the strategy's original client order ID. Alpaca sends one DELETE for a
