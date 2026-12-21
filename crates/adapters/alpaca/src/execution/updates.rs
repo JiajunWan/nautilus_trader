@@ -24,11 +24,11 @@ use ahash::AHashMap;
 use anyhow::{Context, ensure};
 pub(super) use cancels::CancelRoute;
 use nautilus_common::{cache::fifo::FifoCacheMap, messages::ExecutionReport};
-use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::{ExecutionEventEmitter, execution::failure::CommandFailure};
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus},
-    events::OrderEventAny,
+    events::{OrderEventAny, OrderUpdated},
     identifiers::{AccountId, ClientOrderId, InstrumentId, OrderListId, TradeId, VenueOrderId},
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport},
@@ -303,6 +303,8 @@ impl TrackedOrder {
 #[derive(Debug, Default)]
 pub(super) struct OrderState {
     pub(super) startup: StartupFills,
+    // Confirmed bindings survive a canceled read, so their undelivered updates must too
+    pub(super) startup_updates: Vec<(VenueOrderId, OrderUpdated)>,
     tracked: AHashMap<ClientOrderId, TrackedOrder>,
     terminal: AHashMap<ClientOrderId, TerminalOrder>,
     index: OrderIndex,
@@ -834,11 +836,10 @@ impl OrderState {
             return Ok(());
         };
         let venue_id = order.venue_id()?;
-        if tracked.status.is_closed()
-            || tracked
-                .active_venue_id
-                .is_none_or(|active| active == venue_id || active.as_str() != predecessor)
-        {
+        let Some(active) = tracked.active_venue_id else {
+            return Ok(());
+        };
+        if tracked.status.is_closed() || active == venue_id || active.as_str() != predecessor {
             return Ok(());
         }
         let combo = order.is_combo().then_some(&tracked.order);
@@ -853,16 +854,36 @@ impl OrderState {
                 && report.order_side == Some(tracked.order.order_side()),
             "Alpaca replacement {venue_id} does not match order {client_id}",
         );
-        tracked.set_venue_id(venue_id, &mut self.index);
-        emitter.emit_order_updated(
-            &tracked.order,
-            venue_id,
+        // Keep a successor behind an undelivered predecessor across an interrupted read
+        let startup = combo.is_none()
+            && tracked.order.venue_order_id().is_some()
+            && (self.startup.collects_replacements(report.instrument_id)
+                || self.startup_updates.iter().any(|(_, pending)| {
+                    pending.client_order_id == client_id && pending.venue_order_id == Some(active)
+                }));
+        let update = OrderUpdated::new(
+            emitter.trader_id(),
+            tracked.order.strategy_id(),
+            report.instrument_id,
+            client_id,
             report.quantity,
+            UUID4::new(),
+            stream_time.unwrap_or(report.ts_last),
+            super::now(),
+            startup,
+            Some(venue_id),
+            Some(emitter.account_id()),
             report.price,
             report.trigger_price,
             None,
-            stream_time.unwrap_or(report.ts_last),
+            false,
         );
+        tracked.set_venue_id(venue_id, &mut self.index);
+        if startup {
+            self.startup_updates.push((active, update));
+        } else {
+            emitter.send_order_event(OrderEventAny::Updated(update));
+        }
         Ok(())
     }
 

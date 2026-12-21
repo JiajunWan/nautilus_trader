@@ -18,6 +18,10 @@
 use std::sync::OnceLock;
 
 use nautilus_common::testing::wait_until_async;
+use nautilus_model::events::{
+    OrderUpdated,
+    order::spec::{OrderPendingCancelSpec, OrderPendingUpdateSpec},
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{super::connect, *};
@@ -70,6 +74,358 @@ fn activity(symbol: &str, id: &str, ts: UnixNanos) -> Value {
         "id":format!("trade-{id}"), "order_id":id, "symbol":symbol, "side":"buy",
         "qty":"1", "cum_qty":"1", "price":"100.00", "transaction_time":ts.to_rfc3339()
     })
+}
+
+fn replacement_order(trader: TraderId, strategy: StrategyId, account: AccountId) -> OrderAny {
+    let id = ClientOrderId::from("ORIGINAL");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(trader)
+        .strategy_id(strategy)
+        .instrument_id("AAPL.ALPACA".into())
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .price(Price::from("100"))
+        .quantity(Quantity::from(1))
+        .build();
+    accept_order(order, account, "A")
+}
+
+fn replacement_history(executed: UnixNanos, multihop: bool) -> (Router, FillReads, Value) {
+    let row = |id: &str, previous: Option<&str>, next: Option<&str>, status, qty, filled| {
+        json!({
+            "id":id,"client_order_id":if id == "A" {"ORIGINAL"} else {id},
+            "replaces":previous,"replaced_by":next,"symbol":"AAPL","asset_class":"us_equity",
+            "type":"limit","side":"buy","time_in_force":"day","limit_price":"100",
+            "status":status,"qty":qty,"filled_qty":filled,
+            "created_at":(executed - DurationNanos::from_secs(10)).to_rfc3339(),
+            "updated_at":executed.to_rfc3339(),
+        })
+    };
+    let mut rows = vec![row("A", None, Some("B"), "replaced", "1", "0")];
+    let qty = if multihop { "1" } else { "2" };
+    let mut trade = row(
+        "B",
+        Some("A"),
+        None,
+        if multihop {
+            "partially_filled"
+        } else {
+            "filled"
+        },
+        "2",
+        qty,
+    );
+    trade["filled_avg_price"] = json!("100");
+    if multihop {
+        rows.push(row("B", Some("A"), Some("C"), "replaced", "2", "1"));
+        rows.push(row("C", Some("B"), None, "canceled", "3", "1"));
+    } else {
+        trade["filled_at"] = json!(executed.to_rfc3339());
+        rows.push(trade.clone());
+    }
+    let (app, reads) = account_api("AAPL", "us_equity", qty);
+    let app = app.route(
+        "/v2/orders",
+        get(move |Query(q): Query<HashMap<String, String>>| {
+            // The completed replacement is invisible to connect's working order lookup
+            let history = if q["status"] == "open" {
+                vec![]
+            } else {
+                rows.clone()
+            };
+            async move { Json(history) }
+        }),
+    );
+    (app, reads, trade)
+}
+
+#[derive(Debug)]
+struct ReplacementObserver {
+    core: StrategyCore,
+    observations: mpsc::UnboundedSender<OrderAny>,
+}
+
+impl DataActor for ReplacementObserver {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let order = self.cache().order(&"ORIGINAL".into()).unwrap();
+        self.observations.send(order).unwrap();
+        Ok(())
+    }
+}
+
+nautilus_strategy!(ReplacementObserver, {
+    fn on_order_updated(&mut self, event: OrderUpdated) {
+        let order = self.cache().order(&event.client_order_id).unwrap();
+        self.observations.send(order).unwrap();
+    }
+});
+
+#[rstest]
+#[tokio::test]
+async fn startup_applies_replacement_before_fills(
+    #[values(false, true)] late: bool,
+    #[values(false, true)] cancel: bool,
+) {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = AlpacaExecutionClientConfig::builder()
+        .api_key("fixture-key".into())
+        .api_secret("fixture-secret".into())
+        .base_url_http(format!("http://{}", http.local_addr().unwrap()))
+        .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
+        .build();
+    let account = config.account_id;
+    let executed = get_atomic_clock_realtime().get_time_ns() - DurationNanos::from_secs(10);
+    let (app, mut reads, successor) = replacement_history(executed, false);
+    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let strategy = StrategyId::from("RECOVERY-001");
+    let client = ClientId::from("ALPACA");
+    let mut node = LiveNodeBuilder::from_config(LiveNodeConfig {
+        delay_post_stop: Duration::ZERO,
+        ..Default::default()
+    })
+    .unwrap()
+    .with_reconciliation_lookback_mins(5)
+    .add_exec_client(
+        Some(client.to_string()),
+        Box::new(AlpacaExecutionClientFactory),
+        Box::new(config),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let cache = node.kernel().cache();
+    let mut equity = equity_aapl();
+    equity.id = "AAPL.ALPACA".into();
+    let instrument = equity.id;
+    cache.borrow_mut().add_instrument(equity.into()).unwrap();
+    let trader = node.kernel().trader_id();
+    let id = ClientOrderId::from("ORIGINAL");
+    let mut order = replacement_order(trader, strategy, account);
+    let update = OrderPendingUpdateSpec::builder()
+        .trader_id(trader)
+        .strategy_id(strategy)
+        .instrument_id(instrument)
+        .client_order_id(id)
+        .account_id(account)
+        .venue_order_id("A".into())
+        .build();
+    order.apply(OrderEventAny::PendingUpdate(update)).unwrap();
+    if cancel {
+        let pending = OrderPendingCancelSpec::builder()
+            .trader_id(trader)
+            .strategy_id(strategy)
+            .instrument_id(instrument)
+            .client_order_id(id)
+            .account_id(account)
+            .venue_order_id("A".into())
+            .build();
+        order.apply(OrderEventAny::PendingCancel(pending)).unwrap();
+    }
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(client), false)
+        .unwrap();
+    let (observations, mut observed) = mpsc::unbounded_channel();
+    node.add_strategy(ReplacementObserver {
+        core: StrategyCore::new(StrategyConfig {
+            strategy_id: Some(strategy),
+            oms_type: Some(OmsType::Netting),
+            ..Default::default()
+        }),
+        observations,
+    })
+    .unwrap();
+    let handle = node.handle();
+    let broker = async {
+        let mut socket = accept_private(&ws).await;
+        if late {
+            answer(&mut reads, None, vec![]).await;
+            answer(&mut reads, Some("B"), vec![]).await;
+        } else {
+            let mut fill = activity("AAPL", "B", executed);
+            fill["qty"] = json!("2");
+            fill["cum_qty"] = json!("2");
+            answer(&mut reads, None, vec![fill]).await;
+        }
+        let start = observed.recv().await.unwrap();
+        assert_eq!(start.venue_order_id(), Some("B".into()));
+        assert_eq!(start.quantity(), Quantity::from(2));
+        if late {
+            assert!(start.filled_qty().is_zero());
+            assert_eq!(start.is_pending_cancel(), cancel);
+            assert!(!start.is_pending_update());
+        } else {
+            assert_eq!(start.status(), OrderStatus::Filled);
+        }
+        let trade = Message::text(
+            json!({"stream":"trade_updates","data":{
+                "event":"fill","order":successor,"timestamp":executed.to_rfc3339(),
+                "qty":"2","price":"100"
+            }})
+            .to_string(),
+        );
+        socket.send(trade.clone()).await.unwrap();
+        socket.send(trade).await.unwrap();
+        wait_until_async(
+            || async { handle.is_running() && cache.borrow().order(&id).unwrap().is_closed() },
+            Duration::from_secs(5),
+        )
+        .await;
+        handle.stop();
+        socket
+    };
+    let (result, _socket) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(node.run(), broker)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(observed.try_recv().is_err());
+    {
+        let cache = cache.borrow();
+        let order = cache.order_ref(&id).unwrap();
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.filled_qty(), Quantity::from(2));
+        assert_eq!(order.trade_ids().len(), 1);
+        let events: Vec<_> = order
+            .events_ref()
+            .iter()
+            .filter(|event| matches!(event, OrderEventAny::Updated(_) | OrderEventAny::Filled(_)))
+            .collect();
+        assert!(
+            matches!(events.as_slice(),
+                [OrderEventAny::Updated(update), OrderEventAny::Filled(fill)]
+                if update.reconciliation && update.venue_order_id == Some("B".into())
+                    && fill.venue_order_id.as_str() == "B"
+            ),
+            "{events:?}"
+        );
+        let net: Decimal = cache
+            .positions_open(None, Some(&instrument), None, Some(&account), None)
+            .iter()
+            .map(|p| p.signed_decimal_qty())
+            .sum();
+        assert_eq!(net, Decimal::TWO);
+    }
+    node.dispose();
+    server.abort();
+}
+
+#[rstest]
+#[case::stream_first(true, false)]
+#[case::rest_first(false, false)]
+#[case::wrong_origin(false, true)]
+#[tokio::test]
+async fn interrupted_startup_keeps_confirmed_replacements(
+    #[case] stream_first: bool,
+    #[case] wrong_origin: bool,
+) {
+    let executed = get_atomic_clock_realtime().get_time_ns() - DurationNanos::from_secs(30);
+    let (app, mut reads, trade) = replacement_history(executed, true);
+    let mut equity = equity_aapl();
+    equity.id = "AAPL.ALPACA".into();
+    let harness = ExecutionHarness::new(
+        "TEST-001".into(),
+        "ALPACA".into(),
+        "ALPACA-001".into(),
+        equity.into(),
+    );
+    let cache = harness.cache();
+    let order = replacement_order(
+        harness.trader_id(),
+        "RECOVERY-001".into(),
+        harness.account_id(),
+    );
+    let id = order.client_order_id();
+    let owner = if wrong_origin {
+        "OTHER".into()
+    } else {
+        harness.client_id()
+    };
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(owner), false)
+        .unwrap();
+    let (mut client, mut socket, mut events, server) =
+        connect(app, cache.clone(), CancellationToken::new()).await;
+    client.start().unwrap();
+    let scope = [harness.instrument_id()];
+    let interrupt = async {
+        if !stream_first {
+            // The targeted read starts only after REST has bound both replacements
+            answer(&mut reads, None, vec![]).await;
+        }
+        let (target, resume) = reads.recv().await.unwrap();
+        assert_eq!(target.as_deref(), (!stream_first).then_some("B"));
+        let message = json!({"stream":"trade_updates","data":{
+            "event":"partial_fill","order":trade,"timestamp":executed.to_rfc3339(),
+            "qty":"1","price":"100"
+        }});
+        socket
+            .send(Message::text(message.to_string()))
+            .await
+            .unwrap();
+        assert!(matches!(events.recv().await.unwrap(),
+            ExecutionEvent::Report(ExecutionReport::Fill(fill)) if fill.venue_order_id.as_str() == "B"
+        ));
+        resume.send(vec![]).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = client.generate_startup_mass_status(Some(5), &scope) => panic!("{result:?}"),
+            () = interrupt => {}
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(cache.borrow().venue_order_id(&id), Some(&"A".into()));
+
+    // An unrelated scope cannot consume the pending updates
+    let unrelated = [InstrumentId::from("MSFT.ALPACA")];
+    let (result, ()) = tokio::join!(
+        client.generate_startup_mass_status(Some(5), &unrelated),
+        async {
+            answer(&mut reads, None, vec![]).await;
+        }
+    );
+    assert!(result.unwrap().unwrap().order_reports().is_empty());
+    assert_eq!(cache.borrow().venue_order_id(&id), Some(&"A".into()));
+
+    let (result, ()) = tokio::join!(
+        client.generate_startup_mass_status(Some(5), &scope),
+        async {
+            answer(&mut reads, None, vec![activity("AAPL", "B", executed)]).await;
+        }
+    );
+    if wrong_origin {
+        assert!(result.unwrap_err().to_string().contains("ORIGINAL"));
+        assert_eq!(cache.borrow().venue_order_id(&id), Some(&"A".into()));
+        assert!(events.try_recv().is_err());
+        client.disconnect().await.unwrap();
+        server.abort();
+        return;
+    }
+    let mass = result.unwrap().unwrap();
+    assert_eq!(
+        mass.fill_reports()[&VenueOrderId::from("B")][0].client_order_id,
+        Some(id)
+    );
+    assert!(events.try_recv().is_err());
+    let order = cache.borrow().order_owned(&id).unwrap();
+    let updates: Vec<_> = order
+        .events_ref()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Updated(update) if update.reconciliation => update.venue_order_id,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates, [VenueOrderId::from("B"), VenueOrderId::from("C")]);
+    assert_eq!(order.quantity(), Quantity::from(3));
+    assert_eq!(order.venue_order_id(), Some("C".into()));
+    client.disconnect().await.unwrap();
+    server.abort();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

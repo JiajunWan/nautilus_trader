@@ -758,6 +758,15 @@ even when C has the same terms as A. Queries, modifications, and cancellations
 use C. Late fills on A or B retain their execution UUID, and terminal updates
 on those UUIDs cannot close C.
 
+For a cached order, a replacement can already be closed when the client
+connects. If REST history or the private stream first confirms the replacement
+during startup reconciliation, the client applies each confirmed `OrderUpdated`
+once, in order, before the engine reconciles the snapshot's fills. The strategy
+sees the new UUID and quantity in `on_start` even if execution details still
+lag the order status. Missing executions and the terminal state that depends
+on them wait for actual fills. A confirmed replacement preserves a separate
+pending cancellation.
+
 The client reuses the working orders found during instrument discovery and
 looks up missing links by UUID. A newly claimed working order uses the current
 broker client order ID and retains its verified UUID history. An unavailable

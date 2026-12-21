@@ -1237,7 +1237,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         &self,
         lookback_mins: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
-        self.generate_startup_mass_status(lookback_mins, &[]).await
+        self.collect_mass_status(lookback_mins, None).await
     }
 
     async fn generate_startup_mass_status(
@@ -1245,17 +1245,50 @@ impl ExecutionClient for AlpacaExecutionClient {
         lookback_mins: Option<u64>,
         instrument_ids: &[InstrumentId],
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        self.collect_mass_status(lookback_mins, Some(StartupScope::new(instrument_ids)))
+            .await
+    }
+
+    fn generate_position_status_reports_task(
+        &self,
+        cmd: &GeneratePositionStatusReports,
+    ) -> Option<ExecutionReportTask<Vec<PositionStatusReport>>> {
+        let http = self.http.clone();
+        let account_id = self.core.account_id;
+        let instrument = cmd.instrument_id;
+        Some(ExecutionReportTask::new(
+            async move { position_reports(&http, account_id, instrument).await },
+            Ok,
+        ))
+    }
+
+    async fn generate_position_status_reports(
+        &self,
+        cmd: &GeneratePositionStatusReports,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        position_reports(&self.http, self.core.account_id, cmd.instrument_id).await
+    }
+}
+
+impl AlpacaExecutionClient {
+    async fn collect_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+        startup: Option<StartupScope>,
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
         let ts_init = now();
         let start = lookback_mins
             .map(DurationNanos::try_from_mins)
             .transpose()?
             .map(|duration| ts_init.saturating_sub(duration));
         let epoch = self.session.as_ref().map(|s| s.socket.connection_epoch());
-        let read = reconciliation::StartupRead::begin(&self.orders)?;
+        // Only the node's startup call runs outside the execution engine's borrow
+        let replacements = startup.as_ref().filter(|_| self.core.is_started()).cloned();
+        let read = reconciliation::StartupRead::begin(&self.orders, replacements)?;
         let account_id = self.core.account_id;
         let mut status =
             ExecutionMassStatus::new(self.core.client_id, account_id, *ALPACA, ts_init, None);
-        let scope = StartupScope::new(instrument_ids);
+        let scope = startup.unwrap_or_default();
         if scope.is_empty() {
             self.order_state()?.startup.finish(&[])?;
             status.set_report_window(start, start.is_some());
@@ -1316,6 +1349,7 @@ impl ExecutionClient for AlpacaExecutionClient {
             &mut positions,
             positions_at,
         )?;
+        self.apply_startup_replacements()?;
         {
             let mut state = self.order_state()?;
             state.startup.finish(&orders)?;
@@ -1327,26 +1361,6 @@ impl ExecutionClient for AlpacaExecutionClient {
         status.add_fill_reports(fills);
         status.add_position_reports(positions);
         Ok(Some(status))
-    }
-
-    fn generate_position_status_reports_task(
-        &self,
-        cmd: &GeneratePositionStatusReports,
-    ) -> Option<ExecutionReportTask<Vec<PositionStatusReport>>> {
-        let http = self.http.clone();
-        let account_id = self.core.account_id;
-        let instrument = cmd.instrument_id;
-        Some(ExecutionReportTask::new(
-            async move { position_reports(&http, account_id, instrument).await },
-            Ok,
-        ))
-    }
-
-    async fn generate_position_status_reports(
-        &self,
-        cmd: &GeneratePositionStatusReports,
-    ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        position_reports(&self.http, self.core.account_id, cmd.instrument_id).await
     }
 }
 

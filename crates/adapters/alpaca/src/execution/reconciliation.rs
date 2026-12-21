@@ -22,11 +22,12 @@ use std::{
 
 use anyhow::ensure;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use nautilus_common::cache::Cache;
+use nautilus_common::{cache::Cache, messages::ExecutionEvent};
 use nautilus_core::UnixNanos;
-use nautilus_live::ExecutionEventEmitter;
+use nautilus_live::{ExecutionEventEmitter, runner::AsyncRunner};
 use nautilus_model::{
     enums::{OrderStatus, PositionSide},
+    events::{OrderEventAny, OrderUpdated},
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::InstrumentAny,
     orders::Order,
@@ -55,7 +56,7 @@ pub(super) const MAX_ORDER_LOOKUPS: usize = 8;
 const MAX_PRE_READ_FILLS: usize = 4096;
 
 /// Selects the venue before matching symbols from Alpaca's account-wide responses.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) enum StartupScope {
     #[default]
     All,
@@ -98,6 +99,7 @@ impl StartupScope {
 pub(super) struct StartupFills {
     pending: Option<Vec<(BrokerOrder, FillReport)>>,
     reading: bool,
+    replacement_scope: Option<StartupScope>,
     covered: HashMap<VenueOrderId, Quantity>,
     pub(super) predecessors: BTreeMap<String, BrokerOrder>,
 }
@@ -120,7 +122,14 @@ impl StartupFills {
     pub(super) fn end_read(&mut self) {
         self.pending = None;
         self.predecessors.clear();
+        self.replacement_scope = None;
         self.reading = false;
+    }
+
+    pub(super) fn collects_replacements(&self, instrument: InstrumentId) -> bool {
+        self.replacement_scope
+            .as_ref()
+            .is_some_and(|scope| scope.includes(instrument))
     }
 
     pub(super) fn record(&mut self, order: &BrokerOrder, fill: &FillReport) {
@@ -167,11 +176,15 @@ pub(super) struct StartupRead<'a> {
 }
 
 impl<'a> StartupRead<'a> {
-    pub(super) fn begin(state: &'a Mutex<OrderState>) -> anyhow::Result<Self> {
+    pub(super) fn begin(
+        state: &'a Mutex<OrderState>,
+        replacement_scope: Option<StartupScope>,
+    ) -> anyhow::Result<Self> {
         let mut state_guard = lock_state(state)?;
         let startup = &mut state_guard.startup;
         ensure!(!startup.reading, "Alpaca startup read already in progress");
         startup.pending.get_or_insert_default();
+        startup.replacement_scope = replacement_scope;
         startup.reading = true;
         Ok(Self { state })
     }
@@ -182,6 +195,76 @@ impl Drop for StartupRead<'_> {
         if let Ok(mut state) = self.state.lock() {
             state.startup.end_read();
         }
+    }
+}
+
+impl AlpacaExecutionClient {
+    /// `LiveNode` applies the snapshot before it drains any more queued execution events.
+    pub(super) fn apply_startup_replacements(&self) -> anyhow::Result<()> {
+        let updates: Vec<_> = {
+            let mut state = self.order_state()?;
+            let Some(scope) = state.startup.replacement_scope.take() else {
+                return Ok(());
+            };
+            state
+                .startup_updates
+                .extract_if(.., |(_, update)| scope.includes(update.instrument_id))
+                .collect()
+        };
+
+        // Engine dispatch can synchronously call back into the client
+        for (i, &(previous, update)) in updates.iter().enumerate() {
+            if let Err(e) = self.apply_startup_replacement(previous, update) {
+                self.order_state()?
+                    .startup_updates
+                    .extend_from_slice(&updates[i..]);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_startup_replacement(
+        &self,
+        previous: VenueOrderId,
+        update: OrderUpdated,
+    ) -> anyhow::Result<()> {
+        let id = update.client_order_id;
+        let venue = update
+            .venue_order_id
+            .expect("confirmed replacement has a venue ID");
+        {
+            let cache = self.core.cache();
+            let order = cache.try_order_ref(&id)?;
+            ensure!(
+                cache
+                    .client_id(&id)
+                    .is_none_or(|client| *client == self.core.client_id)
+                    && cache
+                        .client_order_id(&venue)
+                        .is_none_or(|owner| *owner == id)
+                    && order.account_id() == update.account_id
+                    && order.instrument_id() == update.instrument_id
+                    && order.strategy_id() == update.strategy_id,
+                "Alpaca replacement {previous} -> {venue} conflicts with cached order {id}"
+            );
+            if order.venue_order_id() != Some(previous) {
+                // A retry can encounter a prefix that the engine already applied
+                ensure!(
+                    order.venue_order_ids().contains(&&venue),
+                    "Alpaca replacement {previous} -> {venue} does not follow cached order {id}"
+                );
+                return Ok(());
+            }
+        }
+        AsyncRunner::handle_exec_event(ExecutionEvent::Order(OrderEventAny::Updated(update)));
+        let cache = self.core.cache();
+        let order = cache.try_order_ref(&id)?;
+        ensure!(
+            order.venue_order_id() == Some(venue) && order.quantity() == update.quantity,
+            "Alpaca replacement {previous} -> {venue} was not applied to {id}"
+        );
+        Ok(())
     }
 }
 
@@ -1103,11 +1186,11 @@ mod tests {
     #[test]
     fn dropping_startup_read_releases_pending_fills_and_allows_retry() {
         let state = Mutex::new(OrderState::default());
-        let read = StartupRead::begin(&state).unwrap();
-        assert!(StartupRead::begin(&state).is_err());
+        let read = StartupRead::begin(&state, None).unwrap();
+        assert!(StartupRead::begin(&state, None).is_err());
         drop(read);
         assert!(state.lock().unwrap().startup.pending.is_none());
-        assert!(StartupRead::begin(&state).is_ok());
+        assert!(StartupRead::begin(&state, None).is_ok());
     }
 
     fn pending_order(id: &str, replaces: Option<&str>, filled: &str) -> BrokerOrder {
@@ -1127,11 +1210,11 @@ mod tests {
         let report = row.to_report("ALPACA-001".into(), None, now()).unwrap();
         let state = Mutex::new(OrderState::default());
         {
-            let _read = StartupRead::begin(&state).unwrap();
+            let _read = StartupRead::begin(&state, None).unwrap();
             state.lock().unwrap().startup.finish(&[report]).unwrap();
         }
         {
-            let _read = StartupRead::begin(&state).unwrap();
+            let _read = StartupRead::begin(&state, None).unwrap();
             let mut state = state.lock().unwrap();
             state.startup.end_read();
             assert!(state.startup.finish(&[]).is_err());
@@ -1143,7 +1226,7 @@ mod tests {
             );
         }
         {
-            let _read = StartupRead::begin(&state).unwrap();
+            let _read = StartupRead::begin(&state, None).unwrap();
             state.lock().unwrap().startup.finish(&[]).unwrap();
         }
         assert!(!state.lock().unwrap().startup.as_report(venue, &row));
@@ -1234,7 +1317,7 @@ mod tests {
         let client = AlpacaExecutionClient::new(core, &config).unwrap();
         let (positions, parents, positions_at) = snapshot
             .positions_and_open_parents(
-                &StartupRead::begin(&client.orders).unwrap(),
+                &StartupRead::begin(&client.orders, None).unwrap(),
                 &client,
                 &HashSet::from(["SPY261218C00650000".into()]),
             )
