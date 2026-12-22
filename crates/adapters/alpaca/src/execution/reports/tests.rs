@@ -45,6 +45,9 @@ const TAIL: &str = "2026-11-20T14:30:00.123456789Z";
 const SAME_TAIL: &str = "2026-11-20T09:30:00.123456789-05:00";
 const CONTRACT: &str = "SPY261218C00600000";
 
+// Reduced Alpaca Paper responses with anonymized order IDs, contracts, timestamps and prices
+const MLEG_ORDER: &str = include_str!("../../../test_data/mleg_order_reference.json");
+
 #[rstest]
 fn report_price_rejects_unrepresentable_significant_digits() {
     assert!(report_price(Decimal::new(1, 19)).is_err());
@@ -258,6 +261,75 @@ fn missing_shares_require_a_positive_simple_equity_notional(
         .to_report(AccountId::from("ALPACA-001"), None, 0.into())
         .unwrap_err();
     assert!(error.to_string().contains("missing base quantity"));
+}
+
+#[rstest]
+#[case::flat(false)]
+#[case::nested(true)]
+#[tokio::test]
+async fn order_pages_resolve_only_referenced_combo_parents(#[case] nested: bool) {
+    let mut fixture: Value = serde_json::from_str(MLEG_ORDER).unwrap();
+    let reference = fixture["listed"].take();
+    let detail = fixture["detail"].take();
+    let mut complete = detail.clone();
+    complete["id"] = json!("complete");
+    complete["client_order_id"] = json!("other-spread");
+    complete["legs"] = Value::Null;
+    let rows = [order_row(1, EARLY, "SPY"), reference, complete];
+    let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let http = client(
+        Router::new()
+            .route("/v2/orders", get(move || async { Json(rows) }))
+            .route(
+                "/v2/orders/combo",
+                get(move |Query(query): Query<HashMap<String, String>>| {
+                    tx.send(query).unwrap();
+                    async move { Json(detail) }
+                }),
+            ),
+    )
+    .await;
+
+    let rows = if nested {
+        nested_account_orders(&http, false, false).await
+    } else {
+        orders(&http, None, false, None, None).await
+    }
+    .unwrap();
+
+    assert_eq!(requests.try_recv().unwrap()["nested"], "true");
+    assert!(requests.try_recv().is_err());
+    let [stock, parent, other] = rows.as_slice() else {
+        panic!("Expected all three orders in the original page order");
+    };
+    assert_eq!(stock.id, "1");
+    assert_eq!(other.id, "complete");
+    assert_eq!(parent.id, "combo");
+    assert_eq!(parent.client_order_id, "spread");
+    assert_eq!(parent.order_type, "limit");
+    assert_eq!(parent.status, "filled");
+    assert_eq!(parent.filled_qty, Decimal::ONE);
+    assert_eq!(parent.filled_avg_price, Some(Decimal::new(52, 2)));
+    let legs = parent.legs.as_ref().unwrap();
+    assert_eq!(legs.len(), 2);
+    assert_eq!(legs[0].id, "long");
+    assert_eq!(legs[1].id, "short");
+}
+
+#[tokio::test]
+async fn combo_references_still_require_a_valid_order_detail() {
+    let mut fixture: Value = serde_json::from_str(MLEG_ORDER).unwrap();
+    let reference = fixture["listed"].take();
+    let rows = [reference.clone()];
+    let http = client(
+        Router::new()
+            .route("/v2/orders", get(move || async { Json(rows) }))
+            .route("/v2/orders/combo", get(move || async { Json(reference) })),
+    )
+    .await;
+
+    let e = orders(&http, None, false, None, None).await.unwrap_err();
+    assert!(e.to_string().contains("JSON Data error"));
 }
 
 #[rstest]

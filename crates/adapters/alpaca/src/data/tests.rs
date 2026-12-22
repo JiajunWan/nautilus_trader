@@ -21,6 +21,7 @@ use axum::{
 use futures_util::SinkExt;
 use nautilus_common::live::runner::set_data_event_sender;
 use nautilus_core::datetime::iso8601_to_unix_nanos;
+use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
     data::Data,
     enums::MarketStatusAction,
@@ -36,6 +37,7 @@ use tokio::{
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
 use super::*;
+use crate::common::enums::AlpacaOvernightFeed;
 
 const WAIT: Duration = Duration::from_secs(5);
 type Reply = oneshot::Sender<(StatusCode, Json<Value>)>;
@@ -327,6 +329,50 @@ async fn accept_stock_socket(listener: &TcpListener) -> WebSocketStream<TcpStrea
         .await
         .unwrap();
     socket
+}
+
+#[tokio::test]
+async fn failed_overnight_authentication_releases_both_socket_handles() {
+    let (mut cfg, mut requests, _events) = fixture().await;
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg.base_url_ws_public = Some(format!("ws://{}", ws.local_addr().unwrap()));
+    cfg.overnight_feed = Some(AlpacaOvernightFeed::Overnight);
+    let registry = SocketReconnectRegistry::default();
+    let id = ClientId::from("ALPACA");
+    let mut client = registry.scope(|| AlpacaDataClient::new(id, &cfg).unwrap());
+    let endpoints = ["alpaca-sip-data-streams", "alpaca-overnight-data-streams"];
+    let broker = async {
+        let (_, reply) = requests.recv().await.unwrap();
+        reply.send((StatusCode::OK, Json(json!([])))).unwrap();
+        let primary = accept_stock_socket(&ws).await;
+        let mut overnight = pending_stock_auth(&ws).await;
+        let handles = endpoints.map(|label| registry.handle(id, label.into()).unwrap());
+        overnight
+            .send(Message::text(
+                r#"[{"T":"error","code":402,"msg":"auth failed"}]"#,
+            ))
+            .await
+            .unwrap();
+        (primary, overnight, handles)
+    };
+    let (result, (_primary, _overnight, handles)) =
+        timeout(WAIT, async { tokio::join!(client.connect(), broker) })
+            .await
+            .unwrap();
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("authentication rejected")
+    );
+
+    for (label, handle) in endpoints.into_iter().zip(handles) {
+        assert!(registry.handle(id, label.into()).is_none());
+        assert_eq!(
+            handle.request_reconnect(),
+            SocketReconnectRequestOutcome::Closed
+        );
+    }
 }
 
 #[tokio::test]

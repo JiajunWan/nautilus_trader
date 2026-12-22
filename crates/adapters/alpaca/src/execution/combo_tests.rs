@@ -25,6 +25,7 @@ use nautilus_common::{
     live::runner::set_exec_event_sender,
     messages::{ExecutionEvent, ExecutionReport},
 };
+use nautilus_live::SocketControl;
 use nautilus_model::{
     enums::{AccountType, OptionKind, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{OrderEventAny, order::spec::OrderReleasedSpec},
@@ -1127,10 +1128,11 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
         );
     let rest_task = tokio::spawn(axum::serve(http, server).into_future());
 
-    let (session, mut original) = tokio::join!(
-        Session::connect(WebSocketConfig::builder().url(ws_url).build().unwrap()),
-        async { accept_async(ws.accept().await.unwrap().0).await.unwrap() },
-    );
+    let control = SocketControl::new("ALPACA".into(), Some(*ALPACA), "alpaca-user-streams");
+    let (session, mut original) =
+        tokio::join!(Session::connect(ws_url, Vec::new(), None, control), async {
+            accept_async(ws.accept().await.unwrap().0).await.unwrap()
+        },);
     let (session, mut epochs) = session.unwrap();
     let epoch = session.socket.connection_epoch();
     session.mark_ready(epoch);
@@ -1255,6 +1257,6 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
     assert!(events.try_recv().is_err());
     assert!(lock_state(&task.state).unwrap().active_orders().is_empty());
     consumer.abort();
-    task.session.socket.disconnect().await;
+    task.session.disconnect().await;
     rest_task.abort();
 }

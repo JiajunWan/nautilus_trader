@@ -48,7 +48,7 @@ use nautilus_common::{
     },
 };
 use nautilus_core::{DurationNanos, UUID4, UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_live::ExecutionClientCore;
+use nautilus_live::{ExecutionClientCore, SocketReconnectRegistry};
 use nautilus_model::{
     data::Data,
     enums::{
@@ -238,7 +238,8 @@ async fn exercise_private_startup() {
         None,
         cache.clone(),
     );
-    let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
+    let registry = SocketReconnectRegistry::default();
+    let mut client = registry.scope(|| AlpacaExecutionClient::new(core, &config).unwrap());
     let broker = async {
         let first = accept_private(&ws).await;
         let stale = accounts.recv().await.unwrap();
@@ -273,6 +274,8 @@ async fn exercise_private_startup() {
         third
     };
     assert!(client.is_connected());
+    let endpoint = "alpaca-user-streams".into();
+    assert!(registry.handle(client.client_id(), endpoint).is_some());
     client.connect().await.unwrap();
     stream_update(&mut current, "AFTER-RECONNECT", false).await;
     assert!(
@@ -308,6 +311,7 @@ async fn exercise_private_startup() {
         );
     }
     assert!(!client.is_connected());
+    assert!(registry.handle(client.client_id(), endpoint).is_none());
     client.disconnect().await.unwrap();
     server.abort();
 }
@@ -951,3 +955,6 @@ mod cancels;
 
 #[path = "reconnect/periodic.rs"]
 mod periodic;
+
+#[path = "reconnect/sockets.rs"]
+mod sockets;

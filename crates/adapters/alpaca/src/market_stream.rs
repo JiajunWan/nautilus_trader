@@ -23,16 +23,13 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use anyhow::{Context, ensure};
 use nautilus_common::{live::sender::EventSender, messages::DataEvent};
 use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_live::SocketControlFactory;
 use nautilus_model::{
     data::{BarSpecification, BarType, Data},
     enums::{AggregationSource, BarAggregation, PriceType},
     identifiers::Symbol,
 };
-use nautilus_network::{
-    RECONNECTED,
-    error::SendError,
-    websocket::{WebSocketClient, WebSocketConfig},
-};
+use nautilus_network::{RECONNECTED, error::SendError, websocket::WebSocketClient};
 use option_wire::OptionMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -332,24 +329,35 @@ pub(crate) struct StockStream {
 
 impl StockStream {
     pub(crate) async fn connect(
+        sockets: &SocketControlFactory,
         url: String,
         feed: &'static str,
         credential: AlpacaCredentials,
         proxy_url: Option<&str>,
     ) -> anyhow::Result<Self> {
-        Self::connect_with_format(url, feed, credential, proxy_url, WireFormat::Json).await
+        Self::connect_with_format(sockets, url, feed, credential, proxy_url, WireFormat::Json).await
     }
 
     pub(crate) async fn connect_options(
+        sockets: &SocketControlFactory,
         url: String,
         feed: &'static str,
         credential: AlpacaCredentials,
         proxy_url: Option<&str>,
     ) -> anyhow::Result<Self> {
-        Self::connect_with_format(url, feed, credential, proxy_url, WireFormat::MsgPack).await
+        Self::connect_with_format(
+            sockets,
+            url,
+            feed,
+            credential,
+            proxy_url,
+            WireFormat::MsgPack,
+        )
+        .await
     }
 
     async fn connect_with_format(
+        sockets: &SocketControlFactory,
         url: String,
         feed: &'static str,
         credential: AlpacaCredentials,
@@ -362,12 +370,8 @@ impl StockStream {
                 vec![("Content-Type".to_owned(), "application/msgpack".to_owned())]
             }
         };
-        let config = WebSocketConfig::builder()
-            .url(url)
-            .headers(headers)
-            .maybe_proxy_url(proxy_url.map(str::to_owned))
-            .build()?;
-        let (session, mut input) = Session::connect(config)
+        let control = sockets.control(format!("alpaca-{feed}-data-streams"));
+        let (session, mut input) = Session::connect(url, headers, proxy_url, control)
             .await
             .with_context(|| format!("Connecting Alpaca {feed} stream"))?;
         let epoch = session
@@ -701,6 +705,10 @@ pub(crate) fn validate_live_bar(bar_type: BarType) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use futures_util::{SinkExt, StreamExt};
+    use nautilus_common::{
+        live::runner::set_system_event_sender,
+        messages::{SystemEvent, system::SocketState},
+    };
     use nautilus_core::datetime::iso8601_to_unix_nanos;
     use nautilus_model::enums::MarketStatusAction;
     use rstest::rstest;
@@ -718,7 +726,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::common::enums::AlpacaEnvironment;
+    use crate::common::{ALPACA, ALPACA_CLIENT_ID, enums::AlpacaEnvironment};
 
     const MIXED: &str = include_str!("../test_data/stock_stream_mixed.json");
 
@@ -1172,6 +1180,7 @@ mod tests {
     }
 
     struct MarketFixture {
+        session: Arc<Session>,
         listener: TcpListener,
         subscriptions: watch::Sender<StockSubscriptions>,
         events: mpsc::UnboundedReceiver<DataEvent>,
@@ -1192,14 +1201,17 @@ mod tests {
                 Some(&"fixture-secret".into()),
             )
             .unwrap();
+            let sockets = SocketControlFactory::new(*ALPACA_CLIENT_ID, Some(*ALPACA));
             let (stream, socket) = tokio::join!(
-                StockStream::connect_with_format(url, feed, credential, None, format),
+                StockStream::connect_with_format(&sockets, url, feed, credential, None, format),
                 accept_market(&listener, format),
             );
             let (subscriptions, desired) = watch::channel(StockSubscriptions::default());
             let (data_tx, events) = mpsc::unbounded_channel();
             let cancel = CancellationToken::new();
-            let task = tokio::spawn(stream.unwrap().run(
+            let stream = stream.unwrap();
+            let session = stream.session.clone();
+            let task = tokio::spawn(stream.run(
                 desired,
                 data_tx.into(),
                 cancel.clone(),
@@ -1208,6 +1220,7 @@ mod tests {
             ));
             (
                 Self {
+                    session,
                     listener,
                     subscriptions,
                     events,
@@ -1222,6 +1235,87 @@ mod tests {
             self.cancel.cancel();
             self.task.await.unwrap();
         }
+    }
+
+    async fn elapse(seconds: u64) {
+        tokio::time::pause();
+        sleep(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn pongs_keep_a_quiet_market_connected() {
+        let (fixture, mut socket) = MarketFixture::start(WireFormat::Json, "iex").await;
+        let epoch = fixture.session.socket.connection_epoch();
+
+        for _ in 0..4 {
+            elapse(31).await;
+            let ping = tokio::time::timeout(Duration::from_secs(2), socket.next())
+                .await
+                .expect("Expected a heartbeat after 30 seconds")
+                .unwrap()
+                .unwrap();
+            assert_eq!(ping, Message::Ping(Vec::new().into()));
+
+            // Flush tungstenite's automatic Pong without sending any market data
+            socket.flush().await.unwrap();
+            assert!(fixture.session.is_ready_for(epoch));
+        }
+        fixture.stop().await;
+    }
+
+    #[rstest]
+    #[case::stock(WireFormat::Json, "sip", "SPY")]
+    #[case::overnight(WireFormat::Json, "boats", "SPY")]
+    #[case::option(WireFormat::MsgPack, "opra", "SPY270115C00650000")]
+    #[tokio::test]
+    async fn silent_market_reconnects_and_restores_quotes(
+        #[case] format: WireFormat,
+        #[case] feed: &'static str,
+        #[case] symbol: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(105), async {
+            let (tx, mut states) = mpsc::unbounded_channel();
+            set_system_event_sender(tx);
+            let (mut fixture, mut socket) = MarketFixture::start(format, feed).await;
+            let epoch = fixture.session.socket.connection_epoch();
+            fixture.subscriptions.send_modify(|desired| {
+                desired.change(StockChannel::Quotes, [Symbol::from(symbol)], true);
+            });
+            let mut confirm = async |peer: &mut WebSocketStream<TcpStream>| {
+                assert_eq!(
+                    receive_market(peer, format).await,
+                    subscribe_quotes(&[symbol])
+                );
+                send_market(peer, format, quote_subscriptions(&[symbol])).await;
+                send_market(peer, format, quote_update(symbol)).await;
+                expect_quote(&mut fixture.events, symbol).await;
+            };
+            confirm(&mut socket).await;
+
+            // Leave TCP open without reading Pings or sending any frames
+            elapse(89).await;
+            assert!(fixture.session.is_ready_for(epoch));
+            elapse(2).await;
+            assert!(!fixture.session.is_ready());
+            let mut replacement = accept_market(&fixture.listener, format).await;
+            confirm(&mut replacement).await;
+            assert!(fixture.session.is_ready_for(epoch + 1));
+            fixture.stop().await;
+
+            for state in [
+                SocketState::Connected,
+                SocketState::Disconnected,
+                SocketState::Connected,
+            ] {
+                let SystemEvent::SocketState(change) = states.try_recv().unwrap();
+                assert_eq!(change.endpoint, format!("alpaca-{feed}-data-streams"));
+                assert_eq!(change.state, state);
+            }
+            assert!(states.try_recv().is_err());
+        })
+        .await
+        .expect("Market did not recover from a silent peer");
     }
 
     fn subscribe_quotes(quotes: &[&str]) -> Value {
@@ -1344,8 +1438,9 @@ mod tests {
             )
             .await;
         };
+        let sockets = SocketControlFactory::new(*ALPACA_CLIENT_ID, Some(*ALPACA));
         let (result, ()) = tokio::join!(
-            StockStream::connect_with_format(url, feed, credentials, None, format),
+            StockStream::connect_with_format(&sockets, url, feed, credentials, None, format),
             server
         );
         let error = result.unwrap_err();

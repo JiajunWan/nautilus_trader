@@ -88,6 +88,36 @@ reporting ready. Calling `connect()` during recovery waits for the existing sess
 A handshake timeout triggers authentication on a fresh connection. An explicit
 authentication rejection is reported to the caller waiting for readiness.
 
+### WebSocket heartbeats and recovery
+
+Each market data and trading WebSocket sends a Ping every 30 seconds. The
+transport reconnects after about 90 seconds without an inbound frame. A Pong
+keeps the connection active during quiet markets and outside trading hours.
+Check the age of the last quote before using it.
+
+In a Python strategy running on a `LiveNode`, call `self.subscribe_socket_state()`
+in `on_start` to receive [socket state changes](../concepts/live.md#socket-transport-state)
+in `on_socket_state`. To monitor one connection, pass the configured `client_id`
+and the corresponding `endpoint` as filters.
+
+| Connection    | Endpoint                                                       |
+| ------------- | -------------------------------------------------------------- |
+| Stocks        | `alpaca-sip-data-streams` or `alpaca-iex-data-streams`         |
+| Overnight     | `alpaca-boats-data-streams` or `alpaca-overnight-data-streams` |
+| Options       | `alpaca-opra-data-streams` or `alpaca-indicative-data-streams` |
+| Trade updates | `alpaca-user-streams`                                          |
+
+The transport handles recovery automatically. To request a manual reconnect
+for one socket, call
+`self.reconnect_socket(event.client_id, event.endpoint)` with the identifiers
+from its state event. The call queues a request. An accepted request produces
+`Disconnected` followed by `Connected` when the transport recovers.
+
+`Connected` reports transport availability only. Market feeds authenticate
+again and restore the current subscriptions. The trading client confirms
+`trade_updates` and reconciles orders, fills and account state before accepting
+new orders or modifications. A disconnect alone does not resolve in-flight orders.
+
 ### Diagnostics and order rejections
 
 Diagnostic output omits API credentials and custom HTTP, WebSocket and proxy URLs.
@@ -726,9 +756,10 @@ other venues, the Alpaca client returns an empty startup snapshot without
 requesting reports.
 
 Alpaca still reads orders, fill activities, and positions in account-wide
-batches. The client filters these records before looking up individual orders
-and recovering missing fills. The historical lookback bounds the activity
-query. Startup also includes working orders submitted before the lookback.
+batches. The client resolves [multi-leg order references](#report-windows-and-pagination)
+while reading each page, then applies the instrument filter before recovering
+missing orders and fills. The historical lookback bounds the activity query.
+Startup also includes working orders submitted before the lookback.
 After a successful position read, the client reports a flat position for each
 previously open or traded contract or equity in scope that is absent from the
 snapshot. This lets Nautilus recover offline closing fills and their realized
@@ -882,6 +913,10 @@ Startup and reconnect history use the last broker order ID on each full page to
 continue, even when orders share a submission timestamp. Alpaca accepts time bounds
 on the first request. On subsequent pages the adapter stops at the original
 exclusive end time.
+
+Alpaca Paper can list an `mleg` parent with empty `type` and `status` fields
+and zero quantities even after a fill. The adapter fetches that order once by
+UUID with `nested=true` and uses the returned parent and legs for reconciliation.
 
 Fill reports include executions at both endpoints of the requested time window.
 For each supplied bound, the adapter extends the Alpaca `FILL` activity query

@@ -1696,6 +1696,51 @@ async fn shared_account_isolates_notional_orders_with_unknown_share_totals(
     server.abort();
 }
 
+#[tokio::test]
+async fn startup_resolves_a_combo_reference_before_matching_leg_fills() {
+    let mut fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../test_data/mleg_order_reference.json")).unwrap();
+    let orders = [fixture["listed"].take(), order_row("working")];
+    let detail = fixture["detail"].take();
+    let fills = fixture["fills"].take();
+    let (tx, mut lookups) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route("/v2/orders", get(move || async { Json(orders) }))
+        .route(
+            "/v2/orders/{id}",
+            get(move |Path(id): Path<String>| {
+                tx.send(id).unwrap();
+                async move { Json(detail) }
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(move || async { Json(fills) }),
+        )
+        .route("/v2/positions", get(|| async { Json(json!([])) }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let mass = client
+        .generate_startup_mass_status(None, &[])
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(lookups.try_recv().unwrap(), "combo");
+    assert!(lookups.try_recv().is_err());
+
+    // The closed spread is unclaimed, so its legs must not become standalone fills
+    assert_eq!(mass.order_reports().len(), 1);
+    assert_eq!(
+        mass.order_reports()[&VenueOrderId::from("working")].order_status,
+        OrderStatus::Accepted
+    );
+    assert!(mass.fill_reports().is_empty());
+    server.abort();
+}
+
 #[rstest]
 #[case::flat("flat", true)]
 #[case::nested("nested", true)]

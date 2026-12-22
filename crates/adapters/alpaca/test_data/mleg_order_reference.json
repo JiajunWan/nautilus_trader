@@ -1,0 +1,42 @@
+{
+  "listed": {
+    "id": "combo", "client_order_id": "", "symbol": "", "asset_class": "",
+    "order_class": "mleg", "type": "", "side": "", "status": "", "time_in_force": "",
+    "qty": "0", "filled_qty": "0",
+    "created_at": "0001-01-01T00:00:00Z", "submitted_at": "2026-11-20T14:30:00.123456789Z",
+    "legs": []
+  },
+  "detail": {
+    "id": "combo", "client_order_id": "spread", "symbol": "", "asset_class": "",
+    "order_class": "mleg", "type": "limit", "side": "", "status": "filled", "time_in_force": "day",
+    "qty": "1", "filled_qty": "1", "limit_price": "0.55", "filled_avg_price": "0.52",
+    "created_at": "2026-11-20T14:30:00.120Z", "submitted_at": "2026-11-20T14:30:00.123456789Z",
+    "filled_at": "2026-11-20T14:30:01Z",
+    "legs": [
+      {
+        "id": "long", "client_order_id": "spread-long", "symbol": "SPY261218C00600000",
+        "asset_class": "us_option", "order_class": "mleg", "type": "limit", "side": "buy",
+        "position_intent": "buy_to_open", "status": "filled", "time_in_force": "day",
+        "qty": "1", "ratio_qty": "1", "filled_qty": "1", "filled_avg_price": "1.54",
+        "created_at": "2026-11-20T14:30:00.120Z", "filled_at": "2026-11-20T14:30:01Z"
+      },
+      {
+        "id": "short", "client_order_id": "spread-short", "symbol": "SPY261218C00601000",
+        "asset_class": "us_option", "order_class": "mleg", "type": "limit", "side": "sell",
+        "position_intent": "sell_to_open", "status": "filled", "time_in_force": "day",
+        "qty": "1", "ratio_qty": "1", "filled_qty": "1", "filled_avg_price": "1.02",
+        "created_at": "2026-11-20T14:30:00.120Z", "filled_at": "2026-11-20T14:30:01Z"
+      }
+    ]
+  },
+  "fills": [
+    {
+      "id": "buy-fill", "order_id": "long", "symbol": "SPY261218C00600000", "side": "buy",
+      "qty": "1", "cum_qty": "1", "price": "1.54", "transaction_time": "2026-11-20T14:30:01Z"
+    },
+    {
+      "id": "sell-fill", "order_id": "short", "symbol": "SPY261218C00601000", "side": "sell",
+      "qty": "1", "cum_qty": "1", "price": "1.02", "transaction_time": "2026-11-20T14:30:01Z"
+    }
+  ]
+}

@@ -49,7 +49,7 @@ use nautilus_core::{
     Params, UUID4, UnixNanos, datetime::datetime_to_unix_nanos, string::secret::SecretString,
     time::get_atomic_clock_realtime,
 };
-use nautilus_live::task::TaskGroup;
+use nautilus_live::{SocketControlFactory, task::TaskGroup};
 use nautilus_model::{
     data::TradeTick,
     identifiers::{ClientId, InstrumentId, Venue},
@@ -90,6 +90,7 @@ pub struct AlpacaDataClient {
     tasks: TaskGroup,
     definitions: Arc<Mutex<DefinitionStore>>,
     configured: RefreshScope,
+    socket_factory: SocketControlFactory,
     sessions: Vec<Arc<Session>>,
     subscriptions: watch::Sender<StockSubscriptions>,
     option_subscriptions: watch::Sender<StockSubscriptions>,
@@ -115,6 +116,7 @@ impl AlpacaDataClient {
             tasks: TaskGroup::new(),
             definitions: Arc::default(),
             configured: RefreshScope::configured(config)?,
+            socket_factory: SocketControlFactory::new(client_id, Some(*ALPACA)),
             sessions: Vec::new(),
             subscriptions: watch::channel(StockSubscriptions::default()).0,
             option_subscriptions: watch::channel(StockSubscriptions::default()).0,
@@ -231,6 +233,9 @@ impl AlpacaDataClient {
     }
 
     fn begin_shutdown(&self) {
+        for session in &self.sessions {
+            session.stop();
+        }
         let mut state = self.definitions.lock().unwrap();
         self.tasks.begin_shutdown();
         for request_id in state.pending_requests.drain(..) {
@@ -356,6 +361,7 @@ impl DataClient for AlpacaDataClient {
             .map(SecretString::expose_secret);
         let feed = self.config.stock_feed;
         let main = StockStream::connect(
+            &self.socket_factory,
             format!("{ws_origin}{}", feed.ws_path()),
             feed.as_str(),
             market_credentials.clone(),
@@ -365,6 +371,7 @@ impl DataClient for AlpacaDataClient {
         .inspect_err(|error| log::error!("Connecting Alpaca primary stock data: {error:#}"))?;
         let overnight = if let Some(feed) = self.config.overnight_feed {
             match StockStream::connect(
+                &self.socket_factory,
                 format!("{ws_origin}{}", feed.ws_path()),
                 feed.as_str(),
                 market_credentials.clone(),
@@ -375,7 +382,7 @@ impl DataClient for AlpacaDataClient {
                 Ok(stream) => Some(stream),
                 Err(error) => {
                     log::error!("Connecting Alpaca overnight data: {error:#}");
-                    main.session.socket.disconnect().await;
+                    main.session.disconnect().await;
                     return Err(error);
                 }
             }
@@ -385,6 +392,7 @@ impl DataClient for AlpacaDataClient {
 
         let options = if let Some(feed) = self.config.option_feed {
             match StockStream::connect_options(
+                &self.socket_factory,
                 format!("{ws_origin}{}", feed.ws_path()),
                 feed.as_str(),
                 market_credentials,
@@ -394,9 +402,9 @@ impl DataClient for AlpacaDataClient {
             {
                 Ok(stream) => Some(stream),
                 Err(error) => {
-                    main.session.socket.disconnect().await;
+                    main.session.disconnect().await;
                     if let Some(overnight) = &overnight {
-                        overnight.session.socket.disconnect().await;
+                        overnight.session.disconnect().await;
                     }
                     return Err(error.context("Connecting Alpaca option data"));
                 }
@@ -439,7 +447,7 @@ impl DataClient for AlpacaDataClient {
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.stop()?;
         for session in self.sessions.drain(..) {
-            session.socket.disconnect().await;
+            session.disconnect().await;
         }
         self.tasks
             .finish_shutdown(Duration::from_secs(2), Duration::from_secs(2))

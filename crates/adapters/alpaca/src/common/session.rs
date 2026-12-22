@@ -24,6 +24,7 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
+use nautilus_live::SocketControl;
 use nautilus_network::{
     Message, RECONNECTED,
     mode::ConnectionMode,
@@ -34,9 +35,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::connect_websocket;
-
 pub(crate) type StreamReceiver = mpsc::UnboundedReceiver<(u64, Message)>;
+const HEARTBEAT_INTERVAL_SECS: u64 = 30;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -60,25 +60,41 @@ pub(crate) trait Handshake: Sync {
 #[derive(Debug)]
 pub(crate) struct Session {
     pub(crate) socket: WebSocketClient,
+    control: SocketControl,
     ready_epoch: AtomicU64,
     failure: OnceLock<String>,
 }
 
 impl Session {
     pub(crate) async fn connect(
-        config: WebSocketConfig,
+        url: String,
+        headers: Vec<(String, String)>,
+        proxy_url: Option<&str>,
+        control: SocketControl,
     ) -> anyhow::Result<(Arc<Self>, StreamReceiver)> {
+        let config = WebSocketConfig::builder()
+            .url(url)
+            .headers(headers)
+            .maybe_proxy_url(proxy_url.map(str::to_owned))
+            .heartbeat_interval_secs(HEARTBEAT_INTERVAL_SECS)
+            .build()?;
         let (tx, rx) = mpsc::unbounded_channel();
-        let socket = connect_websocket(
-            config,
-            Arc::new(move |epoch, frame| {
+        let socket = WebSocketClient::epoch_builder()
+            .config(config)
+            .state_sink(control.sink())
+            .epoch_handler(Arc::new(move |epoch, frame| {
                 let _ = tx.send((epoch, frame));
-            }),
-        )
-        .await?;
+            }))
+            .connect()
+            .await
+            .map_err(|error| anyhow::anyhow!(error.redacted_message()))?;
+        let handle = socket.reconnect_handle();
+        control.register(move || handle.request_reconnect());
+
         Ok((
             Arc::new(Self {
                 socket,
+                control,
                 ready_epoch: AtomicU64::new(u64::MAX),
                 failure: OnceLock::new(),
             }),
@@ -117,12 +133,21 @@ impl Session {
         Ok(self.is_ready())
     }
 
+    pub(crate) fn stop(&self) {
+        self.control.deregister();
+        self.mark_ready(u64::MAX);
+    }
+
+    pub(crate) async fn disconnect(&self) {
+        self.stop();
+        self.socket.disconnect().await;
+    }
+
     pub(crate) async fn finish(&self, result: &anyhow::Result<()>) {
         if let Err(error) = result {
             let _ = self.failure.set(format!("{error:#}"));
         }
-        self.mark_ready(u64::MAX);
-        self.socket.disconnect().await;
+        self.disconnect().await;
     }
 
     pub(crate) async fn initial_handshake(
@@ -135,7 +160,7 @@ impl Session {
             .context("Alpaca WebSocket connection timed out")
             .and_then(|r| r);
         if result.is_err() {
-            self.socket.disconnect().await;
+            self.disconnect().await;
         }
         result
     }

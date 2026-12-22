@@ -64,7 +64,8 @@ use nautilus_core::{
     time::get_atomic_clock_realtime,
 };
 use nautilus_live::{
-    ExecutionClientCore, ExecutionEventEmitter, execution::failure::CommandFailure, task::TaskGroup,
+    ExecutionClientCore, ExecutionEventEmitter, SocketControlFactory,
+    execution::failure::CommandFailure, task::TaskGroup,
 };
 use nautilus_model::{
     accounts::AccountAny,
@@ -80,9 +81,7 @@ use nautilus_model::{
     types::{AccountBalance, Currency, MarginBalance},
 };
 use nautilus_network::{
-    backoff::ExponentialBackoff,
-    http::HttpClientError,
-    websocket::{WebSocketClient, WebSocketConfig},
+    backoff::ExponentialBackoff, http::HttpClientError, websocket::WebSocketClient,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -138,6 +137,7 @@ pub struct AlpacaExecutionClient {
     proxy_url: Option<SecretString>,
     http: AlpacaHttpClient,
     emitter: ExecutionEventEmitter,
+    socket_factory: SocketControlFactory,
     session: Option<Arc<Session>>,
     orders: Arc<Mutex<OrderState>>,
     order_event_subscription: Option<OrderEventSubscription>,
@@ -183,6 +183,7 @@ impl AlpacaExecutionClient {
             emitter.set_sender(sender);
         }
 
+        let socket_factory = SocketControlFactory::new(core.client_id, Some(*ALPACA));
         Ok(Self {
             core,
             environment: config.environment,
@@ -190,6 +191,7 @@ impl AlpacaExecutionClient {
             proxy_url: config.proxy_url.clone(),
             http,
             emitter,
+            socket_factory,
             session: None,
             orders: Arc::new(Mutex::new(OrderState::default())),
             order_event_subscription: None,
@@ -594,9 +596,15 @@ impl AlpacaExecutionClient {
         .await
     }
 
+    fn stop_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.stop();
+        }
+    }
+
     fn begin_shutdown(&mut self) -> anyhow::Result<()> {
         self.core.set_disconnected();
-        self.session = None;
+        self.stop_session();
         self.order_event_subscription.take();
         if self.tasks.is_open() {
             self.tasks.begin_shutdown();
@@ -613,6 +621,12 @@ impl AlpacaExecutionClient {
             .finish_shutdown(SHUTDOWN_TIMEOUT, SHUTDOWN_TIMEOUT)
             .await?;
         Ok(())
+    }
+}
+
+impl Drop for AlpacaExecutionClient {
+    fn drop(&mut self) {
+        self.stop_session();
     }
 }
 
@@ -745,18 +759,14 @@ impl ExecutionClient for AlpacaExecutionClient {
             state.startup = reconciliation::StartupFills::connected();
         }
 
-        let config = WebSocketConfig::builder()
-            .url(self.ws_url.clone())
-            .maybe_proxy_url(
-                self.proxy_url
-                    .as_ref()
-                    .map(|url| url.expose_secret().to_owned()),
-            )
-            .heartbeat_interval_secs(30)
-            .build()?;
-        let (session, mut rx) = Session::connect(config)
-            .await
-            .context("Connecting Alpaca private stream")?;
+        let (session, mut rx) = Session::connect(
+            self.ws_url.clone(),
+            Vec::new(),
+            self.proxy_url.as_ref().map(SecretString::expose_secret),
+            self.socket_factory.control("alpaca-user-streams"),
+        )
+        .await
+        .context("Connecting Alpaca private stream")?;
         let epoch = session
             .initial_handshake(&mut rx, self.http.credentials())
             .await?;
@@ -783,7 +793,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         .await;
 
         if let Err(e) = bootstrap {
-            session.socket.disconnect().await;
+            session.disconnect().await;
             return Err(e);
         }
 
@@ -807,7 +817,7 @@ impl ExecutionClient for AlpacaExecutionClient {
             ),
         ) {
             self.order_event_subscription.take();
-            session.socket.disconnect().await;
+            session.disconnect().await;
             return Err(error.into());
         }
         let sender = get_exec_event_sender();

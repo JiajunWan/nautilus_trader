@@ -194,20 +194,28 @@ pub(super) struct BrokerOrder {
 
 impl<'de> Deserialize<'de> for BrokerOrder {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let order = Self::deserialize(deserializer)?;
-
-        // Only the parent specifies an mleg order's execution type,
-        // individual legs carry the mleg class and their own symbol.
-        if order.order_type.is_empty() && !order.is_combo_leg() {
-            return Err(serde::de::Error::missing_field("type"));
-        }
-        Ok(order)
+        Self::deserialize(deserializer)?
+            .require_type()
+            .map_err(serde::de::Error::custom)
     }
 }
 
 impl BrokerOrder {
+    fn require_type(self) -> anyhow::Result<Self> {
+        // Alpaca can omit the order type on individual legs
+        ensure!(
+            !self.order_type.is_empty() || self.is_combo_leg(),
+            "Missing Alpaca order type"
+        );
+        Ok(self)
+    }
+
     pub(super) fn is_combo(&self) -> bool {
         self.order_class.as_deref() == Some("mleg") && self.symbol.is_empty()
+    }
+
+    fn is_combo_reference(&self) -> bool {
+        self.is_combo() && self.order_type.is_empty() && self.status.is_empty()
     }
 
     pub(super) fn links_to(&self, next: &Self) -> bool {
@@ -814,6 +822,10 @@ async fn query_orders(
     .await
 }
 
+// Defer type validation only for list entries, where Paper can return an mleg parent by ID
+#[derive(Deserialize)]
+struct ListedOrder(#[serde(with = "BrokerOrder")] BrokerOrder);
+
 async fn fetch_orders(
     http: &AlpacaHttpClient,
     mut query: OrdersQuery<'_>,
@@ -824,10 +836,17 @@ async fn fetch_orders(
     let mut seen = PageTokens::default();
     let end = query.until;
     loop {
-        let page: Vec<BrokerOrder> = retry.run(|| http.get("/v2/orders", &query)).await?;
-        let next = next_page_id(&page, query.limit, |order| &order.id);
+        let page: Vec<ListedOrder> = retry.run(|| http.get("/v2/orders", &query)).await?;
+        let next = next_page_id(&page, query.limit, |ListedOrder(order)| &order.id);
         let local_end = end.filter(|_| query.after_order_id.is_some());
-        for order in page {
+
+        for ListedOrder(order) in page {
+            let order = if order.is_combo_reference() {
+                Box::pin(exact_order(http, order.venue_id()?)).await?
+            } else {
+                order.require_type()?
+            };
+
             // Alpaca forbids time bounds alongside an order ID cursor. Later pages
             // are ascending, so the first order at the exclusive end closes the window.
             if let Some(end) = local_end
