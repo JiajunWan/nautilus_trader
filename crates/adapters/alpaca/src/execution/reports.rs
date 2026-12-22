@@ -242,10 +242,14 @@ impl BrokerOrder {
     }
 
     pub(super) fn is_working_replacement(&self) -> bool {
+        self.status != "filled" && self.supports_replacement_history()
+    }
+
+    pub(super) fn supports_replacement_history(&self) -> bool {
         (self.is_simple() || matches!(self.order_class.as_deref(), Some("bracket" | "oco")))
             && self.supported()
             && self.confirmed_predecessor().is_some()
-            && !matches!(self.status.as_str(), "filled" | "canceled" | "expired")
+            && !matches!(self.status.as_str(), "canceled" | "expired")
     }
 
     pub(super) fn confirmed_predecessor(&self) -> Option<&str> {
@@ -565,7 +569,21 @@ pub(super) struct FillActivity {
     transaction_time: UnixNanos,
 }
 
+/// Cumulative quantity takes precedence over delivery and timestamp order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct FillProgress {
+    pub cum_qty: Decimal,
+    pub ts_event: UnixNanos,
+}
+
 impl FillActivity {
+    pub(super) fn progress(&self) -> FillProgress {
+        FillProgress {
+            cum_qty: self.cum_qty,
+            ts_event: self.transaction_time,
+        }
+    }
+
     pub(super) fn order_fill(
         &self,
         order: &BrokerOrder,

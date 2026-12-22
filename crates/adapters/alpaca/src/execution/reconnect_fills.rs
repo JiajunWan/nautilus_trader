@@ -41,7 +41,7 @@ use super::{
     RecoveryAttempt, lock_state, now, order_fills,
     reconciliation::{FillCoverage, MAX_ORDER_LOOKUPS},
     recovery_backoff, replacements,
-    reports::BrokerOrder,
+    reports::{BrokerOrder, FillProgress},
     retryable_recovery_error,
     updates::{FillEvidence, OrderState, TradeUpdate},
 };
@@ -355,7 +355,7 @@ impl PendingFills {
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
         let Some(pending) = self.orders.get_mut(&venue) else {
-            if let RecoveryStep::Fills(fills) = step {
+            if let RecoveryStep::Fills(fills, _) = step {
                 publish_fills(state, emitter, fills)?;
             }
             return Ok(());
@@ -370,7 +370,7 @@ impl PendingFills {
                 pending.expected = Some(expected);
                 Vec::new()
             }
-            RecoveryStep::Fills(fills) => fills,
+            RecoveryStep::Fills(fills, _) => fills,
         };
         let order = pending.order.clone();
         self.apply(state, emitter, order, fills)
@@ -386,7 +386,7 @@ fn remember_error(error: &mut Option<anyhow::Error>, next: anyhow::Error) {
 
 pub(super) enum RecoveryStep {
     Plan(Vec<BrokerOrder>, FillQuantities),
-    Fills(Vec<FillReport>),
+    Fills(Vec<FillReport>, Option<FillProgress>),
 }
 
 pub(super) type ReadStep = (VenueOrderId, anyhow::Result<RecoveryStep>);
@@ -531,7 +531,7 @@ pub(super) async fn recovery_reads<'a>(
                 venue,
                 order_fills(http, &report, id)
                     .await
-                    .map(RecoveryStep::Fills)
+                    .map(|(fills, progress)| RecoveryStep::Fills(fills, progress))
                     .map_err(|e| e.context(format!("Alpaca fill query failed for order {id}"))),
             )
         }

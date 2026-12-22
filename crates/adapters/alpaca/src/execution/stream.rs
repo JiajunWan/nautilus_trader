@@ -450,7 +450,7 @@ impl StreamTask {
                 } else if seen.covers(&order)? {
                     pending_fills.apply_step(
                         venue,
-                        RecoveryStep::Fills(fills),
+                        RecoveryStep::Fills(fills, None),
                         &mut state,
                         &self.emitter,
                     )?;

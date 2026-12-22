@@ -101,7 +101,7 @@ use self::{
         replacement_request,
     },
     reconciliation::{FillScope, StartupScope},
-    reports::{BrokerOrder, FillActivity},
+    reports::{BrokerOrder, FillActivity, FillProgress},
     updates::{CancelRoute, OrderState, TradeUpdate},
 };
 use crate::{
@@ -684,7 +684,7 @@ impl ExecutionClient for AlpacaExecutionClient {
 
             if report.order_status.is_closed() && state.is_superseded(venue) {
                 histories.entry(id).or_default().push(venue);
-            } else if report.order_status.is_open()
+            } else if (report.order_status.is_open() || report.order_status == OrderStatus::Filled)
                 && let Some(ids) = histories.get_mut(&id)
             {
                 ids.push(venue);
@@ -1914,8 +1914,9 @@ async fn order_fills(
     http: &AlpacaHttpClient,
     report: &OrderStatusReport,
     venue: VenueOrderId,
-) -> anyhow::Result<Vec<FillReport>> {
-    reports::fills(http, Some(venue), None, None)
+) -> anyhow::Result<(Vec<FillReport>, Option<FillProgress>)> {
+    let mut latest = None;
+    let fills = reports::fills(http, Some(venue), None, None)
         .await?
         .into_iter()
         .map(|activity| {
@@ -1928,9 +1929,15 @@ async fn order_fills(
                 "Alpaca fill {} conflicts with order {venue}",
                 activity.id,
             );
+
+            // Only executions on the current UUID can advance its order report
+            if venue == report.venue_order_id {
+                latest = latest.max(Some(activity.progress()));
+            }
             Ok(fill)
         })
-        .collect()
+        .collect::<anyhow::Result<_>>()?;
+    Ok((fills, latest))
 }
 
 async fn matching_fills(

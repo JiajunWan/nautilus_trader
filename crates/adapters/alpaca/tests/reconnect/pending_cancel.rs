@@ -686,6 +686,162 @@ fn replacement_api(
 }
 
 #[rstest]
+#[case::completion("partially_filled", "2", false, OrderStatus::Filled)]
+#[case::pending("pending_cancel", "3", false, OrderStatus::PartiallyFilled)]
+#[case::already_filled("filled", "2", false, OrderStatus::Filled)]
+#[case::stream_fill("partially_filled", "2", true, OrderStatus::Filled)]
+#[tokio::test]
+async fn startup_keeps_external_replacement_history(
+    #[case] status: &'static str,
+    #[case] quantity: &'static str,
+    #[case] stream: bool,
+    #[case] expected: OrderStatus,
+    #[values((30, 20), (360, 20), (360, 330))] ages_secs: (u64, u64),
+) {
+    let mut equity = equity_aapl();
+    equity.id = "AAPL.ALPACA".into();
+    let harness = ExecutionHarness::new(
+        TraderId::from("TEST-001"),
+        ClientId::from("ALPACA"),
+        AccountId::from("ALPACA-001"),
+        equity.into(),
+    );
+    let cache = harness.cache();
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let time = move |seconds| now - DurationNanos::from_secs(seconds);
+    let start = time(300);
+    let (first_fill, replaced) = (time(ages_secs.0), time(ages_secs.1));
+    let (app, mut reads) = account_api("AAPL", "us_equity", "2");
+    let row = move |id: &str, status: &str| {
+        let current = id == "B";
+        let created = if current {
+            replaced
+        } else {
+            first_fill - DurationNanos::from_secs(10)
+        };
+        json!({
+            "id":id, "client_order_id":id, "symbol":"AAPL", "asset_class":"us_equity",
+            "type":"limit", "side":"buy", "time_in_force":"day", "qty":quantity, "limit_price":"100",
+            "status":status, "filled_qty":if status == "filled" {"2"} else {"1"},
+            "filled_at":(status == "filled").then(|| time(10).to_rfc3339()),
+            "replaces":current.then_some("A"), "replaced_by":(!current).then_some("B"),
+            "created_at":created.to_rfc3339(),
+        })
+    };
+    let app = app
+        .route(
+            "/v2/orders",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                Json(match q["status"].as_str() {
+                    "open" if status == "filled" => vec![],
+                    "all" if replaced < start => vec![],
+                    "all" if first_fill >= start => vec![row("A", "replaced"), row("B", status)],
+                    _ => vec![row("B", status)],
+                })
+            }),
+        )
+        .route(
+            "/v2/orders/A",
+            get(move || async move { Json(row("A", "replaced")) }),
+        )
+        .route(
+            "/v2/orders/B",
+            get(move || async move { Json(row("B", status)) }),
+        );
+    let (client, mut socket, mut events, server) =
+        connect(app, cache.clone(), CancellationToken::new()).await;
+    let first = activity("AAPL", "A", first_fill);
+    let mut second = activity("AAPL", "B", time(10));
+    second["cum_qty"] = json!("2");
+    let (mass, queued) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(client.generate_startup_mass_status(Some(5), &[]), async {
+            let queued = if stream {
+                let update = json!({"stream":"trade_updates","data":{
+                    "event":"fill","order":row("B", "filled"),"timestamp":time(10).to_rfc3339(),
+                    "qty":"1","price":"100"
+                }});
+                socket
+                    .send(Message::text(update.to_string()))
+                    .await
+                    .unwrap();
+                Some(events.recv().await.unwrap())
+            } else {
+                None
+            };
+
+            if first_fill < start {
+                answer(&mut reads, None, vec![second]).await;
+                answer(&mut reads, Some("A"), vec![first]).await;
+            } else {
+                answer(&mut reads, None, vec![first, second]).await;
+            }
+            queued
+        })
+    })
+    .await
+    .unwrap();
+    let mass = mass.unwrap().unwrap();
+    assert!(mass.reports_complete());
+    assert!(reads.try_recv().is_err());
+    assert_eq!(mass.order_reports().len(), 2);
+    let report = &mass.order_reports()[&VenueOrderId::from("B")];
+    assert_eq!(report.filled_qty, Quantity::from(2));
+    assert_eq!(
+        report.order_status,
+        if status == "pending_cancel" {
+            OrderStatus::PendingCancel
+        } else {
+            OrderStatus::Filled
+        }
+    );
+    harness.register_client(Box::new(client)).unwrap();
+    let mut manager = ExecutionManager::new(
+        harness.clock().clone(),
+        cache.clone(),
+        ExecutionManagerConfig::default(),
+    )
+    .unwrap();
+    let strategy = if stream || status == "filled" {
+        let strategy = StrategyId::from("TEST-001");
+        manager
+            .claim_external_orders(harness.instrument_id(), strategy)
+            .unwrap();
+        strategy
+    } else {
+        StrategyId::external()
+    };
+    let result = manager
+        .try_reconcile_execution_mass_status(&mass, harness.exec_engine())
+        .unwrap();
+    assert!(result.unresolved_positions.is_empty());
+
+    if let Some(event) = queued {
+        AsyncRunner::handle_exec_event(event);
+    }
+    let cache = cache.borrow();
+    assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+    let order = cache.order_ref(&"B".into()).unwrap();
+    assert_eq!(order.strategy_id(), strategy);
+    assert_eq!(order.status(), expected);
+    assert_eq!(
+        order.venue_order_ids(),
+        [&VenueOrderId::from("A"), &VenueOrderId::from("B")]
+    );
+    assert_eq!(order.trade_ids().len(), 2);
+    assert_eq!(order.filled_qty(), Quantity::from(2));
+    let positions = cache.positions_open(None, None, None, None, None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].quantity, order.filled_qty());
+    assert!(
+        order
+            .trade_ids()
+            .iter()
+            .all(|id| positions[0].trade_ids.contains(id))
+    );
+    server.abort();
+}
+
+#[rstest]
 #[case::oldest("A", true)]
 #[case::middle("B", true)]
 #[case::current("C", false)]

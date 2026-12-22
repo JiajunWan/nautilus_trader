@@ -750,8 +750,9 @@ New fills on a confirmed UUID after closure retain the local client order ID
 and are delivered once through `FillReport`.
 
 Startup follows confirmed `replaces` and `replaced_by` links for standalone
-equities, single-leg options, and working Bracket and OCO members, even when
-the order has no fills. Each member retains its own execution history.
+equities, single-leg options, and Bracket and OCO members. Each member
+retains its own execution history. For working orders, the client also
+looks up predecessors that had no fills.
 If the cache remembers A and Alpaca has replaced A with B and then C, the client
 keeps the original strategy and client order ID. It restores B and C in order,
 even when C has the same terms as A. Queries, modifications, and cancellations
@@ -768,11 +769,14 @@ on them wait for actual fills. A confirmed replacement preserves a separate
 pending cancellation.
 
 The client reuses the working orders found during instrument discovery and
-looks up missing links by UUID. A newly claimed working order uses the current
-broker client order ID and retains its verified UUID history. An unavailable
-historical record makes bounded history incomplete. Conflicting owners or
-links fail reconciliation. An unconfirmed successor cannot become the command
-target for a tracked order.
+looks up missing links by UUID. A newly claimed working or filled order uses
+the current broker client order ID and retains the UUIDs verified during
+reconciliation. For orders already filled at startup, the client looks up
+older orders only when needed to recover missing executions.
+
+An unavailable historical record makes bounded history incomplete.
+Conflicting owners or links fail reconciliation. An unconfirmed successor
+cannot become the command target for a tracked order.
 
 After a restart, the adapter uses the cached Bracket, OTO, or OCO order list to
 identify active children that still lack a broker order ID. It requests the
@@ -784,6 +788,20 @@ If a known group's child cannot be identified, the child query returns an error.
 The account snapshot returns confirmed orders and fills and marks its coverage incomplete.
 
 ### Fill recovery at startup
+
+Open orders, order history, and `FILL` activities can reflect different points
+in time. For the same broker UUID, the client prefers a terminal state, then
+the higher cumulative fill, then the later broker update. A pending replacement
+can already name its successor when the original order fills.
+
+For orders with a known share or contract quantity, a higher `cum_qty` in a
+`FILL` activity advances the order report's `filled_qty`. The client checks
+for missing executions against the highest cumulative quantity for that UUID,
+even if the last fill completes the order. Each execution contributes only
+its own `qty` and price. Pending cancellations and modifications retain their
+broker status. When a replacement fills before or during startup, its report
+remains `FILLED`. The engine applies executions across the verified UUID
+history to one order, preserving the UUID of each execution.
 
 During startup, the client pairs private-stream fills with their order rows and
 merges them with REST history by trade ID (broker order UUID and cumulative
@@ -797,22 +815,24 @@ client disconnects.
 Before reading positions, startup binds group members and checks each working
 order's cumulative filled quantity against distinct executions in the cache,
 REST history, and private stream. This includes a locally working order that
-Alpaca already reports as closed. For historical orders, startup also checks
-those without a predecessor submitted and closed inside the lookback.
+Alpaca already reports as closed. Startup also checks standalone orders submitted
+and closed inside the lookback. For confirmed replacements, a final fill inside
+the lookback triggers the same check even if the entire order chain predates
+the window.
 Cached trades count toward coverage and stay out of the returned fills.
 
-For standalone stock and single-leg option orders submitted before the lookback,
+For older standalone stock and single-leg option orders that were never replaced,
 startup checks for missing executions if it receives a final private-stream fill
 or Alpaca reports `filled_at` at or after the start of the snapshot. This includes
-both claimed and unclaimed external orders. Startup checks late completions after
-the final position read. This additional check excludes dollar-sized orders,
-linked orders, and replacements.
+both claimed and unclaimed external orders. After the final position read, startup
+checks late private-stream fills that complete older standalone orders or confirmed
+replacements. These checks exclude dollar-sized orders.
 
 For a shortfall, startup queries `FILL` activities once per affected broker UUID
 with bounded concurrency. This order-specific query can recover executions before
-the lookback. Confirmed replacement rows split the cumulative quantity by UUID,
-and each fill keeps the UUID where it executed. Ordinary fill report requests
-continue to respect their time bounds.
+the lookback and advance a stale order report. Confirmed replacement rows split
+the cumulative quantity by UUID, and each fill keeps the UUID where it executed.
+Ordinary fill report requests continue to respect their time bounds.
 
 If a history lookup fails, executions remain missing, or the adapter omits combo
 leg activities, it preserves available reports and marks bounded history incomplete.

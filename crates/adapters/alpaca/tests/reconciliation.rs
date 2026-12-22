@@ -495,6 +495,12 @@ async fn startup_limits_old_order_history_to_missing_executions(
                 }
                 "group" => row["order_class"] = json!("bracket"),
                 "amend" => row["replaces"] = json!("previous"),
+                "previous" => {
+                    row["status"] = json!("replaced");
+                    row["replaced_by"] = json!("amend");
+                    row["filled_qty"] = json!("0");
+                    row["filled_at"] = json!(null);
+                }
                 _ => {}
             }
             Json(row)
@@ -546,11 +552,12 @@ async fn startup_limits_old_order_history_to_missing_executions(
     let mass = client.generate_mass_status(Some(5)).await.unwrap().unwrap();
     let mut lookups = std::iter::from_fn(|| queries.try_recv().ok()).collect::<Vec<_>>();
     lookups.sort();
-    assert_eq!(lookups, ["option", "stock"]);
+    assert_eq!(lookups, ["amend", "option", "stock"]);
     assert_eq!(mass.reports_complete(), complete);
-    assert_eq!(mass.order_reports().len(), ORDERS.len());
+    assert_eq!(mass.order_reports().len(), ORDERS.len() + 1);
     let fills = mass.fill_reports();
     assert_eq!(fills.len(), ORDERS.len());
+    assert_eq!(fills[&VenueOrderId::from("amend")].len(), 2);
     assert_eq!(fills[&VenueOrderId::from("cached")].len(), 1);
     assert_eq!(fills[&VenueOrderId::from("option")].len(), 2);
     assert_eq!(
@@ -580,10 +587,69 @@ async fn startup_limits_old_order_history_to_missing_executions(
 }
 
 #[rstest]
+#[tokio::test]
+async fn startup_backfill_advances_the_freshest_order_row(
+    #[values("open", "all")] advanced: &'static str,
+) {
+    const LATEST: &str = "2026-11-27T15:32:00Z";
+    let (requests, mut queries) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route("/v2/orders", get(move |Query(q): Query<HashMap<String, String>>| async move {
+            let mut row = order_row("working");
+            row["qty"] = json!("2");
+
+            if q["status"] == advanced {
+                row["status"] = json!("partially_filled");
+                row["filled_qty"] = json!("1");
+                row["filled_avg_price"] = json!("590");
+            }
+            Json([row])
+        }))
+        .route("/v2/account/activities/FILL", get(move |Query(q): Query<HashMap<String, String>>| async move {
+            let Some(id) = q.get("order_id") else {
+                return Json(json!([]));
+            };
+            requests.send(id.clone()).unwrap();
+            Json(json!([
+                {"id":"2","order_id":id,"symbol":"SPY","side":"buy","qty":"1",
+                 "cum_qty":"2","price":"595","transaction_time":LATEST},
+                {"id":"1","order_id":id,"symbol":"SPY","side":"buy","qty":"1",
+                 "cum_qty":"1","price":"590","transaction_time":"2026-11-27T15:31:00Z"}
+            ]))
+        }))
+        .route("/v2/positions", get(|| async { Json(json!([{
+            "symbol":"SPY","asset_class":"us_equity","qty":"2","side":"long","avg_entry_price":"592.5"
+        }])) }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let mass = client.generate_mass_status(Some(5)).await.unwrap().unwrap();
+    let venue = VenueOrderId::from("working");
+    assert_eq!(queries.try_recv().unwrap(), "working");
+    assert!(queries.try_recv().is_err());
+    assert!(mass.reports_complete());
+    let report = &mass.order_reports()[&venue];
+    assert_eq!(report.filled_qty, Quantity::from(2));
+    assert_eq!(report.order_status, OrderStatus::Filled);
+    assert_eq!(
+        report.ts_last,
+        LATEST.parse::<nautilus_core::UnixNanos>().unwrap()
+    );
+    assert!(report.avg_px.is_none());
+    let fills = &mass.fill_reports()[&venue];
+    assert_eq!(fills.len(), 2);
+    assert_eq!(fills[0].last_px, Price::from("590"));
+    assert_eq!(fills[1].last_px, Price::from("595"));
+    server.abort();
+}
+
+#[rstest]
 #[case::no_fills(&[], true, None, false)]
 #[case::repeated_fill(&[2, 2], true, None, false)]
 #[case::distinct_fills(&[1, 2], true, None, true)]
 #[case::newer_fills(&[1, 2, 3], true, None, true)]
+#[case::newer_with_gap(&[1, 3], true, None, false)]
+#[case::out_of_order(&[3, 1, 2, 3], true, None, true)]
 #[case::old_order(&[], false, None, false)]
 #[case::missing_predecessor(&[], true, Some("previous"), false)]
 #[tokio::test]
@@ -644,6 +710,9 @@ async fn startup_checks_distinct_fills_for_standalone_orders(
         .unwrap();
     assert_eq!(mass.reports_complete(), complete);
     assert_eq!(mass.order_reports().len(), 1);
+    let report = &mass.order_reports()[&VenueOrderId::from("venue-a")];
+    let expected = cumulative.iter().copied().max().unwrap_or_default().max(2);
+    assert_eq!(report.filled_qty, Quantity::from(i64::from(expected)));
     assert_eq!(mass.position_reports().len(), 1);
     assert_eq!(
         mass.fill_reports().values().map(Vec::len).sum::<usize>(),
@@ -661,6 +730,7 @@ async fn startup_checks_distinct_fills_for_standalone_orders(
 #[case::wrong_order(Some(("order_id", "another")))]
 #[case::wrong_symbol(Some(("symbol", "QQQ")))]
 #[case::wrong_side(Some(("side", "sell")))]
+#[case::overfill(Some(("cum_qty", "3")))]
 #[tokio::test]
 async fn startup_isolates_failed_history_reads_and_rejects_conflicting_fills(
     #[case] conflict: Option<(&'static str, &'static str)>,

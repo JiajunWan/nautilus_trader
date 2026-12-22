@@ -2046,7 +2046,7 @@ mod tests {
             pending
                 .apply_step(
                     venue,
-                    RecoveryStep::Fills(vec![first.clone()]),
+                    RecoveryStep::Fills(vec![first.clone()], None),
                     &mut state,
                     &emitter,
                 )
@@ -2059,7 +2059,7 @@ mod tests {
             pending
                 .apply_step(
                     venue,
-                    RecoveryStep::Fills(vec![last, first.clone(), first]),
+                    RecoveryStep::Fills(vec![last, first.clone(), first], None),
                     &mut state,
                     &emitter,
                 )

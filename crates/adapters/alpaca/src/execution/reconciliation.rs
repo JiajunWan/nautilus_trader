@@ -16,7 +16,7 @@
 //! Order, fill and position evidence for startup and private-stream recovery.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry},
     sync::Mutex,
 };
 
@@ -39,9 +39,10 @@ use rust_decimal::Decimal;
 
 use super::{
     AlpacaExecutionClient, combos, lock_state, now,
+    orders::parse_order_status,
     reconnect_fills::{RecoveryStep, missing_quantities, predecessor_quantities, recovery_reads},
     replacements,
-    reports::{self, BrokerOrder, FillActivity},
+    reports::{self, BrokerOrder, FillActivity, FillProgress},
     updates::{OrderState, cached_fill_quantities},
 };
 use crate::{
@@ -382,19 +383,19 @@ impl FillCoverage {
         Ok(())
     }
 
-    fn missing(&self, row: &BrokerOrder, history: &[&BrokerOrder]) -> anyhow::Result<Decimal> {
+    fn covered(&self, row: &BrokerOrder, history: &[&BrokerOrder]) -> anyhow::Result<Decimal> {
         let quantity = |id| self.by_venue.get(&id).copied().unwrap_or_default();
-        let mut remaining = row.filled_qty - quantity(row.venue_id()?);
+        let mut covered = quantity(row.venue_id()?);
 
         for previous in history {
-            remaining -= quantity(previous.venue_id()?);
+            covered += quantity(previous.venue_id()?);
         }
 
         // A cached execution can cover an older UUID absent from the bounded order snapshot
         if let Some(id) = history.first().copied().unwrap_or(row).replaces.as_deref() {
-            remaining -= quantity(VenueOrderId::new_checked(id)?);
+            covered += quantity(VenueOrderId::new_checked(id)?);
         }
-        Ok(remaining)
+        Ok(covered)
     }
 
     // The engine can match a late trade to a pending cancel's position correction
@@ -409,7 +410,7 @@ impl FillCoverage {
         let oldest = history.first().copied().unwrap_or(row);
         if let Some(id) = &oldest.replaces {
             // The first available total can include cached fills on the missing UUID.
-            let missing = self.missing(oldest, &[])?;
+            let missing = oldest.filled_qty - self.covered(oldest, &[])?;
             ensure!(
                 missing <= Decimal::ZERO,
                 "Alpaca pending cancel {client} (current {}): cannot verify predecessor {id}, \
@@ -442,10 +443,52 @@ pub(super) struct Snapshot {
     pub(super) orders: BTreeMap<String, BrokerOrder>,
     probed_orders: HashMap<ClientOrderId, String>,
     activities: Vec<FillActivity>,
+    fill_progress: HashMap<String, FillProgress>,
     fills: Vec<FillReport>,
     stream_filled: BTreeSet<VenueOrderId>,
     queried_fills: BTreeSet<VenueOrderId>,
     pub(super) complete: bool,
+}
+
+/// Keeps the most advanced row for a broker UUID across independent reads.
+fn merge_order(
+    orders: &mut BTreeMap<String, BrokerOrder>,
+    mut row: BrokerOrder,
+) -> anyhow::Result<()> {
+    let current = match orders.entry(row.id.clone()) {
+        Entry::Vacant(entry) => {
+            entry.insert(row);
+            return Ok(());
+        }
+        Entry::Occupied(entry) => entry.into_mut(),
+    };
+
+    // A flat combo parent has no legs to compare with the nested response
+    let flat_combo =
+        current.is_combo() && row.is_combo() && (current.legs.is_none() || row.legs.is_none());
+    ensure!(
+        flat_combo || current.same_product_and_side(&row),
+        "Alpaca order {} changed product or side",
+        row.id
+    );
+
+    // A pending replace can already name a successor when the original fills
+    let priority = |order: &BrokerOrder| {
+        anyhow::Ok((
+            parse_order_status(&order.status)?.is_closed(),
+            order.filled_qty,
+            order.last_update_time()?,
+        ))
+    };
+
+    if priority(&row)? > priority(current)? {
+        std::mem::swap(current, &mut row);
+    }
+
+    if current.legs.is_none() {
+        current.legs = row.legs;
+    }
+    Ok(())
 }
 
 pub(super) async fn snapshot(
@@ -485,16 +528,13 @@ pub(super) async fn snapshot(
     let open = open.into_iter().filter(include_order);
     activities.retain(|activity| scope.includes_symbol(&activity.symbol));
 
-    // A recent terminal snapshot takes precedence over an older open snapshot
-    let mut orders: BTreeMap<_, _> = if nested {
-        let mut orders: BTreeMap<_, _> = open.map(|order| (order.id.clone(), order)).collect();
-        for mut order in recent {
-            // Preserve the nested legs when a recent flat row supersedes the parent status
-            if order.legs.is_none() {
-                order.legs = orders.get_mut(&order.id).and_then(|open| open.legs.take());
-            }
-            orders.insert(order.id.clone(), order);
-        }
+    let mut orders = BTreeMap::new();
+
+    for row in open.chain(recent) {
+        merge_order(&mut orders, row)?;
+    }
+
+    if nested {
         // Restore the flat view of bracket and OCO children in the ordinary order report
         let children: Vec<_> = orders
             .values()
@@ -502,20 +542,19 @@ pub(super) async fn snapshot(
             .flat_map(|order| order.legs.iter().flatten())
             .cloned()
             .collect();
+
         for child in children {
-            orders.entry(child.id.clone()).or_insert(child);
+            merge_order(&mut orders, child)?;
         }
-        orders
-    } else {
-        open.chain(recent)
-            .map(|order| (order.id.clone(), order))
-            .collect()
-    };
+    }
+
     // Closed predecessors found during connection also back fills outside the order window
     if startup {
-        for (id, row) in std::mem::take(&mut lock_state(state)?.startup.predecessors) {
+        let predecessors = std::mem::take(&mut lock_state(state)?.startup.predecessors);
+
+        for row in predecessors.into_values() {
             if include_order(&row) {
-                orders.entry(id).or_insert(row);
+                merge_order(&mut orders, row)?;
             }
         }
     }
@@ -582,23 +621,36 @@ pub(super) async fn snapshot(
 
         if !order.is_combo() {
             for previous in chain.previous {
-                orders.insert(previous.id.clone(), previous);
+                merge_order(&mut orders, previous)?;
             }
 
             for leg in order.legs.iter().flatten() {
-                orders.insert(leg.id.clone(), leg.clone());
+                merge_order(&mut orders, leg.clone())?;
             }
         }
-        orders.insert(order.id.clone(), order);
+        merge_order(&mut orders, order)?;
     }
 
     let nested = nested_combo_leg_ids(&orders);
-    let missing: HashSet<_> = activities
-        .iter()
-        .map(|activity| activity.order_id.as_str())
-        .filter(|id| !orders.contains_key(*id) && !nested.contains(id))
-        .map(VenueOrderId::new_checked)
-        .collect::<Result<_, _>>()?;
+    let mut missing = HashSet::new();
+    let mut fill_progress = HashMap::new();
+
+    for activity in &activities {
+        let id = activity.order_id.as_str();
+        let order = orders.get(id);
+
+        if order.is_none() {
+            if nested.contains(id) {
+                continue;
+            }
+            missing.insert(VenueOrderId::new_checked(id)?);
+        }
+
+        if startup && order.is_none_or(|row| activity.cum_qty > row.filled_qty) {
+            record_progress(&mut fill_progress, id, activity.progress());
+        }
+    }
+
     let recovered: Vec<_> = stream::iter(missing)
         .map(|id| async move {
             match reports::exact_order(http, id).await {
@@ -626,6 +678,7 @@ pub(super) async fn snapshot(
         orders,
         probed_orders,
         activities,
+        fill_progress,
         complete,
         ..Default::default()
     })
@@ -639,7 +692,56 @@ fn nested_combo_leg_ids(orders: &BTreeMap<String, BrokerOrder>) -> HashSet<&str>
         .collect()
 }
 
+fn record_progress(latest: &mut HashMap<String, FillProgress>, id: &str, progress: FillProgress) {
+    latest
+        .entry(id.to_owned())
+        .and_modify(|current| *current = (*current).max(progress))
+        .or_insert(progress);
+}
+
 impl Snapshot {
+    /// Projects newer executions onto the report while retaining the broker's order terms.
+    fn order_report(
+        &self,
+        row: &BrokerOrder,
+        state: &OrderState,
+        account: AccountId,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<Option<OrderStatusReport>> {
+        let Some(mut report) = state.order_report(row, account, None, ts_init)? else {
+            return Ok(None);
+        };
+
+        if let Some(progress) = self.fill_progress.get(&row.id)
+            && progress.cum_qty > row.filled_qty
+            && row.qty.is_some()
+            && row.supported()
+        {
+            ensure!(
+                progress.cum_qty <= report.quantity.as_decimal(),
+                "Alpaca order {} cumulative fill {} exceeds quantity {}",
+                row.id,
+                progress.cum_qty,
+                report.quantity,
+            );
+            report.filled_qty = reports::quantity(progress.cum_qty)?;
+            report.ts_last = report.ts_last.max(progress.ts_event);
+            report.avg_px = None;
+
+            if matches!(
+                report.order_status,
+                OrderStatus::Submitted | OrderStatus::Accepted | OrderStatus::PartiallyFilled
+            ) {
+                report.order_status = if report.filled_qty == report.quantity {
+                    OrderStatus::Filled
+                } else {
+                    OrderStatus::PartiallyFilled
+                };
+            }
+        }
+        Ok(Some(report))
+    }
+
     /// Retry once if a new execution or a closing combo crosses the position read.
     pub(super) async fn positions_and_open_parents(
         &mut self,
@@ -786,22 +888,15 @@ impl Snapshot {
             if !self.scope.includes(fill.instrument_id) {
                 continue;
             }
+
             // A final stream fill can confirm a REST row with the same cumulative quantity
             if row.status == "filled" {
                 self.stream_filled.insert(fill.venue_order_id);
             }
-            if let Some(rest) = self.orders.get(&row.id) {
-                ensure!(
-                    rest.same_product_and_side(&row),
-                    "Alpaca order {} changed product or side",
-                    row.id
-                );
-                if rest.replaced_by.is_none() && row.filled_qty > rest.filled_qty {
-                    self.orders.insert(row.id.clone(), row);
-                }
-            } else if !state.is_superseded(fill.venue_order_id) {
-                // A predecessor's execution can carry a stale, still-working order row
-                self.orders.insert(row.id.clone(), row);
+
+            // A predecessor's execution can carry a stale, still-working order row
+            if !state.is_superseded(fill.venue_order_id) || self.orders.contains_key(&row.id) {
+                merge_order(&mut self.orders, row)?;
             }
 
             self.fills.push(fill);
@@ -818,35 +913,43 @@ impl Snapshot {
     ) -> bool {
         let bound = report.client_order_id.and_then(|id| state.venue_for(id));
 
-        // Startup can discover a working replacement before the engine claims the order
-        let recoverable = row.supports_fill_recovery(bound) || row.is_working_replacement();
+        // Startup can discover a replacement before the engine claims the order
+        let recoverable = row.supports_fill_recovery(bound) || row.supports_replacement_history();
         if report.filled_qty.is_zero() || !recoverable {
             return false;
         }
 
-        // A close arriving during recovery still belongs to a working local order
+        // A working row completed by activities still needs its earlier executions
         !report.order_status.is_closed()
+            || report.filled_qty.as_decimal() > row.filled_qty
             || report.client_order_id.is_some_and(|id| {
                 bound == Some(report.venue_order_id)
                     && state.working_order(id, report.venue_order_id).is_some()
             })
-            || (row.replaces.is_none() && start.is_some_and(|start| report.ts_accepted >= start))
-            || self.old_order_filled_at_startup(row, report, start)
+            || (start.is_some_and(|start| report.ts_accepted >= start)
+                && (row.replaces.is_none() || report.order_status == OrderStatus::Filled))
+            || self.check_old_order_fills(row, report, start)
     }
 
-    fn old_order_filled_at_startup(
+    fn check_old_order_fills(
         &self,
         row: &BrokerOrder,
         report: &OrderStatusReport,
         start: Option<UnixNanos>,
     ) -> bool {
-        start.is_some_and(|start| report.ts_accepted < start)
+        let Some(start) = start else {
+            return false;
+        };
+
+        // Alpaca carries predecessor executions into the replacement's cumulative quantity
+        let replacement = row.supports_replacement_history();
+        let cutoff = if replacement { start } else { report.ts_init };
+        report.ts_accepted < start
             && report.order_status == OrderStatus::Filled
-            && row.is_simple()
+            && (row.is_simple() || replacement)
             && !row.is_notional()
-            && row.replaces.is_none()
             && (self.stream_filled.contains(&report.venue_order_id)
-                || row.fill_timestamp().is_ok_and(|ts| ts >= report.ts_init))
+                || row.fill_timestamp().is_ok_and(|ts| ts >= cutoff))
     }
 
     pub(super) async fn prepare_startup_orders(
@@ -900,20 +1003,22 @@ impl Snapshot {
                     .difference(&self.queried_fills)
                     .filter_map(|id| self.orders.get(id.as_str())),
             };
+
             for row in rows.filter(|row| {
-                row.supported() && row.replaced_by.is_none() && !row.filled_qty.is_zero()
+                row.supported()
+                    && row.replaced_by.is_none()
+                    && (!row.filled_qty.is_zero() || self.fill_progress.contains_key(&row.id))
             }) {
                 let Some(report) =
-                    state.order_report(row, client.core.account_id, None, ts_init)?
+                    self.order_report(row, &state, client.core.account_id, ts_init)?
                 else {
                     continue;
                 };
                 let check = match scope {
                     FillScope::Snapshot => self.check_fills(row, &report, &state, start),
-                    FillScope::LateCompletions => {
-                        self.old_order_filled_at_startup(row, &report, start)
-                    }
+                    FillScope::LateCompletions => self.check_old_order_fills(row, &report, start),
                 };
+
                 if check {
                     known.include_cached(&cache, &report)?;
                     targets.push((row, report));
@@ -943,7 +1048,8 @@ impl Snapshot {
 
         for (row, report) in targets {
             let history = replacements::confirmed_history(row, orders)?;
-            if known.missing(row, &history)? <= Decimal::ZERO {
+
+            if known.covered(row, &history)? >= report.filled_qty.as_decimal() {
                 continue;
             }
 
@@ -975,7 +1081,12 @@ impl Snapshot {
                         self.orders.insert(row.id.clone(), row);
                     }
                 }
-                Ok(RecoveryStep::Fills(fills)) => self.fills.extend(fills),
+                Ok(RecoveryStep::Fills(fills, latest)) => {
+                    if let Some(progress) = latest {
+                        record_progress(&mut self.fill_progress, venue.as_str(), progress);
+                    }
+                    self.fills.extend(fills);
+                }
                 Err(e) if e.is::<AlpacaApiError>() || e.is::<HttpClientError>() => {
                     log::warn!("Cannot recover Alpaca fills for order {venue}: {e:#}");
                     self.complete = false;
@@ -998,10 +1109,7 @@ impl Snapshot {
             return Ok(());
         };
 
-        if !row.is_working_replacement()
-            || !report.order_status.is_open()
-            || cache.order_exists(&client)
-        {
+        if !row.supports_replacement_history() || cache.order_exists(&client) {
             return Ok(());
         }
 
@@ -1060,12 +1168,17 @@ impl Snapshot {
                 continue;
             }
 
-            if let Some(mut report) = state.order_report(order, account_id, None, ts_init)? {
+            if let Some(mut report) = self.order_report(order, state, account_id, ts_init)? {
                 Self::ensure_working_order_instrument(cache, &report)?;
                 known.include_cached(cache, &report)?;
 
                 if self.check_fills(order, &report, state, start) {
-                    checked.push((order, report.order_status, report.client_order_id));
+                    checked.push((
+                        order,
+                        report.filled_qty.as_decimal(),
+                        report.order_status,
+                        report.client_order_id,
+                    ));
                 }
                 self.append_external_history(order, &mut report, state, cache, &mut orders)?;
                 state.apply_snapshot(order, &report)?;
@@ -1113,12 +1226,13 @@ impl Snapshot {
             self.complete = false;
         }
 
-        for (row, status, client) in checked {
+        for (row, filled_qty, status, client) in checked {
             let history = replacements::confirmed_history(row, &self.orders)?;
+
             if status == OrderStatus::PendingCancel && row.replaces.is_some() {
                 known.check_predecessors(row, row.report_client_id(client)?, &history)?;
             }
-            let missing = known.missing(row, &history)?;
+            let missing = filled_qty - known.covered(row, &history)?;
 
             if missing > Decimal::ZERO {
                 let venue_id = &row.id;
@@ -1204,6 +1318,78 @@ mod tests {
     }
 
     #[rstest]
+    #[case::more_filled("partially_filled", "partially_filled", "2", false)]
+    #[case::newer("partially_filled", "pending_cancel", "1", true)]
+    #[case::closed("partially_filled", "canceled", "1", false)]
+    #[case::replaced("partially_filled", "replaced", "1", false)]
+    #[case::fill_during_replace("pending_replace", "filled", "4", true)]
+    fn merge_preserves_order_progress_and_nested_legs(
+        #[case] initial: &str,
+        #[case] status: &str,
+        #[case] filled: &str,
+        #[case] newer: bool,
+        #[values(false, true)] reverse: bool,
+    ) {
+        let mut open = pending_order("parent", None, "1");
+        open.status = initial.into();
+        open.replaced_by = (initial == "pending_replace").then(|| "next".into());
+        open.legs = Some(vec![pending_order("child", None, "0")]);
+        let mut advanced = pending_order("parent", None, filled);
+        advanced.status = status.into();
+        advanced.replaced_by = (status == "replaced").then(|| "next".into());
+        let later = "2026-11-18T15:30:01Z".to_owned();
+
+        if newer {
+            advanced.updated_at = Some(later);
+        } else {
+            open.updated_at = Some(later);
+        }
+        let mut rows = [open, advanced];
+
+        if reverse {
+            rows.reverse();
+        }
+        let mut orders = BTreeMap::new();
+
+        for row in rows {
+            merge_order(&mut orders, row).unwrap();
+        }
+        let parent = &orders["parent"];
+        assert_eq!(parent.status, status);
+        assert_eq!(parent.filled_qty, filled.parse::<Decimal>().unwrap());
+        assert_eq!(parent.replaced_by.is_some(), status == "replaced");
+        assert_eq!(parent.legs.as_ref().unwrap()[0].id, "child");
+    }
+
+    #[rstest]
+    #[case::partial("new", OrderStatus::PartiallyFilled)]
+    #[case::cancel("pending_cancel", OrderStatus::PendingCancel)]
+    #[case::modify("pending_replace", OrderStatus::PendingUpdate)]
+    #[case::canceled("canceled", OrderStatus::Canceled)]
+    #[case::expired("expired", OrderStatus::Expired)]
+    fn activity_keeps_newer_broker_terms(#[case] status: &str, #[case] expected: OrderStatus) {
+        let mut row = pending_order("current", None, "0");
+        row.status = status.into();
+        let mut snapshot = Snapshot::default();
+        snapshot.fill_progress.insert(
+            row.id.clone(),
+            FillProgress {
+                cum_qty: Decimal::new(125, 3),
+                ts_event: row.accepted_time().unwrap(),
+            },
+        );
+        row.updated_at = Some("2026-11-18T15:30:01Z".into());
+        let report = snapshot
+            .order_report(&row, &OrderState::default(), "ALPACA-001".into(), now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.filled_qty, Quantity::from("0.125"));
+        assert_eq!(report.quantity, Quantity::from(4));
+        assert_eq!(report.order_status, expected);
+        assert_eq!(report.ts_last, row.last_update_time().unwrap());
+    }
+
+    #[rstest]
     fn interrupted_read_preserves_only_the_last_successful_coverage() {
         let row = pending_order("current", None, "1");
         let venue = row.venue_id().unwrap();
@@ -1248,7 +1434,10 @@ mod tests {
         assert!(error.contains("predecessor C missing 1"), "{error}");
         known.add("C".into(), "second".into(), Decimal::ONE);
         check(&known).unwrap();
-        assert_eq!(known.missing(&d, &history).unwrap(), Decimal::ONE);
+        assert_eq!(
+            d.filled_qty - known.covered(&d, &history).unwrap(),
+            Decimal::ONE
+        );
     }
 
     #[tokio::test]

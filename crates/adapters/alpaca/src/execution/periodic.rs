@@ -132,7 +132,7 @@ impl CachedFills {
         let report = order.to_report(self.account, Some(self.client), now())?;
         for (venue, gap) in missing {
             match order_fills(http, &report, venue).await {
-                Ok(rows) => fills.extend(rows),
+                Ok((rows, _)) => fills.extend(rows),
                 Err(e) => {
                     log::warn!("Cannot recover Alpaca fills for {venue} (missing {gap}): {e:#}");
                 }

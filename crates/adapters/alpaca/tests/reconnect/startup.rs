@@ -809,10 +809,14 @@ async fn startup_discovers_instruments_before_reconciling(
 }
 
 #[rstest]
-#[case::full_account(false)]
-#[case::scoped(true)]
+#[case::full_account(false, false)]
+#[case::scoped(true, false)]
+#[case::fills_ahead_of_order(false, true)]
 #[tokio::test]
-async fn offline_close_replays_once_before_strategy_starts(#[case] scoped: bool) {
+async fn offline_close_replays_once_before_strategy_starts(
+    #[case] scoped: bool,
+    #[case] stale: bool,
+) {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = AlpacaExecutionClientConfig::builder()
@@ -824,11 +828,18 @@ async fn offline_close_replays_once_before_strategy_starts(#[case] scoped: bool)
     let now = get_atomic_clock_realtime().get_time_ns();
     let before = |seconds: u64| UnixNanos::from(now.as_u64() - seconds * 1_000_000_000);
     let ts = |seconds| before(seconds).to_rfc3339();
-    let closing = json!({
+    let mut closing = json!({
         "id":"CLOSE","client_order_id":"CLOSE","symbol":"AAPL","asset_class":"us_equity",
         "type":"market","side":"sell","time_in_force":"day","status":"filled","qty":"2",
         "filled_qty":"2","filled_avg_price":"102","created_at":ts(40),"filled_at":ts(10)
     });
+
+    if stale {
+        closing["status"] = json!("new");
+        closing["filled_qty"] = json!("0");
+        closing["filled_avg_price"] = Value::Null;
+        closing["filled_at"] = Value::Null;
+    }
     let mut fills = json!([
         {"id":"a","order_id":"CLOSE","symbol":"AAPL","side":"sell","qty":"1","cum_qty":"1","price":"101","transaction_time":ts(20)},
         {"id":"b","order_id":"CLOSE","symbol":"AAPL","side":"sell","qty":"1","cum_qty":"2","price":"103","transaction_time":ts(10)}
@@ -853,7 +864,7 @@ async fn offline_close_replays_once_before_strategy_starts(#[case] scoped: bool)
         .route(
             "/v2/orders",
             get(move |Query(q): Query<HashMap<String, String>>| {
-                let rows = if q["status"] == "open" {
+                let rows = if q["status"] == "open" && !stale {
                     json!([])
                 } else {
                     json!([closing])
@@ -1730,6 +1741,7 @@ enum FillTiming {
     AfterRead,
     DuringRead,
     ReplayDuringRead,
+    StaleOrder,
     StalePosition,
     BothReads,
 }
@@ -1744,6 +1756,9 @@ enum FillTiming {
 #[case::overlapping_backfill(2, 2, true, Some(5), FillTiming::DuringRead)]
 #[case::queued_before_startup(0, 1, true, None, FillTiming::BeforeRead)]
 #[case::late_history_replay(1, 1, true, Some(5), FillTiming::AfterRead)]
+#[case::late_partial_fill(0, 1, true, None, FillTiming::AfterRead)]
+#[case::late_full_fill(0, 2, true, Some(5), FillTiming::AfterRead)]
+#[case::late_second_fill(1, 2, true, Some(5), FillTiming::AfterRead)]
 #[case::unstable_snapshot(0, 2, true, None, FillTiming::BothReads)]
 #[tokio::test]
 async fn startup_counts_stream_executions_once(
@@ -1793,12 +1808,20 @@ async fn startup_counts_stream_executions_once(
     } else {
         json!([row(history)])
     };
-    let fills = if history == 0 {
-        json!([])
+    // A late stream replay can already be in the activities response
+    let activities = if timing == FillTiming::AfterRead {
+        total
     } else {
-        json!([{"id":"first","order_id":"RESTORED","symbol":"AAPL","side":"buy",
-            "qty":"1","cum_qty":"1","price":"100.00","transaction_time":time(1)}])
+        history.min(1)
     };
+    let fills = (1..=activities)
+        .map(|n| {
+            json!({
+                "id":n.to_string(),"order_id":"RESTORED","symbol":"AAPL","side":"buy",
+                "qty":"1","cum_qty":n.to_string(),"price":"100.00","transaction_time":time(n)
+            })
+        })
+        .collect::<Vec<_>>();
     let (gate, mut reads) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
     let count = Arc::new(AtomicUsize::new(0));
     let position_reads = count.clone();
@@ -1823,7 +1846,7 @@ async fn startup_counts_stream_executions_once(
                 if q.contains_key("order_id") {
                     assert_eq!(history, 2);
                     assert_eq!(q["order_id"], "RESTORED");
-                    v.as_array_mut().unwrap().push(json!({
+                    v.push(json!({
                         "id":"second","order_id":"RESTORED","symbol":"AAPL","side":"buy",
                         "qty":"1","cum_qty":"2","price":"100.00","transaction_time":time(2)
                     }));
@@ -1897,7 +1920,8 @@ async fn startup_counts_stream_executions_once(
     })
     .await
     .unwrap();
-    let refresh = timing != FillTiming::BeforeRead && history < total;
+    let refresh =
+        !matches!(timing, FillTiming::BeforeRead | FillTiming::AfterRead) && history < total;
     assert_eq!(count.load(Ordering::Relaxed), 2 + usize::from(refresh));
     if timing == FillTiming::BothReads {
         assert!(
@@ -1910,6 +1934,17 @@ async fn startup_counts_stream_executions_once(
     }
     let mass = mass.unwrap().unwrap();
     assert_eq!(mass.reports_complete(), lookback.is_some());
+    let report = &mass.order_reports()[&VenueOrderId::from("RESTORED")];
+    assert_eq!(report.filled_qty, Quantity::from(i64::from(total)));
+    assert_eq!(
+        report.order_status,
+        if total == 2 {
+            OrderStatus::Filled
+        } else {
+            OrderStatus::PartiallyFilled
+        }
+    );
+    assert_eq!(report.ts_last.to_rfc3339(), time(total));
     if timing != FillTiming::BeforeRead && cached {
         assert!(matches!(
             queued,
@@ -1925,6 +1960,12 @@ async fn startup_counts_stream_executions_once(
     .unwrap();
     let result = manager.reconcile_execution_mass_status(&mass, harness.exec_engine());
     assert!(
+        !result
+            .events
+            .iter()
+            .any(|event| matches!(event, OrderEventAny::FillVoided(_)))
+    );
+    assert!(
         result.unresolved_positions.is_empty(),
         "{:?}",
         result.unresolved_positions
@@ -1939,6 +1980,9 @@ async fn startup_counts_stream_executions_once(
     let cache = cache.borrow();
     let positions = cache.positions_open(None, None, None, None, None);
     assert_eq!(positions.len(), 1);
+    if cached {
+        assert_eq!(positions[0].strategy_id, StrategyId::from("TEST-001"));
+    }
     assert_eq!(positions[0].quantity, Quantity::from(i64::from(total)));
     assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
     let order = cache.order(&order_id).unwrap();
@@ -2069,6 +2113,7 @@ async fn startup_scope_keeps_stream_delivery_separate_from_fill_recovery(
 
 #[rstest]
 #[case::rest(FillTiming::AfterRead, false, true)]
+#[case::stale_gtc(FillTiming::StaleOrder, true, true)]
 #[case::queued(FillTiming::BeforeRead, true, true)]
 #[case::during_positions(FillTiming::DuringRead, false, true)]
 #[case::claimed_during_positions(FillTiming::DuringRead, true, true)]
@@ -2110,7 +2155,8 @@ async fn startup_recovers_old_external_order_filled_during_read(
     let submitted = now() - DurationNanos::from_secs(7200);
     let first = submitted + DurationNanos::from_secs(3600);
     let filled_at = Arc::new(OnceLock::new());
-    let in_rest = matches!(timing, FillTiming::AfterRead | FillTiming::ReplayDuringRead);
+    let stale = timing == FillTiming::StaleOrder;
+    let in_rest = stale || matches!(timing, FillTiming::AfterRead | FillTiming::ReplayDuringRead);
     let during_read = matches!(
         timing,
         FillTiming::DuringRead | FillTiming::ReplayDuringRead
@@ -2134,7 +2180,17 @@ async fn startup_recovers_old_external_order_filled_during_read(
             get(|| async { Json(json!({"account_number":"001","currency":"USD","cash":"10000"})) }),
         )
         .route("/v2/account/activities", get(|| async { Json(json!([])) }))
-        .route("/v2/orders", get(|| async { Json(json!([])) }))
+        .route("/v2/orders", get(move |Query(q): Query<HashMap<String, String>>| async move {
+            if stale && q["status"] == "open" {
+                let mut order = row(first);
+                order["status"] = json!("partially_filled");
+                order["filled_qty"] = json!("60");
+                order["filled_avg_price"] = json!("100");
+                order["filled_at"] = Value::Null;
+                return Json(json!([order]));
+            }
+            Json(json!([]))
+        }))
         .route(
             "/v2/orders/VENUE",
             get(move |State(ts): State<Arc<OnceLock<UnixNanos>>>| async move {
@@ -2197,7 +2253,7 @@ async fn startup_recovers_old_external_order_filled_during_read(
                 let queued = send.await;
                 (read.await, queued)
             }
-            FillTiming::AfterRead => (read.await, send.await),
+            FillTiming::AfterRead | FillTiming::StaleOrder => (read.await, send.await),
             _ => tokio::join!(read, async {
                 let release = reads.recv().await.unwrap();
                 let queued = send.await;
@@ -2215,6 +2271,13 @@ async fn startup_recovers_old_external_order_filled_during_read(
         2 + usize::from(timing == FillTiming::DuringRead)
     );
     let venue = VenueOrderId::from("VENUE");
+    let report = &mass.order_reports()[&venue];
+    assert_eq!(report.order_status, OrderStatus::Filled);
+    assert_eq!(report.filled_qty, Quantity::from(100));
+    if stale {
+        assert_eq!(report.ts_last, *filled_at.get().unwrap());
+        assert!(report.avg_px.is_none());
+    }
     let fills = &mass.fill_reports()[&venue];
     assert!(matches!(
         &queued,
@@ -2284,6 +2347,7 @@ async fn startup_recovers_only_missing_working_order_fills(
     #[case] option: bool,
     #[case] side: OrderSide,
     #[values(false, true)] replaced: bool,
+    #[values(false, true)] stale: bool,
 ) {
     let (symbol, class, instrument) = if option {
         let mut option = nautilus_model::instruments::stubs::option_contract_appl();
@@ -2348,7 +2412,7 @@ async fn startup_recovers_only_missing_working_order_fills(
             "id": "VENUE", "client_order_id": if replaced && !option {"AMEND"} else {"GTC"},
             "symbol": symbol, "asset_class": class, "type": "limit", "side": direction,
             "time_in_force": "gtc", "qty": "5", "limit_price": if option {"9"} else {"12"},
-            "status": "partially_filled", "filled_qty": n.to_string(),
+            "status": "partially_filled", "filled_qty": if stale {"1".to_owned()} else {n.to_string()},
             "created_at": time(if replaced {7} else {10}), "updated_at": time(1),
             "replaces": replaced.then_some("BEFORE"),
         })
@@ -2437,6 +2501,10 @@ async fn startup_recovers_only_missing_working_order_fills(
 
         let mass = working_order_snapshot(&harness).await;
         assert!(mass.reports_complete());
+        assert_eq!(
+            mass.order_reports()[&venue].filled_qty,
+            Quantity::from(n as i64)
+        );
         let window = requests.try_recv().unwrap();
         assert!(window.contains_key("after") && !window.contains_key("order_id"));
 
@@ -2464,6 +2532,12 @@ async fn startup_recovers_only_missing_working_order_fills(
 
         let result = manager.reconcile_execution_mass_status(&mass, harness.exec_engine());
         assert!(result.unresolved_positions.is_empty());
+        assert!(
+            !result
+                .events
+                .iter()
+                .any(|event| matches!(event, OrderEventAny::FillVoided(_)))
+        );
 
         while let Ok(event) = events.try_recv() {
             AsyncRunner::handle_exec_event(event);
