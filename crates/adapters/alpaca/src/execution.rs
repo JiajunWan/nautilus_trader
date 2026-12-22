@@ -603,7 +603,7 @@ impl AlpacaExecutionClient {
     }
 
     fn begin_shutdown(&mut self) -> anyhow::Result<()> {
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         self.stop_session();
         self.order_event_subscription.take();
         if self.tasks.is_open() {
@@ -633,7 +633,7 @@ impl Drop for AlpacaExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for AlpacaExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected() && self.session.as_ref().is_some_and(|s| s.is_ready())
+        self.core.session_established() && self.session.as_ref().is_some_and(|s| s.is_ready())
     }
 
     fn client_id(&self) -> ClientId {
@@ -735,7 +735,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         if let Some(session) = &self.session {
             if session.is_open() {
                 self.wait_connected(session).await?;
-                self.core.set_connected();
+                self.core.set_session_established();
                 return Ok(());
             }
             self.begin_shutdown()?;
@@ -836,7 +836,7 @@ impl ExecutionClient for AlpacaExecutionClient {
             return Err(error);
         }
         log::info!("Connected Alpaca execution client {}", self.core.client_id);
-        self.core.set_connected();
+        self.core.set_session_established();
         if let Some(settings) = self.fee_sync.clone() {
             let sender = get_exec_event_sender();
             let worker = AlpacaFeeSync::run_from_http(
