@@ -50,7 +50,7 @@ use nautilus_coinbase::{
     },
     config::CoinbaseExecutionClientConfig,
     execution::CoinbaseExecutionClient,
-    http::client::CoinbaseHttpClient,
+    http::{client::CoinbaseHttpClient, parse::parse_instrument},
 };
 use nautilus_common::{
     cache::Cache,
@@ -98,6 +98,15 @@ fn load_json(filename: &str) -> Value {
     let content = std::fs::read_to_string(data_path().join(filename))
         .unwrap_or_else(|_| panic!("failed to read {filename}"));
     serde_json::from_str(&content).expect("invalid json")
+}
+
+fn cfm_perpetual_product() -> Value {
+    load_json("http_products_future.json")["products"][0].clone()
+}
+
+fn cfm_perpetual() -> InstrumentAny {
+    let product = serde_json::from_value(cfm_perpetual_product()).unwrap();
+    parse_instrument(&product, UnixNanos::default()).unwrap()
 }
 
 // Generates an ES256 EC private key in SEC1 PEM format. Coinbase's credential
@@ -273,10 +282,7 @@ async fn handle_product(
     if product_id == "BTC-USD" {
         Json(load_json("http_product.json"))
     } else if product_id == "BIP-20DEC30-CDE" {
-        // Return the first (perpetual) entry from the futures fixture.
-        let payload = load_json("http_products_future.json");
-        let product = payload["products"][0].clone();
-        Json(product)
+        Json(cfm_perpetual_product())
     } else {
         Json(json!({"error": "not found"}))
     }
@@ -822,8 +828,15 @@ async fn test_exec_client_request_order_status_report_by_client_order_id_fallbac
 }
 
 #[rstest]
+#[case::order_and_product(true, true, "order_ids=venue-1")]
+#[case::order_only(false, true, "order_ids=venue-1")]
+#[case::product_only(true, false, "product_ids=BTC-USD")]
 #[tokio::test]
-async fn test_exec_client_request_fill_reports_sends_plural_keys_and_paginates() {
+async fn test_exec_client_request_fill_reports_paginates_selector(
+    #[case] by_product: bool,
+    #[case] by_order: bool,
+    #[case] expected_query: &str,
+) {
     let state = TestState::default();
     state.enqueue(
         "/orders/historical/fills",
@@ -847,8 +860,8 @@ async fn test_exec_client_request_fill_reports_sends_plural_keys_and_paginates()
     let reports = client
         .request_fill_reports(
             account_id(),
-            Some(btc_usd_instrument_id()),
-            Some(VenueOrderId::new("venue-1")),
+            by_product.then(btc_usd_instrument_id),
+            by_order.then(|| VenueOrderId::new("venue-1")),
             None,
             None,
             None,
@@ -862,37 +875,10 @@ async fn test_exec_client_request_fill_reports_sends_plural_keys_and_paginates()
 
     let fill_requests = state.requests_for("/orders/historical/fills");
     assert_eq!(fill_requests.len(), 2);
-
-    let first_pairs = query_pairs(&fill_requests[0].raw_query);
-    assert!(
-        first_pairs
-            .iter()
-            .any(|(k, v)| k == "product_ids" && v == "BTC-USD"),
-        "expected product_ids=BTC-USD, query={}",
-        fill_requests[0].raw_query
-    );
-    assert!(
-        first_pairs
-            .iter()
-            .any(|(k, v)| k == "order_ids" && v == "venue-1"),
-        "expected order_ids=venue-1, query={}",
-        fill_requests[0].raw_query
-    );
-    assert!(
-        !first_pairs
-            .iter()
-            .any(|(k, _)| k == "product_id" || k == "order_id"),
-        "must not send singular filter keys, query={}",
-        fill_requests[0].raw_query
-    );
-
-    let second_pairs = query_pairs(&fill_requests[1].raw_query);
-    assert!(
-        second_pairs
-            .iter()
-            .any(|(k, v)| k == "cursor" && v == "fillpage2"),
-        "second request must carry cursor=fillpage2, query={}",
-        fill_requests[1].raw_query
+    assert_eq!(fill_requests[0].raw_query, expected_query);
+    assert_eq!(
+        fill_requests[1].raw_query,
+        format!("{expected_query}&cursor=fillpage2")
     );
 }
 
@@ -1946,7 +1932,8 @@ async fn test_exec_submit_order_list_denies_all_orders() {
 async fn test_exec_client_position_reports_margin_list_hits_cfm_positions() {
     let state = TestState::default();
     let addr = start_mock_server(state.clone()).await;
-    let client = make_exec_client(addr, AccountType::Margin);
+    let mut client = make_exec_client(addr, AccountType::Margin);
+    client.on_instrument(cfm_perpetual());
 
     let reports = client
         .generate_position_status_reports(&position_status_reports_cmd(None))
@@ -1964,6 +1951,11 @@ async fn test_exec_client_position_reports_margin_list_hits_cfm_positions() {
             .requests_for("/cfm/positions/BIP-20DEC30-CDE")
             .is_empty()
     );
+    assert!(
+        state
+            .requests_for("/market/products/BIP-20DEC30-CDE")
+            .is_empty()
+    );
 }
 
 #[rstest]
@@ -1971,7 +1963,8 @@ async fn test_exec_client_position_reports_margin_list_hits_cfm_positions() {
 async fn test_exec_client_position_reports_margin_single_hits_scoped_endpoint() {
     let state = TestState::default();
     let addr = start_mock_server(state.clone()).await;
-    let client = make_exec_client(addr, AccountType::Margin);
+    let mut client = make_exec_client(addr, AccountType::Margin);
+    client.on_instrument(cfm_perpetual());
 
     let instrument_id = InstrumentId::from("BIP-20DEC30-CDE.COINBASE");
     let reports = client
@@ -1990,6 +1983,11 @@ async fn test_exec_client_position_reports_margin_single_hits_scoped_endpoint() 
         1
     );
     assert!(state.requests_for("/cfm/positions").is_empty());
+    assert!(
+        state
+            .requests_for("/market/products/BIP-20DEC30-CDE")
+            .is_empty()
+    );
 }
 
 #[rstest]
@@ -2165,7 +2163,8 @@ async fn test_exec_client_mass_status_margin_includes_cfm_positions() {
         json!({"fills": [], "cursor": ""}),
     );
     let addr = start_mock_server(state.clone()).await;
-    let client = make_exec_client(addr, AccountType::Margin);
+    let mut client = make_exec_client(addr, AccountType::Margin);
+    client.on_instrument(cfm_perpetual());
 
     let mass_status = client
         .generate_mass_status(Some(60))
@@ -2181,6 +2180,11 @@ async fn test_exec_client_mass_status_margin_includes_cfm_positions() {
         position_reports.get(&instrument_id).map(Vec::len),
         Some(1),
         "Margin mass status must carry the CFM position"
+    );
+    assert!(
+        state
+            .requests_for("/market/products/BIP-20DEC30-CDE")
+            .is_empty()
     );
 }
 

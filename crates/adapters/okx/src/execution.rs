@@ -1220,7 +1220,7 @@ impl OKXExecutionClient {
         self.session_tasks.begin_shutdown();
         self.ws_private.begin_shutdown();
         self.ws_business.begin_shutdown();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         self.unregister_stream_instruments();
     }
 
@@ -1716,7 +1716,7 @@ impl OKXExecutionClient {
             .await
             .context("failed to close business websocket");
 
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         let mut errors = Vec::new();
         if let Some(failure) = self.stream_state.take_failure() {
@@ -1770,7 +1770,7 @@ fn derive_trade_mode_for_instrument(
 #[async_trait(?Send)]
 impl ExecutionClient for OKXExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected() && self.stream_state.is_healthy()
+        self.core.session_established() && self.stream_state.is_healthy()
     }
 
     fn client_id(&self) -> ClientId {
@@ -1863,14 +1863,14 @@ impl ExecutionClient for OKXExecutionClient {
             });
         }
 
-        self.core.set_connected();
+        self.core.set_session_established();
         setup_guard.disarm();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
-        if self.core.is_disconnected()
+        if !self.core.session_established()
             && self.pending_tasks.is_empty()
             && self.session_tasks.is_empty()
             && !self.ws_private.has_task()
@@ -3177,7 +3177,6 @@ impl OKXExecutionClient {
             .map(|report| report.instrument_id)
             .chain(fill_reports.iter().map(|report| report.instrument_id))
             .collect();
-        let instrument_types = self.instrument_types();
         let mut hedging_instrument_ids = AHashSet::new();
         let mut hedging_positions = AHashMap::new();
 
@@ -3199,7 +3198,9 @@ impl OKXExecutionClient {
                     )
                 }))
             {
-                if let Some(position_id) = position_id {
+                if let Some(position_id) =
+                    position_id.filter(|_| self.provides_bulk_position_coverage(instrument_id))
+                {
                     hedging_positions.insert((instrument_id, position_id), precision);
                 }
             }
@@ -3220,9 +3221,7 @@ impl OKXExecutionClient {
                 }
 
                 if self.position_mode == OKXPositionMode::LongShortMode
-                    && instrument_types.contains(&okx_instrument_type_from_symbol(
-                        position.instrument_id.symbol.as_str(),
-                    ))
+                    && self.provides_bulk_position_coverage(position.instrument_id)
                     && [OKXPositionSide::Long, OKXPositionSide::Short]
                         .iter()
                         .any(|side| {
@@ -3257,7 +3256,7 @@ impl OKXExecutionClient {
         }
 
         instrument_ids.retain(|instrument_id| {
-            if self.http_client.is_spread(*instrument_id)
+            if !self.provides_bulk_position_coverage(*instrument_id)
                 || hedging_instrument_ids.contains(instrument_id)
                 || position_reports
                     .iter()
@@ -9929,17 +9928,19 @@ mod tests {
     }
 
     #[rstest]
-    #[case(OKXPositionSide::Long, OrderSide::Sell)]
-    #[case(OKXPositionSide::Short, OrderSide::Buy)]
+    #[case::covered_long(OKXPositionSide::Long, OrderSide::Sell, OKXInstrumentType::Swap)]
+    #[case::covered_short(OKXPositionSide::Short, OrderSide::Buy, OKXInstrumentType::Swap)]
+    #[case::uncovered_long(OKXPositionSide::Long, OrderSide::Sell, OKXInstrumentType::Futures)]
     fn test_missing_hedge_history_leg_reports_flat(
         #[case] leg: OKXPositionSide,
         #[case] closing_side: OrderSide,
+        #[case] configured_type: OKXInstrumentType,
         #[values("order", "fill", "both")] source: &str,
         #[values(false, true)] other_leg_present: bool,
     ) {
         let mut client = build_test_exec_client();
         client.position_mode = OKXPositionMode::LongShortMode;
-        client.config.instrument_types = vec![OKXInstrumentType::Swap];
+        client.config.instrument_types = vec![configured_type];
         let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
         let position_id = venue_position_id(instrument_id, leg).unwrap();
         let ts_init = UnixNanos::from(98765);
@@ -10002,7 +10003,13 @@ mod tests {
             vec![]
         };
 
+        let original_reports = reports.clone();
         client.add_flat_derivative_position_reports(&orders, &fills, &mut reports, ts_init);
+
+        if configured_type != OKXInstrumentType::Swap {
+            assert_eq!(reports, original_reports);
+            return;
+        }
 
         assert_eq!(reports.len(), 1 + usize::from(other_leg_present));
         let report = reports.last().unwrap();

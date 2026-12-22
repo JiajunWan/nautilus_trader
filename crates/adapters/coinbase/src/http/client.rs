@@ -76,7 +76,7 @@ use crate::{
             Account, AccountsResponse, CancelOrdersResponse, CfmBalanceSummary,
             CfmBalanceSummaryResponse, CfmPositionResponse, CfmPositionsResponse,
             CreateOrderResponse, EditOrderResponse, Fill, FillsResponse, Order, OrderResponse,
-            OrdersListResponse, ProductsResponse,
+            OrdersListResponse, Product, ProductsResponse,
         },
         parse::{
             parse_account_state, parse_cfm_account_state, parse_cfm_margin_balances,
@@ -675,6 +675,17 @@ impl CoinbaseRawHttpClient {
 
     /// Fetches every fill matching the query, following cursor pagination.
     pub async fn fetch_all_fills(&self, query: &FillListQuery) -> Result<Vec<Fill>> {
+        self.fetch_fills_by_product_type(query, None).await
+    }
+
+    pub(crate) async fn fetch_fills_by_product_type(
+        &self,
+        query: &FillListQuery,
+        product_type: Option<CoinbaseProductType>,
+    ) -> Result<Vec<Fill>> {
+        let product_type = product_type.map(|kind| kind.to_string());
+        let product_id = query.product_id.as_deref();
+        let order_id = query.venue_order_id.as_deref();
         let mut collected: Vec<Fill> = Vec::new();
         let mut cursor: Option<String> = None;
 
@@ -689,15 +700,16 @@ impl CoinbaseRawHttpClient {
 
             let mut pairs: Vec<(&str, &str)> = Vec::new();
 
-            // `/orders/historical/fills` takes repeated array filters for
-            // product and order IDs. Singular keys are accepted by the server
-            // but silently ignored, which would scan the full fill history.
-            if let Some(pid) = query.product_id.as_deref() {
-                pairs.push((QUERY_KEY_PRODUCT_IDS, pid));
+            // List Fills rejects combined order and product selectors, so use `order_ids`
+            // to bound the request and apply the product filter locally.
+            if let Some(order_id) = order_id {
+                pairs.push((QUERY_KEY_ORDER_IDS, order_id));
+            } else if let Some(product_id) = product_id {
+                pairs.push((QUERY_KEY_PRODUCT_IDS, product_id));
             }
 
-            if let Some(vid) = query.venue_order_id.as_deref() {
-                pairs.push((QUERY_KEY_ORDER_IDS, vid));
+            if let Some(product_type) = product_type.as_deref() {
+                pairs.push(("product_types", product_type));
             }
 
             if let Some(s) = start_str.as_deref() {
@@ -718,7 +730,12 @@ impl CoinbaseRawHttpClient {
 
             let query_str = encode_query(&pairs);
             let json = self.get_fills(&query_str).await?;
-            let response: FillsResponse = serde_json::from_value(json).map_err(Error::Serde)?;
+            let mut response: FillsResponse = serde_json::from_value(json).map_err(Error::Serde)?;
+            if let (Some(order_id), Some(product_id)) = (order_id, product_id) {
+                response.fills.retain(|fill| {
+                    fill.order_id == order_id && fill.product_id.as_str() == product_id
+                });
+            }
 
             collected.extend(response.fills);
 
@@ -1025,16 +1042,38 @@ impl CoinbaseHttpClient {
         product_type: Option<CoinbaseProductType>,
     ) -> anyhow::Result<Vec<InstrumentAny>> {
         let ts_init = self.ts_now();
-        let json = self
-            .inner
-            .get_products()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to fetch products: {e}"))?;
-        let response: ProductsResponse =
-            serde_json::from_value(json).map_err(|e| anyhow::anyhow!(e))?;
+        let products = self.fetch_products(None).await?;
+        Ok(self.load_products(&products, product_type, ts_init))
+    }
 
-        let mut instruments = Vec::with_capacity(response.products.len());
-        for product in &response.products {
+    pub(crate) async fn fetch_products(
+        &self,
+        product_type: Option<CoinbaseProductType>,
+    ) -> anyhow::Result<Vec<Product>> {
+        let json = match product_type {
+            Some(kind) => {
+                let query = format!("product_type={kind}");
+                self.inner
+                    .get_public_with_query("/market/products", &query)
+                    .await
+            }
+            None => self.inner.get_products().await,
+        }
+        .context("Failed to fetch products")?;
+
+        let response: ProductsResponse = serde_json::from_value(json)?;
+        Ok(response.products)
+    }
+
+    pub(crate) fn load_products(
+        &self,
+        products: &[Product],
+        product_type: Option<CoinbaseProductType>,
+        ts_init: UnixNanos,
+    ) -> Vec<InstrumentAny> {
+        let mut instruments = Vec::with_capacity(products.len());
+
+        for product in products {
             if let Some(filter) = product_type
                 && product.product_type != filter
             {
@@ -1053,8 +1092,8 @@ impl CoinbaseHttpClient {
         }
 
         self.cache_instruments(&instruments);
-        self.record_product_aliases(&response.products);
-        Ok(instruments)
+        self.record_product_aliases(products);
+        instruments
     }
 
     /// Requests a single instrument by product ID.
@@ -1141,44 +1180,50 @@ impl CoinbaseHttpClient {
         client_order_id: Option<ClientOrderId>,
         venue_order_id: Option<VenueOrderId>,
     ) -> anyhow::Result<OrderStatusReport> {
-        let venue_order_id = match (venue_order_id, client_order_id) {
-            (Some(vid), _) => vid,
-            (None, Some(cid)) => {
-                // Fall back to batched query when only the client order ID is known
-                let query = OrderListQuery {
-                    client_order_id_filter: Some(cid.as_str().to_string()),
-                    ..Default::default()
-                };
-                let orders = self
-                    .inner
-                    .fetch_all_orders(&query)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to fetch orders: {e}"))?;
-                let order = orders
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("No order found for client_order_id={cid}"))?;
-                let instrument = self.get_or_fetch_instrument(order.product_id).await?;
-                let ts_init = self.ts_now();
-                return parse_order_status_report(&order, &instrument, account_id, ts_init);
-            }
+        let order = match (venue_order_id, client_order_id) {
+            (Some(vid), _) => self.fetch_order(vid).await?,
+            (None, Some(cid)) => self
+                .fetch_orders_by_client_id(cid)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("No order found for client_order_id={cid}"))?,
             (None, None) => {
                 anyhow::bail!("Either client_order_id or venue_order_id is required")
             }
         };
 
+        let instrument = self.get_or_fetch_instrument(order.product_id).await?;
+        parse_order_status_report(&order, &instrument, account_id, self.ts_now())
+    }
+
+    pub(crate) async fn fetch_order(&self, venue_order_id: VenueOrderId) -> anyhow::Result<Order> {
         let json = self
             .inner
             .get_order(venue_order_id.as_str())
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to fetch order: {e}"))?;
-        let response: OrderResponse =
-            serde_json::from_value(json).map_err(|e| anyhow::anyhow!(e))?;
-        let instrument = self
-            .get_or_fetch_instrument(response.order.product_id)
-            .await?;
-        let ts_init = self.ts_now();
-        parse_order_status_report(&response.order, &instrument, account_id, ts_init)
+            .map_err(|e| {
+                let context = format!("Failed to fetch order: {e}");
+                anyhow::Error::new(e).context(context)
+            })?;
+
+        let response: OrderResponse = serde_json::from_value(json)?;
+        Ok(response.order)
+    }
+
+    pub(crate) async fn fetch_orders_by_client_id(
+        &self,
+        client_order_id: ClientOrderId,
+    ) -> anyhow::Result<Vec<Order>> {
+        let query = OrderListQuery {
+            client_order_id_filter: Some(client_order_id.as_str().to_string()),
+            ..Default::default()
+        };
+
+        self.inner.fetch_all_orders(&query).await.map_err(|e| {
+            let context = format!("Failed to fetch orders: {e}");
+            anyhow::Error::new(e).context(context)
+        })
     }
 
     /// Requests order status reports, optionally filtered by instrument, open
@@ -1759,6 +1804,64 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::unknown_asset("FUTURES_ASSET_TYPE_INDICES", false)]
+    #[case::non_crypto_asset("FUTURES_ASSET_TYPE_ENERGY", false)]
+    #[case::non_crypto_flag("FUTURES_ASSET_TYPE_CRYPTO", true)]
+    #[tokio::test]
+    async fn test_instrument_requests_skip_unsupported_futures_asset(
+        #[case] futures_asset_type: &str,
+        #[case] non_crypto: bool,
+    ) {
+        let fixture = include_str!("../../test_data/http_products_future.json");
+        let mut response: Value = serde_json::from_str(fixture).unwrap();
+        let products = response["products"].as_array_mut().unwrap();
+        let mut unsupported = products[1].clone();
+        unsupported["product_id"] = serde_json::json!("UNSUPPORTED-CDE");
+        unsupported["fcm_trading_session_details"]["session_state"] =
+            serde_json::json!("FCM_TRADING_SESSION_STATE_CLOSE");
+        unsupported["future_product_details"]["futures_asset_type"] =
+            serde_json::json!(futures_asset_type);
+        unsupported["future_product_details"]["non_crypto"] = serde_json::json!(non_crypto);
+        products[1]["future_product_details"]
+            .as_object_mut()
+            .unwrap()
+            .remove("futures_asset_type");
+        products.push(unsupported.clone());
+        response["num_products"] = serde_json::json!(3);
+
+        let router = axum::Router::new()
+            .route(
+                "/api/v3/brokerage/market/products",
+                axum::routing::get(move || async { axum::Json(response) }),
+            )
+            .route(
+                "/api/v3/brokerage/market/products/UNSUPPORTED-CDE",
+                axum::routing::get(move || async { axum::Json(unsupported) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = CoinbaseHttpClient::new(CoinbaseEnvironment::Live, 5, None, None).unwrap();
+        client.set_base_url(format!("http://{addr}"));
+
+        let instruments = client
+            .request_instruments(Some(CoinbaseProductType::Future))
+            .await
+            .unwrap();
+        let result = client.request_instrument("UNSUPPORTED-CDE").await;
+        server.abort();
+
+        assert_eq!(instruments.len(), 2);
+        assert_eq!(instruments[0].raw_symbol().as_str(), "BIP-20DEC30-CDE");
+        assert_eq!(instruments[1].raw_symbol().as_str(), "BIT-24APR26-CDE");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Unsupported futures asset for 'UNSUPPORTED-CDE'"
+        );
+        assert_eq!(client.instruments().len(), 2);
+    }
 
     #[tokio::test]
     async fn test_report_lookup_uses_definition_accepted_while_fetch_was_in_flight() {

@@ -352,6 +352,23 @@ Order book data remains available.
 | Option-chain reference price | `public/ticker`                                 | Used internally to bootstrap dynamic strike ranges. |
 | `DeribitBookSummary`         | `public/get_book_summary_by_currency`           | Custom data; see [Book summaries](#book-summaries). |
 
+### Notification coalescing
+
+Deribit documents a minimum 10 ms send interval for the channels below, with an immediate send
+for the first change after a quiet period. See the [Deribit JSON-RPC changelog](https://docs.deribit.com/changelogs/jsonrpc).
+
+- Raw book notifications can combine multiple price-level changes.
+- Public raw trade notifications can carry multiple distinct trades.
+- Quote notifications carry the latest top of book.
+- Raw order notifications retain the latest state per order, so intermediate states can be skipped.
+
+The adapter receives fills as separate trade records on `user.trades.any.any.raw`, a channel
+outside the announced 10 ms rule.
+
+Deribit documents a 100 ms send interval for routine raw ticker updates. Changes to the best bid,
+best ask, or instrument state can prompt an immediate send.
+See the [Deribit ticker channel](https://docs.deribit.com/subscriptions/market-data/tickerinstrument_nameinterval).
+
 ### Bars
 
 Deribit chart resolutions are `1`, `3`, `5`, `10`, `15`, `30`, `60`, `120`, `180`, `360`, and
@@ -379,32 +396,30 @@ Deribit publishes L2 (market-by-price) book data only, so `subscribe_book_deltas
 `subscribe_book_depth` reject any book type other than `BookType.L2_MBP`. Two feed families
 are available, each suited to different use cases.
 
-### Raw feeds (tick-by-tick)
+### Raw feeds
 
-Raw channels deliver every single update as an individual message. Subscribing to a raw order book
-gives you a notification for every order insertion, update, or deletion in the book.
+Raw order book channels require authentication to limit abuse. They send an initial full snapshot
+followed by incremental changes. See [Notification coalescing](#notification-coalescing) for send
+timing and batching.
 
-- Requires authenticated connection (safeguard against abuse).
-- Use when you need every price level change for HFT or market making.
-- Higher message volume.
-- Delivers one initial snapshot of the full book, then incremental deltas.
+### Aggregated feeds
 
-### Aggregated feeds (batched)
-
-Aggregated channels deliver updates in batches at a fixed interval (e.g., every 100ms).
-This groups multiple order book changes into single messages.
+Grouped channels deliver complete depth-limited snapshots at the selected interval, such as
+100 ms. Each snapshot replaces the subscribed book.
 
 - Available without authentication.
 - Recommended for most use cases.
 - Lower message volume, easier to process.
-- Default unauthenticated interval: 100ms.
-- Every message is a complete depth-limited snapshot, so each update replaces the book
-  rather than patching it.
+- The data client defaults to grouped 100 ms snapshots without authentication.
 
 `subscribe_book_depth` emits `OrderBookDepth` snapshots with up to 10 levels per side and zero order counts
 because Deribit does not supply counts. These snapshots do not replace a raw-delta book or change its
 sequence tracking. Grouped `subscribe_book_deltas` subscriptions emit deltas that replace the subscribed
 book, including when they share a channel with a depth subscription.
+
+The lower-level `DeribitWebSocketClient::subscribe_book` defaults to the non-grouped
+`book.{instrument}.100ms` channel. That channel sends an initial snapshot followed by incremental
+updates linked by `prev_change_id`.
 
 ### Subscription parameters
 
@@ -451,17 +466,12 @@ Raw order book feeds require an authenticated WebSocket connection. Ensure API c
 configured before subscribing to raw feeds.
 :::
 
-:::tip
-For most strategies, the 100ms aggregated feed provides sufficient granularity with lower message
-overhead. Set `params={"interval": "100ms"}` when you provide credentials but do not need raw
-tick-by-tick book updates.
-:::
-
 ### Sequence gap recovery
 
 The adapter tracks sequence by exact channel. For non-grouped channels, it checks each incremental
 update's `prev_change_id` against the last accepted `change_id` and drops deltas before the first
-snapshot. Grouped channels stream standalone snapshots that need no chain validation.
+snapshot. The numeric `change_id` can jump while this chain remains intact. Grouped channels stream
+standalone snapshots that need no chain validation.
 
 When a gap is detected (a missed message), or a level in a book message fails conversion to `Price`
 or `Quantity` (for example, a value beyond their range), the adapter drops that message and starts
@@ -841,15 +851,30 @@ server-side checks.
 
 ### HTTP limits
 
-Every HTTP request consumes the global bucket and a `deribit:{method}` bucket. Per-method buckets
-default to the global quota. Order and account methods also consume their category bucket.
+Every HTTP request consumes `deribit:global`. Ticker and book snapshot requests use the shared
+`deribit:ticker_book` bucket in place of `deribit:{method}`. Order and account methods also
+consume their category buckets.
 
-| Bucket / key       | Adapter bucket        | Notes                                                          |
-| ------------------ | --------------------- | -------------------------------------------------------------- |
-| `deribit:global`   | 20 req/sec, 100 burst | Applied to every HTTP request.                                 |
-| `deribit:orders`   | 5 req/sec, 20 burst   | Matching-engine methods when driving the HTTP client directly. |
-| `deribit:account`  | 5 req/sec, 5 burst    | Account, position, order state, and user trade endpoints.      |
-| `deribit:{method}` | 20 req/sec, 100 burst | Per-method bucket; falls back to the global quota.             |
+| Bucket / key          | Adapter bucket        | Notes                                                          |
+| --------------------- | --------------------- | -------------------------------------------------------------- |
+| `deribit:global`      | 20 req/sec, 100 burst | Applied to every HTTP request.                                 |
+| `deribit:orders`      | 5 req/sec, 20 burst   | Matching-engine methods when driving the HTTP client directly. |
+| `deribit:account`     | 5 req/sec, 5 burst    | Account, position, order state, and user trade endpoints.      |
+| `deribit:ticker_book` | 1 req/sec, 5 burst    | Shared by HTTP ticker and book snapshot requests.              |
+| `deribit:{method}`    | 20 req/sec, 100 burst | Default per-method quota for other HTTP requests.              |
+
+Deribit applies a combined production limit of 1 request per second with a burst of 5 to
+`public/ticker`, `public/get_order_book`, and `public/get_order_book_by_instrument_id`.
+Each call also counts against the default non-matching-engine budget. Deribit counts
+authenticated requests per sub-account and unauthenticated requests per IP address.
+Production and Testnet use separate venue credit pools. See the
+[Deribit JSON-RPC changelog](https://docs.deribit.com/changelogs/jsonrpc).
+
+The adapter applies this local limit to unauthenticated `public/ticker` and `public/get_order_book`
+requests on both networks. Each HTTP client has its own local buckets, which its clones share.
+Clients on the same network and outgoing IP address can draw from the same venue pool.
+
+Use ticker and book WebSocket subscriptions for continuous updates.
 
 ### WebSocket limits
 
@@ -900,6 +925,7 @@ The Nautilus adapter implements broad token bucket rate limiters configured as:
 - `DERIBIT_HTTP_REST_QUOTA`: 20 req/sec with 100 burst (global and per-method HTTP)
 - `DERIBIT_HTTP_ORDER_QUOTA`: 5 req/sec with 20 burst (matching-engine HTTP)
 - `DERIBIT_HTTP_ACCOUNT_QUOTA`: 5 req/sec with 5 burst (account HTTP)
+- `DERIBIT_HTTP_TICKER_BOOK_QUOTA`: 1 req/sec with 5 burst (HTTP ticker and book snapshots combined)
 - `DERIBIT_HTTP_TRANSACTION_LOG_QUOTA`: 1 req/sec (`private/get_transaction_log`)
 - `DERIBIT_WS_ORDER_QUOTA`: 5 req/sec with 20 burst (matching-engine WebSocket)
 - `DERIBIT_WS_SUBSCRIPTION_QUOTA`: 3 req/sec with 10 burst (subscribe, unsubscribe, and other non-order requests)
@@ -908,7 +934,7 @@ For more details, see the
 [Rate limits article](https://docs.deribit.com/articles/rate-limits).
 
 :::warning
-Deribit returns error code `10028` (too_many_requests) when you exceed the allowed quota.
+When credits run out, Deribit returns `too_many_requests` (code `10028`) and can close the session.
 Repeated violations may result in temporary throttling.
 :::
 
@@ -1125,6 +1151,13 @@ The execution client waits up to 10 seconds after emitting the initial account s
 account to appear in the engine cache. Connect fails if the account is still missing. If the private
 WebSocket reconnects, a repeated connect waits for the replacement session to authenticate and
 confirm its order, trade, and portfolio subscriptions.
+
+Once the replacement private WebSocket connects, the execution client can defer reduce-only orders
+until that connection authenticates. It rejects an unsent order if the connection drops or
+re-authentication fails after its retries or times out.
+During [live node shutdown](../concepts/live.md#submission-recovery-at-shutdown), `delay_post_stop`
+limits when the client can dispatch deferred orders. The client rejects orders still waiting at
+disconnect, which can leave positions open.
 
 During startup the execution client spends up to five seconds trying to load missing definitions for
 in-scope open orders and non-flat positions. It publishes the definitions it loads before

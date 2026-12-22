@@ -90,8 +90,8 @@ use nautilus_model::{
     accounts::AccountAny,
     data::{
         Bar, BarType, CustomData, DataType, FundingRateUpdate, GreeksData, IndexPriceUpdate,
-        InstrumentClose, InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick, YieldCurve,
-        option_chain::OptionGreeks,
+        InstrumentClose, InstrumentStatus, MarkPriceUpdate, NautilusDataType, QuoteTick, TradeTick,
+        YieldCurve, option_chain::OptionGreeks,
     },
     enums::{
         AggregationSource, ContingencyType, InstrumentClass, InstrumentCloseType, OmsType,
@@ -2008,6 +2008,7 @@ impl Cache {
         log::debug!("Adding `OrderBook` {}", book.instrument_id);
 
         if self.config.save_market_data
+            && self.config.market_data_types.is_none()
             && let Some(database) = &mut self.database
         {
             handle_persistence_result(
@@ -2044,10 +2045,6 @@ impl Cache {
     pub fn add_mark_price(&mut self, mark_price: MarkPriceUpdate) -> anyhow::Result<()> {
         log::debug!("Adding `MarkPriceUpdate` for {}", mark_price.instrument_id);
 
-        if self.config.save_market_data {
-            // TODO: Placeholder and return Result for consistency
-        }
-
         let mark_prices_deque = self
             .mark_prices
             .entry(mark_price.instrument_id)
@@ -2068,10 +2065,6 @@ impl Cache {
             "Adding `IndexPriceUpdate` for {}",
             index_price.instrument_id
         );
-
-        if self.config.save_market_data {
-            // TODO: Placeholder and return Result for consistency
-        }
 
         let index_prices_deque = self
             .index_prices
@@ -2094,10 +2087,6 @@ impl Cache {
             funding_rate.instrument_id
         );
 
-        if self.config.save_market_data {
-            // TODO: Placeholder and return Result for consistency
-        }
-
         let funding_rates_deque = self
             .funding_rates
             .entry(funding_rate.instrument_id)
@@ -2118,7 +2107,9 @@ impl Cache {
 
         log::debug!("Adding `FundingRateUpdate`[{}]", funding_rates.len());
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::FundingRateUpdate)
             && let Some(database) = &mut self.database
         {
             for funding_rate in funding_rates {
@@ -2149,10 +2140,6 @@ impl Cache {
     )]
     pub fn add_instrument_status(&mut self, status: InstrumentStatus) -> anyhow::Result<()> {
         log::debug!("Adding `InstrumentStatus` for {}", status.instrument_id);
-
-        if self.config.save_market_data {
-            // TODO: Placeholder and return Result for consistency
-        }
 
         let statuses_deque = self
             .instrument_statuses
@@ -2200,7 +2187,9 @@ impl Cache {
     pub fn add_quote(&mut self, quote: QuoteTick) -> anyhow::Result<()> {
         log::debug!("Adding `QuoteTick` {}", quote.instrument_id);
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::QuoteTick)
             && let Some(database) = &mut self.database
         {
             handle_persistence_result(
@@ -2229,7 +2218,9 @@ impl Cache {
 
         log::debug!("Adding `QuoteTick`[{}]", quotes.len());
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::QuoteTick)
             && let Some(database) = &mut self.database
         {
             for quote in quotes {
@@ -2261,7 +2252,9 @@ impl Cache {
     pub fn add_trade(&mut self, trade: TradeTick) -> anyhow::Result<()> {
         log::debug!("Adding `TradeTick` {}", trade.instrument_id);
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::TradeTick)
             && let Some(database) = &mut self.database
         {
             handle_persistence_result(
@@ -2290,7 +2283,9 @@ impl Cache {
 
         log::debug!("Adding `TradeTick`[{}]", trades.len());
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::TradeTick)
             && let Some(database) = &mut self.database
         {
             for trade in trades {
@@ -2325,7 +2320,9 @@ impl Cache {
     pub fn add_bar(&mut self, bar: Bar) -> anyhow::Result<()> {
         log::debug!("Adding `Bar` {}", bar.bar_type);
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::Bar)
             && let Some(database) = &mut self.database
         {
             handle_persistence_result(
@@ -2354,7 +2351,9 @@ impl Cache {
 
         log::debug!("Adding `Bar`[{}]", bars.len());
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::Bar)
             && let Some(database) = &mut self.database
         {
             for bar in bars {
@@ -2389,7 +2388,9 @@ impl Cache {
     pub fn add_bar_historical(&mut self, bar: Bar) -> anyhow::Result<()> {
         log::debug!("Adding historical `Bar` {}", bar.bar_type);
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_market_data(&NautilusDataType::Bar)
             && let Some(database) = &mut self.database
         {
             handle_persistence_result(
@@ -2431,7 +2432,9 @@ impl Cache {
     pub fn add_greeks(&mut self, greeks: GreeksData) -> anyhow::Result<()> {
         log::debug!("Adding `GreeksData` {}", greeks.instrument_id);
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_custom_market_data::<GreeksData>()
             && let Some(database) = &mut self.database
         {
             handle_persistence_result(
@@ -2475,7 +2478,9 @@ impl Cache {
 
         log::debug!("Adding `YieldCurve` {}", yield_curve.curve_name);
 
-        if self.config.save_market_data
+        if self
+            .config
+            .should_persist_custom_market_data::<YieldCurve>()
             && let Some(database) = &mut self.database
         {
             handle_persistence_result(

@@ -96,6 +96,11 @@ Each update first writes the data client, HTTP, and WebSocket caches. Then it pu
 definitions as `DataEvent::Data(Data::Instrument(_))`. Thus, consumers never observe a definition absent from
 the caches. A material change is any serialized field other than `ts_event` and `ts_init`.
 
+For a single-instrument request, the adapter adds the `.OKX` suffix to the returned instrument or spread
+ID and checks it against the requested ID. For event contracts, it searches the available series until it
+finds a match. If it finds only unrelated definitions, the request fails without updating the instrument
+caches.
+
 - The instruments channel is incremental rather than a snapshot feed. A subscription or reconnect can begin
   without an initial payload. Thus, reconnect replay alone does not reconcile the instrument cache.
 - Set the interval to `0` to disable periodic reconciliation. Instruments channel updates are always applied.
@@ -1588,6 +1593,14 @@ funding timestamps returned by the
 [Get Funding Rate History](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history)
 endpoint.
 
+## Delta hedge currencies
+
+The Rust method `OKXRawHttpClient::get_delta_hedge_currencies` returns OKX's public mapping of
+currencies that share an underlying asset. Set `ccy` in `GetDeltaHedgeCurrenciesParams` to select
+one currency, or leave it unset to retrieve the full mapping. For example, the `AAPL` row lists
+`XAAPL` in `hedge_ccy`. See
+[Get Delta hedge currencies](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-delta-hedge-currencies).
+
 ## Historical requests
 
 Bar, trade, and funding rate requests report whether OKX returned the whole requested window. The data
@@ -1610,11 +1623,15 @@ A truncated request fails with the reason `OKX page limit reached before the sta
 and funding rates, request the window again in smaller parts with both `start` and `end` set. An HTTP error,
 or a bar or funding rate that fails to parse, fails the request with the error as the reason and without rows.
 
-Instrument requests answer with a completed `DataResponseEnvelope`, and `update_catalog` writes the definitions
-the catalog does not hold yet. A failed fetch of an instrument type, family, or the spreads, or a definition that
-fails to parse, fails `request_instruments` with the reason and the definitions it could read, which skips
-write-back. The adapter stamps definitions when it fetches them, after any `end` the request can set, so leave `end`
-unset on `request_instruments`: the data engine trims a response to its window, which would drop every definition.
+The data client emits a completed `DataResponseEnvelope` for successful instrument requests. The `update_catalog`
+option writes definitions the catalog does not hold yet. A failed fetch of an instrument type, family, or the
+spreads, or a definition that fails to parse, fails `request_instruments` with the reason and the definitions
+it could read, which skips write-back. The adapter stamps definitions when it fetches them, after any `end` the
+request can set, so leave `end` unset on `request_instruments`: the data engine trims a response to its window,
+which would drop every definition.
+
+When `request_instrument` fetches a definition excluded by `load_spreads`, `instrument_types`, or `contract_types`,
+the data client emits `DataRequestFailed` with the reason and no definition.
 
 Each data type has its own page limits:
 
@@ -1671,6 +1688,7 @@ available.
 | `/api/v5/public/time`                   | 5               | OKX 10 requests / 2 seconds.              |
 | `/api/v5/public/mark-price`             | 5               | OKX 10 requests / 2 seconds.              |
 | `/api/v5/public/funding-rate-history`   | 5               | OKX 10 requests / 2 seconds.              |
+| `/api/v5/public/delta-hedge-currencies` | 10              | OKX 20 requests / 2 seconds per IP.       |
 | `/api/v5/market/index-tickers`          | 10              | OKX 20 requests / 2 seconds.              |
 | `/api/v5/market/books`                  | 20              | OKX 40 requests / 2 seconds.              |
 | `/api/v5/market/books-rpi`              | 20              | Adapter bucket; OKX publishes 20 / 2 sec. |
@@ -1765,6 +1783,11 @@ Open-order checks and targeted follow-up queries request fills when a reported f
 cached quantity. Missing fills and dependent status transitions remain unresolved while venue fill reports
 are unavailable or incomplete.
 See [Fill reconciliation](../concepts/execution/reconciliation.md#fill-reconciliation).
+
+At startup, the execution client can synthesize a flat report for a `SWAP`, `FUTURES`, or `OPTION`
+position omitted from the position snapshot when all position queries complete and the client
+queried that instrument type. The instrument must appear in the account's cached open positions or
+in startup order or fill reports. A missing hedge leg must also have a venue position ID.
 
 Periodic position checks treat an absent report as flat only for configured derivative instrument types.
 Spot, margin, and spread instruments do not have complete bulk position coverage, so an absent report

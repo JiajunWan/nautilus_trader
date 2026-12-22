@@ -8,11 +8,14 @@ Released on TBD (UTC).
 - Added `shutdown.reason` to backtest result summaries (#5913), thanks for reporting @luk911
 - Added `SplitAlgorithm` for immediate quantity-capped market and limit order splitting
 - Added reversible logging bypass for node sessions with a running writer via `logging_clear_bypass`
+- Added `CacheConfig.market_data_types` to select which data types to persist (#5383), thanks for reporting @luk911
 - Added a Deribit delta-neutral example for linear BTC options and the USDC perpetual
 - Added GridNews adapter for historical search and live streaming of news and press releases
 - Added Lighter Core binary options REST event queries and typed REST and WebSocket wire models
 - Added Lighter Core binary options market data, lifecycle status, and execution-coordinated close barrier support
 - Added Lighter Core binary options limit and market order execution and taker-delay handling
+- Added Lighter Core binary options collateral accounting and zero-fee settlement fill parsing
+- Added Lighter integrator fee ticks to reported fill commission calculations across markets
 - Added opt-in Lighter Core binary options event discovery and `BinaryOption` instrument mapping
 - Added Polymarket `--v2-pusd-max` for maximum V2 pUSD approvals from an EOA
 
@@ -29,6 +32,7 @@ Released on TBD (UTC).
 - Changed `StrategyBinding` to require `binding_modify_order`. Implement it when supplying a custom binding
 - Changed synthetic formulas to reject ambiguous `_` aliases. Save raw IDs in stored formulas before upgrading
 - Changed synthetic quotes to skip exhaustive evaluation above 256 bid/ask combinations. Use fewer components
+- Changed exhaustive `CacheConfig` literals to require `market_data_types`. Use `None` for unfiltered writes
 - Changed Redis account and instrument writes. Allow `MULTI` and `EXEC`. Grant `SET` on currency keys
 - Changed Redis `DatabaseCommand` literals. Set `currencies` to the currency definitions the payload references
 - Changed Redis `DatabaseOperation::Defi` references to `Vec<Currency>`. Pass currency definitions
@@ -39,6 +43,7 @@ Released on TBD (UTC).
 - Changed Lighter `LighterOrderMarketType`. Handle the `BinaryOptions` variant in exhaustive matches
 - Changed Lighter `LighterAccountDetail`. Set `bo_positions: None` when no payload is available
 - Changed Lighter `NautilusWsMessage`, `LighterWsChannel`, and `LighterWsChannelKind`. Handle `BinaryOptionMarketStats`
+- Changed Lighter `NautilusWsMessage`. Handle the `BinaryOptionPositions` variant in exhaustive matches
 - Changed Lighter `parse_trade_tick` to reject `market-settlement` rows. Filter them before parsing raw trades
 - Changed Polymarket `Error::Http` to add `retry_after_ms`. Update exhaustive patterns and literals
 - Changed Polymarket `Error` to add `NotSent`. Handle the variant in exhaustive matches
@@ -108,6 +113,7 @@ Released on TBD (UTC).
 
 ### Internal Improvements
 
+- Added sequence-based comparisons to the Polymarket live book stress harness
 - Optimized typed message publication
 - Optimized market data replay for backtests without simulation modules
 - Optimized order book snapshot export, market-by-order deletion, and price grouping

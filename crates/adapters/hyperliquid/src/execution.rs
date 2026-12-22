@@ -438,6 +438,7 @@ impl HyperliquidExecutionClient {
         .context("failed to create Hyperliquid HTTP client")?;
 
         http_client.set_product_types(config.product_types.clone())?;
+        http_client.set_perp_dexes(config.perp_dexes.as_deref())?;
         http_client.set_account_id(core.account_id);
         http_client.set_account_address(account_address)?;
         http_client.set_normalize_prices(config.normalize_prices);
@@ -861,7 +862,8 @@ impl HyperliquidExecutionClient {
         if let Err(e) = self.await_pending_tasks().await {
             self.shutdown_errors.push(e.to_string());
         }
-        self.core.set_disconnected();
+
+        self.core.clear_session_established();
 
         if !self.shutdown_errors.is_empty() {
             anyhow::bail!(std::mem::take(&mut self.shutdown_errors).join("; "));
@@ -957,7 +959,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -1045,7 +1047,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 .get_or_insert_default();
         }
 
-        if self.core.is_stopped() && self.core.is_disconnected() {
+        if self.core.is_stopped() && !self.core.session_established() {
             return Ok(());
         }
 
@@ -1056,7 +1058,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
         self.ws_client.begin_shutdown();
 
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         log::info!("Hyperliquid execution client stopped");
         Ok(())
@@ -2221,7 +2223,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
 
-        if self.core.is_connected() && self.pending_tasks.is_open() && self.session_tasks.is_open()
+        if self.core.session_established()
+            && self.pending_tasks.is_open()
+            && self.session_tasks.is_open()
         {
             return Ok(());
         }
@@ -2300,7 +2304,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         self.start_instrument_refresh()?;
 
-        self.core.set_connected();
+        self.core.set_session_established();
         setup_guard.disarm();
 
         log::info!("Connected: client_id={}", self.core.client_id);
@@ -2498,15 +2502,15 @@ impl ExecutionClient for HyperliquidExecutionClient {
         // Fetch history before fills, so the fills cover every fill a history row implies
         let historical_orders = self
             .http_client
-            .info_historical_orders(&account_address)
+            .info_historical_orders_scoped(&account_address)
             .await
             .context("failed to fetch historical orders for mass status")?;
         let fills_response = self
             .http_client
-            .info_user_fills(&account_address)
+            .info_user_fills_scoped(&account_address)
             .await
             .context("failed to fetch fills for mass status")?;
-        let fills_capped = fills_response.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT;
+        let fills_capped = fills_response.is_capped();
         let dexes = self
             .http_client
             .reconciliation_dexes_from_activity(&historical_orders, &fills_response)
@@ -2515,14 +2519,13 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         // The venue bounds both history endpoints to their most recent entries;
         // a saturated response may be truncated, so coverage is not provable
-        let history_capped =
-            historical_orders.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT || fills_capped;
+        let history_capped = historical_orders.is_capped() || fills_capped;
 
         let history_start = if history_capped {
             fills_response
-                .iter()
-                .map(|fill| UnixNanos::from(fill.time * 1_000_000))
-                .min()
+                .oldest_time_ms
+                .and_then(|ms| ms.checked_mul(1_000_000))
+                .map(UnixNanos::from)
         } else {
             None
         };
@@ -2541,7 +2544,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
             .context("failed to generate order status reports")?;
         let fill_sweep = self
             .http_client
-            .fill_reports_from_response(fills_response, None)
+            .fill_reports_from_response(fills_response.rows, None)
             .context("failed to generate fill reports")?;
         let position_sweep = self
             .http_client
@@ -2580,7 +2583,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 .collect();
             let historical_sweep = self
                 .http_client
-                .historical_order_status_reports_from_response(historical_orders, None)
+                .historical_order_status_reports_from_response(historical_orders.rows, None)
                 .context("failed to generate historical order status reports")?;
             reports_complete &= historical_sweep.complete;
             let mut historical_reports = historical_sweep.reports;
@@ -2927,7 +2930,7 @@ async fn clamp_reduce_only_report_to_fills(
     }
 
     let venue_order_id = report.venue_order_id;
-    let fills_response = match http_client.info_user_fills(account_address).await {
+    let fills_response = match http_client.info_user_fills_scoped(account_address).await {
         Ok(fills) => fills,
         Err(e) => {
             log::warn!(
@@ -2937,14 +2940,14 @@ async fn clamp_reduce_only_report_to_fills(
         }
     };
 
-    if fills_response.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT {
+    if fills_response.is_capped() {
         log::debug!(
             "Fill history at venue cap, keeping venue quantity for reduce-only order {venue_order_id}"
         );
         return;
     }
 
-    match http_client.fill_reports_from_response(fills_response, Some(report.instrument_id)) {
+    match http_client.fill_reports_from_response(fills_response.rows, Some(report.instrument_id)) {
         Ok(fill_sweep) if fill_sweep.complete => {
             let fill_totals = fill_totals_by_order(&fill_sweep.reports);
             clamp_filled_reports_to_fills(std::slice::from_mut(report), &fill_totals);
@@ -3668,8 +3671,9 @@ async fn read_history(
     dispatch_state: Option<&WsDispatchState>,
 ) -> anyhow::Result<History> {
     let orders = http_client
-        .info_historical_orders(account_address)
+        .info_historical_orders_scoped(account_address)
         .await
+        .map(|response| response.rows)
         .context("failed to fetch historical orders");
     let orders = match orders {
         Err(e) if !dispatch_state.is_some_and(WsDispatchState::has_pending_cancels) => {
@@ -3678,8 +3682,9 @@ async fn read_history(
         orders => orders,
     };
     let fills = http_client
-        .info_user_fills(account_address)
+        .info_user_fills_scoped(account_address)
         .await
+        .map(|response| response.rows)
         .context("failed to fetch user fills")?;
 
     Ok((orders, fills))
@@ -5611,7 +5616,7 @@ mod tests {
         assert!(!client.ws_client.is_active());
 
         client.core.set_started();
-        client.core.set_connected();
+        client.core.set_session_established();
         let cancellation = client.session_tasks.cancellation_token();
         let ws_client = client.ws_client.clone();
         let (attempts, mut observed) = tokio::sync::mpsc::unbounded_channel();

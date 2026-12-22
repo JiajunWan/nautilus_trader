@@ -70,7 +70,7 @@ use crate::{
     clock::{Clock, ClockApi},
     component::{Component, ComponentAccessError, DetachedHook, Lifecycle, Retired},
     enums::{ComponentState, ComponentTrigger},
-    logging::{CMD, RECV, REQ, SEND},
+    logging::{CMD, RECV, SEND},
     messages::{
         data::{
             BarsResponse, BookDeltasResponse, BookDepthResponse, BookResponse, CustomDataResponse,
@@ -3465,7 +3465,6 @@ where
 
 /// Core functionality for all actors.
 #[derive(Clone)]
-#[allow(dead_code, reason = "TODO: Under development (signal_classes)")]
 pub struct DataActorCore {
     /// The actor identifier.
     pub actor_id: ActorId,
@@ -3493,7 +3492,6 @@ pub struct DataActorCore {
     warning_events: AHashSet<String>, // TODO: TBD
     requests: RefCell<RequestLifecycle>,
     bar_warmup: BarWarmupBuffer,
-    signal_classes: AHashMap<String, String>,
     #[cfg(feature = "defi")]
     block_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<Block>>>,
     #[cfg(feature = "defi")]
@@ -4446,7 +4444,6 @@ impl DataActorCore {
             warning_events: AHashSet::new(),
             requests: RefCell::new(RequestLifecycle::default()),
             bar_warmup: BarWarmupBuffer::default(),
-            signal_classes: AHashMap::new(),
             #[cfg(feature = "defi")]
             block_handlers: AHashMap::new(),
             #[cfg(feature = "defi")]
@@ -4735,18 +4732,6 @@ impl DataActorCore {
             .into_unsubscribe(UUID4::new(), self.timestamp_ns())
             .unwrap_or(fallback);
         self.send_data_cmd(command);
-    }
-
-    #[allow(dead_code)]
-    fn send_data_req(&self, request: &RequestCommand) {
-        if self.config.log_commands {
-            log::info!("{REQ}{SEND} {request:?}");
-        }
-
-        // For now, simplified approach - data requests without dynamic handlers
-        // TODO: Implement proper dynamic dispatch for response handlers
-        let endpoint = MessagingSwitchboard::data_engine_queue_execute();
-        msgbus::send_any(endpoint, request.as_any());
     }
 
     /// Sends a shutdown command to the system with an optional reason.
