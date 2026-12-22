@@ -1292,13 +1292,16 @@ impl AlpacaExecutionClient {
             .transpose()?
             .map(|duration| ts_init.saturating_sub(duration));
         let epoch = self.session.as_ref().map(|s| s.socket.connection_epoch());
+        let is_node_startup = startup.is_some() && self.core.is_started();
+        let scope = startup.unwrap_or_default();
+
         // Only the node's startup call runs outside the execution engine's borrow
-        let replacements = startup.as_ref().filter(|_| self.core.is_started()).cloned();
+        let replacements = is_node_startup.then(|| scope.clone());
         let read = reconciliation::StartupRead::begin(&self.orders, replacements)?;
         let account_id = self.core.account_id;
         let mut status =
             ExecutionMassStatus::new(self.core.client_id, account_id, *ALPACA, ts_init, None);
-        let scope = startup.unwrap_or_default();
+
         if scope.is_empty() {
             self.order_state()?.startup.finish(&[])?;
             status.set_report_window(start, start.is_some());
@@ -1334,6 +1337,7 @@ impl AlpacaExecutionClient {
                 &self.emitter,
                 start,
                 ts_init,
+                is_node_startup,
             )?;
             for parent in &parents {
                 if let Some(report) =

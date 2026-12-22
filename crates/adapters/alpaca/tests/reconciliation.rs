@@ -304,6 +304,148 @@ async fn startup_scope_without_alpaca_instruments_skips_account_reads() {
     server.abort();
 }
 
+#[rstest]
+#[case::submitted("pending_new", None)]
+#[case::pending_cancel("pending_cancel", Some(5))]
+#[case::pending_replace("pending_replace", Some(5))]
+#[tokio::test]
+async fn startup_external_option_requires_an_in_scope_definition(
+    #[case] status: &'static str,
+    #[case] lookback: Option<u64>,
+) {
+    let mut row = order_row("manual");
+    row["symbol"] = json!("SPY270319C00650000");
+    row["asset_class"] = json!("us_option");
+    row["status"] = json!(status);
+    row["created_at"] = json!(jiff::Timestamp::now().to_string());
+    let app = Router::new()
+        .route("/v2/orders", get(async move || Json([row])))
+        .fallback(|| async { Json(json!([])) });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut client, _) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let (tx, _events) = mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    client.start().unwrap();
+
+    let excluded = client
+        .generate_startup_mass_status(lookback, &["SPY.ALPACA".into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(excluded.order_reports().is_empty());
+    assert_eq!(excluded.reports_complete(), lookback.is_some());
+
+    let id = InstrumentId::from("SPY270319C00650000.ALPACA");
+    let error = client
+        .generate_startup_mass_status(lookback, &[id])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("manual"), "{error}");
+    assert!(error.to_string().contains(&id.to_string()), "{error}");
+
+    let direct = client
+        .generate_mass_status(lookback)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(direct.order_reports().len(), 1);
+    server.abort();
+}
+
+#[rstest]
+#[case::canceled("canceled", Some(OrderStatus::Canceled))]
+#[case::filled("filled", Some(OrderStatus::Filled))]
+#[case::predecessor_fill_only("replaced", None)]
+#[tokio::test]
+async fn startup_history_without_a_definition_keeps_available_reports(
+    #[case] status: &'static str,
+    #[case] expected: Option<OrderStatus>,
+) {
+    let now = jiff::Timestamp::now();
+    let has_fill = status != "canceled";
+    let app = Router::new()
+        .route(
+            "/v2/orders",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                let mut row = order_row("old");
+                row["created_at"] = json!(now.to_string());
+                if status == "replaced" {
+                    row["qty"] = json!("2");
+                }
+                // The recent list has advanced past the open-order read.
+                if q["status"] == "all" {
+                    row["status"] = json!(status);
+                    row["filled_qty"] = json!(if has_fill { "1" } else { "0" });
+                    if status == "replaced" {
+                        row["replaced_by"] = json!("next");
+                    }
+                }
+                let mut working = order_row("working");
+                working["symbol"] = json!("AAPL");
+                working["created_at"] = json!(now.to_string());
+                Json([row, working])
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(async move || {
+                Json(if has_fill {
+                    json!([{"id":"trade","order_id":"old","symbol":"SPY","side":"buy","qty":"1",
+                    "cum_qty":"1","price":"599.995","transaction_time":now.to_string()}])
+                } else {
+                    json!([])
+                })
+            }),
+        )
+        .route("/v2/positions", get(|| async { Json(json!([])) }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut client, cache) =
+        execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let (tx, _events) = mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    client.start().unwrap();
+    let mut equity = equity_aapl();
+    equity.id = "AAPL.ALPACA".into();
+    cache.borrow_mut().add_instrument(equity.into()).unwrap();
+
+    let mass = client
+        .generate_startup_mass_status(Some(5), &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(mass.lookback_start().is_some());
+    assert!(!mass.reports_complete());
+    let venue = VenueOrderId::from("old");
+    let orders = mass.order_reports();
+    let fills = mass.fill_reports();
+    assert_eq!(orders.len(), 1 + usize::from(expected.is_some()));
+    assert_eq!(orders.get(&venue).map(|order| order.order_status), expected);
+    assert_eq!(
+        orders[&VenueOrderId::from("working")].order_status,
+        OrderStatus::Accepted
+    );
+    assert_eq!(fills.len(), usize::from(has_fill));
+    if has_fill {
+        assert_eq!(fills[&venue].len(), 1);
+        assert_eq!(fills[&venue][0].last_px, Price::from("599.995"));
+    }
+
+    let direct = client.generate_mass_status(Some(5)).await.unwrap().unwrap();
+    assert!(direct.reports_complete());
+
+    let selected = client
+        .generate_startup_mass_status(Some(5), &["AAPL.ALPACA".into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(selected.reports_complete());
+    assert_eq!(selected.order_reports().len(), 1);
+    assert!(selected.fill_reports().is_empty());
+    server.abort();
+}
+
 #[tokio::test]
 async fn startup_scope_only_reports_covered_flat_positions() {
     let app = Router::new().fallback(|| async { Json(json!([])) });

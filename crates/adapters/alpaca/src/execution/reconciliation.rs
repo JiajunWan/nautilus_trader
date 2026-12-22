@@ -1136,6 +1136,7 @@ impl Snapshot {
         emitter: &ExecutionEventEmitter,
         start: Option<UnixNanos>,
         ts_init: UnixNanos,
+        is_node_startup: bool,
     ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<FillReport>)> {
         let account_id = emitter.account_id();
         let mut known = FillCoverage::default();
@@ -1169,7 +1170,7 @@ impl Snapshot {
             }
 
             if let Some(mut report) = self.order_report(order, state, account_id, ts_init)? {
-                Self::ensure_working_order_instrument(cache, &report)?;
+                Self::ensure_working_order_instrument(cache, &report, is_node_startup)?;
                 known.include_cached(cache, &report)?;
 
                 if self.check_fills(order, &report, state, start) {
@@ -1242,12 +1243,18 @@ impl Snapshot {
                 self.complete = false;
             }
         }
+
+        if is_node_startup {
+            self.check_history_instruments(cache, &orders, &fills);
+        }
+
         Ok((orders, fills))
     }
 
     fn ensure_working_order_instrument(
         cache: &Cache,
         report: &OrderStatusReport,
+        is_node_startup: bool,
     ) -> anyhow::Result<()> {
         let status = report.order_status;
         if !(status.is_open() || status.is_inflight())
@@ -1256,7 +1263,9 @@ impl Snapshot {
             return Ok(());
         }
 
-        let managed = cache.external_order_claim(&report.instrument_id).is_some()
+        // The node also needs a definition to import an unclaimed external order
+        let required = is_node_startup
+            || cache.external_order_claim(&report.instrument_id).is_some()
             || report
                 .client_order_id
                 .and_then(|id| cache.order(&id))
@@ -1265,12 +1274,35 @@ impl Snapshot {
                         && order.account_id().is_none_or(|id| id == report.account_id)
                 });
         ensure!(
-            !managed,
+            !required,
             "Alpaca working order {} requires unavailable instrument definition {}",
             report.venue_order_id,
             report.instrument_id,
         );
         Ok(())
+    }
+
+    fn check_history_instruments(
+        &mut self,
+        cache: &Cache,
+        orders: &[OrderStatusReport],
+        fills: &[FillReport],
+    ) {
+        // Alpaca reports retain exact values even when the engine cannot apply them
+        let mut missing = HashSet::new();
+        for id in orders
+            .iter()
+            .filter(|order| order.order_status.is_closed())
+            .map(|order| order.instrument_id)
+            .chain(fills.iter().map(|fill| fill.instrument_id))
+        {
+            if cache.instrument(&id).is_none() && missing.insert(id) {
+                log::warn!(
+                    "Alpaca startup history is incomplete: missing instrument definition {id}"
+                );
+                self.complete = false;
+            }
+        }
     }
 }
 

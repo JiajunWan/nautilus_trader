@@ -808,6 +808,77 @@ async fn startup_discovers_instruments_before_reconciling(
     server.abort();
 }
 
+#[tokio::test]
+async fn startup_requires_the_definition_of_an_external_order_placed_after_discovery() {
+    let (data_tx, mut data) = mpsc::unbounded_channel();
+    set_data_event_sender(data_tx);
+    let orders = Arc::new(OnceLock::new());
+    let listed = orders.clone();
+    let app = Router::new()
+        .route(
+            "/v2/account",
+            get(|| async { Json(json!({"account_number":"001","currency":"USD","cash":"10000"})) }),
+        )
+        .route(
+            "/v2/orders",
+            get(async move || Json(listed.get().cloned().into_iter().collect::<Vec<_>>())),
+        )
+        .route(
+            "/v2/assets/SPY",
+            get(|| async {
+                Json(json!({"symbol":"SPY","class":"us_equity","exchange":"NYSE",
+                    "status":"active","tradable":true,"fractionable":true}))
+            }),
+        )
+        .fallback(|| async { Json(json!([])) });
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let (mut client, mut socket, mut events, server) =
+        super::connect_with_listener(app, cache.clone(), super::CancellationToken::new(), &ws)
+            .await;
+    client.start().unwrap();
+    let venue = VenueOrderId::from("LATE-SPY");
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    orders.set(order(venue.as_str(), false)).unwrap();
+    stream_update(&mut socket, venue.as_str(), false).await;
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap();
+    assert!(
+        matches!(event, Some(ExecutionEvent::Report(ExecutionReport::Order(report)))
+        if report.venue_order_id == venue)
+    );
+
+    let error = client
+        .generate_startup_mass_status(Some(5), &[])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(venue.as_str()), "{error}");
+    assert!(
+        error.to_string().contains(&instrument.to_string()),
+        "{error}"
+    );
+    assert!(data.try_recv().is_err());
+
+    // A new connection discovers the order. Apply its definition as the node would.
+    client.disconnect().await.unwrap();
+    let (connected, _socket) = tokio::join!(client.connect(), accept_private(&ws));
+    connected.unwrap();
+    let Ok(super::DataEvent::Data(Data::Instrument(definition))) = data.try_recv() else {
+        panic!("Expected the SPY definition on reconnect");
+    };
+    cache.borrow_mut().add_instrument(*definition).unwrap();
+    let mass = client
+        .generate_startup_mass_status(Some(5), &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(mass.reports_complete());
+    assert_eq!(mass.order_reports()[&venue].instrument_id, instrument);
+    client.disconnect().await.unwrap();
+    server.abort();
+}
+
 #[rstest]
 #[case::full_account(false, false)]
 #[case::scoped(true, false)]
@@ -1468,6 +1539,15 @@ enum WorkingOrderImport {
     "SPY261218C00650000",
     "us_option",
     StrategyId::from("CLAIM-001"),
+    OrderStatus::Expired,
+    &[StatusCode::NOT_FOUND],
+    false,
+    WorkingOrderImport::Startup
+)]
+#[case::unclaimed_option_unknown_definition(
+    "SPY261218C00650000",
+    "us_option",
+    StrategyId::external(),
     OrderStatus::Expired,
     &[StatusCode::NOT_FOUND],
     false,

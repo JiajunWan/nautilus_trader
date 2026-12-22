@@ -242,9 +242,8 @@ retry one transient read failure within its existing startup time budget. An
 open-order retry resumes at the failed page. A successful list still supplies
 instrument IDs if the other list fails. A missing definition gets one more
 lookup after a transient failure within the definition loading budget. A spread
-reuses available leg definitions. Startup reconciliation returns an error with
-the broker order ID and instrument ID if a tracked or strategy-claimed working
-order still lacks its definition.
+reuses available leg definitions. [Startup reconciliation](#execution-reconciliation)
+checks the definitions in the cache without requesting them again.
 
 For each instrument, the latest REST request start time wins. An unchanged
 definition advances that time without sending another update. A first definition
@@ -754,6 +753,22 @@ to a list of exact instrument IDs such as `["AAPL.ALPACA", "SPY.ALPACA"]`.
 An empty or omitted list includes all instruments. If the list contains only
 other venues, the Alpaca client returns an empty startup snapshot without
 requesting reports.
+
+Each open or in-flight order in the startup reports needs a cached instrument
+definition, including unclaimed external orders. If an order appears after
+instrument discovery and its definition is missing, the node stops before
+strategies start. The full error chain includes the broker order ID and
+instrument ID, though Python's `run_async()` may show only the outer error.
+Restart the node to repeat instrument discovery. Automatic reconnects of the
+private WebSocket skip this step.
+
+On shared accounts, use `reconciliation_instrument_ids` to limit this check.
+The engine applies `filter_unclaimed_external_orders` and `filtered_client_order_ids`
+after the adapter builds the snapshot, so those filters cannot bypass the check.
+
+For closed orders and historical fills with missing definitions, the adapter
+keeps the reports, warns once per affected instrument per snapshot, and marks
+bounded history incomplete. The engine can skip records it cannot apply.
 
 Alpaca still reads orders, fill activities, and positions in account-wide
 batches. The client resolves [multi-leg order references](#report-windows-and-pagination)
