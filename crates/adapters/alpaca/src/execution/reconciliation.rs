@@ -837,16 +837,9 @@ impl Snapshot {
         }
         state.replay_group_updates_in(emitter, &self.scope);
 
-        // A deferred close can be ahead of the nested lookup that identified the child.
-        // Fold it into this pass so only one owner reads the missing executions.
-        for close in state.take_fill_gaps(&self.scope) {
-            if self
-                .orders
-                .get(&close.id)
-                .is_none_or(|row| row.replaced_by.is_none() && row.filled_qty <= close.filled_qty)
-            {
-                self.orders.insert(close.id.clone(), close);
-            }
+        // Either the deferred update or the nested lookup can have the newer child status
+        for row in state.take_fill_gaps(&self.scope) {
+            merge_order(&mut self.orders, row)?;
         }
 
         // Fills are joined to these rows by venue ID, so removing an unbound

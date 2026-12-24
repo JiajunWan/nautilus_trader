@@ -22,6 +22,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Context;
 use futures_util::{
     FutureExt, Stream, StreamExt,
     stream::{self, BoxStream},
@@ -43,7 +44,7 @@ use super::{
     recovery_backoff, replacements,
     reports::{BrokerOrder, FillProgress},
     retryable_recovery_error,
-    updates::{FillEvidence, OrderState, TradeUpdate},
+    updates::{FillDeliveryFailed, FillEvidence, OrderState, TradeUpdate},
 };
 use crate::http::AlpacaHttpClient;
 
@@ -90,6 +91,18 @@ impl PendingFills {
 
     pub(super) fn is_empty(&self) -> bool {
         self.orders.is_empty()
+    }
+
+    pub(super) fn discard_failed_notional(&mut self, venue: VenueOrderId) -> bool {
+        if self
+            .orders
+            .get(&venue)
+            .is_some_and(|pending| pending.order.is_notional())
+        {
+            self.orders.remove(&venue);
+            return true;
+        }
+        false
     }
 
     // A shared-account cash order must not prevent recovery of tracked orders.
@@ -235,7 +248,9 @@ impl PendingFills {
             }
             ExecutionReport::OrderWithFills(Box::new(report), fills)
         };
-        emitter.try_send_execution_report(execution_report)
+        emitter
+            .try_send_execution_report(execution_report)
+            .context(FillDeliveryFailed)
     }
 
     /// Returns the UUID only when a private update opens a new fill gap.
@@ -615,7 +630,9 @@ pub(super) fn publish_fills(
         if state.has_fill(&fill) {
             continue;
         }
-        emitter.try_send_execution_report(ExecutionReport::Fill(Box::new(fill.clone())))?;
+        emitter
+            .try_send_execution_report(ExecutionReport::Fill(Box::new(fill.clone())))
+            .context(FillDeliveryFailed)?;
         state.remember_fill(&fill);
     }
     Ok(())

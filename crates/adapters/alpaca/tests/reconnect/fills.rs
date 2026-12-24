@@ -1122,6 +1122,7 @@ enum DeferredExit {
     RestFill,
     StreamFill,
     Reconnect,
+    PartialThenCancel,
     Startup,
     UnboundedStartup,
 }
@@ -1227,6 +1228,7 @@ async fn bracket_exit_canceled_before_binding(
         DeferredExit::RestFill,
         DeferredExit::StreamFill,
         DeferredExit::Reconnect,
+        DeferredExit::PartialThenCancel,
         DeferredExit::Startup,
         DeferredExit::UnboundedStartup
     )]
@@ -1238,20 +1240,29 @@ async fn bracket_exit_canceled_before_binding(
 }
 
 async fn replay_bracket_exit(recovery: DeferredExit) {
+    let partial_first = recovery == DeferredExit::PartialThenCancel;
+    let filled_qty = if partial_first { 2 } else { 1 };
+    let qty = filled_qty + 1;
     let mut root = bracket_row("ROOT-UUID", "ROOT", "limit", "buy", false);
     let mut exit = bracket_row("EXIT-UUID", "BROKER-PROFIT", "limit", "sell", false);
     let mut stop = bracket_row("STOP-UUID", "BROKER-STOP", "stop", "sell", false);
     let ts = get_atomic_clock_realtime().get_time_ns().to_rfc3339();
 
     for row in [&mut root, &mut exit, &mut stop] {
-        row["qty"] = json!("2");
+        row["qty"] = json!(qty.to_string());
         row["created_at"] = json!(ts);
     }
     stop["status"] = json!("held");
     stop["stop_price"] = json!("95");
     exit["limit_price"] = json!("120");
     root["legs"] = json!([stop, exit]);
-    let nested = root.clone();
+    let mut nested = root.clone();
+
+    // The nested lookup includes the cancellation that followed the second execution
+    if partial_first {
+        nested["legs"][1]["status"] = json!("canceled");
+        nested["legs"][1]["filled_qty"] = json!(filled_qty.to_string());
+    }
     let (submissions, mut submitted) = mpsc::unbounded_channel();
     let (requests, mut reads) = mpsc::unbounded_channel();
     let app = Router::new()
@@ -1287,7 +1298,7 @@ async fn replay_bracket_exit(recovery: DeferredExit) {
     let cache = Rc::new(RefCell::new(Cache::default()));
     let mut instrument = equity_aapl();
     instrument.id = "SPY.ALPACA".into();
-    let orders = bracket_orders("TEST-001".into(), instrument.id, 2);
+    let orders = bracket_orders("TEST-001".into(), instrument.id, qty);
     let local = orders[1].client_order_id();
     cache
         .borrow_mut()
@@ -1321,9 +1332,14 @@ async fn replay_bracket_exit(recovery: DeferredExit) {
         )
     };
     socket.send(frame("new", &exit)).await.unwrap();
-    exit["status"] = json!("canceled");
-    exit["filled_qty"] = json!("1");
-    socket.send(frame("canceled", &exit)).await.unwrap();
+    let (event, status) = if partial_first {
+        ("partial_fill", "partially_filled")
+    } else {
+        ("canceled", "canceled")
+    };
+    exit["status"] = json!(status);
+    exit["filled_qty"] = json!(filled_qty.to_string());
+    socket.send(frame(event, &exit)).await.unwrap();
     stream_update(&mut socket, "BEFORE-BIND", false).await;
     assert!(matches!(next_order_event(&mut events).await,
         ExecutionEvent::Report(ExecutionReport::Order(r)) if r.venue_order_id.as_str() == "BEFORE-BIND"));
@@ -1357,7 +1373,7 @@ async fn replay_bracket_exit(recovery: DeferredExit) {
         server.abort();
         return;
     }
-    let reconnect = recovery == DeferredExit::Reconnect;
+    let reconnect = recovery == DeferredExit::Reconnect || partial_first;
     if reconnect {
         drop(socket);
         socket = accept_private(&ws).await;
@@ -1366,6 +1382,12 @@ async fn replay_bracket_exit(recovery: DeferredExit) {
     }
     assert!(matches!(next_order_event(&mut events).await,
         ExecutionEvent::Order(OrderEventAny::Accepted(e)) if e.client_order_id == local));
+
+    if partial_first {
+        assert!(matches!(next_order_event(&mut events).await,
+            ExecutionEvent::Order(OrderEventAny::Filled(e))
+                if e.client_order_id == local && e.last_qty == Quantity::from(1)));
+    }
     let reply = reads.recv().await.unwrap();
     assert_eq!(client.is_connected(), !reconnect);
 
@@ -1400,6 +1422,7 @@ async fn replay_bracket_exit(recovery: DeferredExit) {
     };
     assert_eq!(report.client_order_id, Some(local));
     assert_eq!(report.order_status, OrderStatus::Canceled);
+    assert_eq!(report.filled_qty, Quantity::from(filled_qty));
     assert_eq!(fills.len(), 1);
     assert_eq!(fills[0].client_order_id, Some(local));
     assert_eq!(fills[0].venue_order_id.as_str(), "EXIT-UUID");

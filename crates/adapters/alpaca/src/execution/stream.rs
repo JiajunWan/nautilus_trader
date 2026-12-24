@@ -44,6 +44,7 @@ use super::{
     TradeUpdate, apply_combo_row, combos, complete_combo, lock_state, now, orders, reconciliation,
     reconnect_fills::{LiveFillRetry, PendingFills, ReadStep, RecoveryStep},
     recovery_backoff, replacements, reports, retryable_recovery_error,
+    updates::FillDeliveryFailed,
 };
 
 /// Rows already delivered on this stream while reconnect REST reads were outstanding.
@@ -125,12 +126,22 @@ enum RecoveryRead {
     Fill(ReadStep),
 }
 
+enum RecoveryDecision {
+    ComboFailure {
+        client: ClientOrderId,
+        resolved: CancellationToken,
+        error: anyhow::Error,
+    },
+    Finish,
+}
+
 /// One scheduled or in-flight pass. Dropping it cancels its remaining reads.
 struct Recovery<'a> {
     attempt: RecoveryAttempt,
     reads: BoxStream<'a, RecoveryRead>,
     snapshot: Option<Box<Snapshot>>,
     result: anyhow::Result<bool>,
+    decision: Option<(usize, RecoveryDecision)>,
 }
 
 impl<'a> Recovery<'a> {
@@ -144,7 +155,19 @@ impl<'a> Recovery<'a> {
             .boxed(),
             snapshot: None,
             result: Ok(true),
+            decision: None,
         }
+    }
+
+    // Only frames already queued can delay this decision. Later arrivals cannot extend the wait.
+    fn defer(&mut self, decision: RecoveryDecision, rx: &StreamReceiver) {
+        self.decision = Some((rx.len(), decision));
+    }
+
+    fn take_decision(&mut self) -> Option<RecoveryDecision> {
+        self.decision
+            .take_if(|(remaining, _)| *remaining == 0)
+            .map(|(_, decision)| decision)
     }
 
     fn record_error(&mut self, error: anyhow::Error) {
@@ -198,6 +221,16 @@ impl<'a> Recovery<'a> {
                 Err(e) => self.record_error(e),
             },
             RecoveryRead::Fill((venue, step)) => {
+                // A shared-account notional may be skipped only for its own failed read.
+                if let Err(e) = &step
+                    && !retryable_recovery_error(e)
+                    && fills.discard_failed_notional(venue)
+                {
+                    log::warn!(
+                        "Incomplete execution history for Alpaca notional order {venue}: {e:#}"
+                    );
+                    return Ok(());
+                }
                 let mut state = lock_state(&task.state)?;
                 if let Err(e) =
                     step.and_then(|s| fills.apply_step(venue, s, &mut state, &task.emitter))
@@ -211,32 +244,26 @@ impl<'a> Recovery<'a> {
         Ok(())
     }
 
+    fn finish_fills(&mut self, fills: &mut PendingFills, deadline: Instant) {
+        if Instant::now() >= deadline {
+            fills.discard_unresolved_notionals();
+        }
+        // A stream fill can supersede a transient read failure, never a permanent error.
+        if fills.is_empty() && self.result.as_ref().is_err_and(retryable_recovery_error) {
+            self.result = Ok(true);
+        }
+    }
+
     fn finish(
         mut self,
         task: &StreamTask,
         fills: &mut PendingFills,
         backoff: &mut ExponentialBackoff,
-        seen: &StreamEvidence,
     ) -> anyhow::Result<Option<Self>> {
-        if let Some(deadline) = fills.deadline
-            && (Instant::now() >= deadline
-                || self
-                    .result
-                    .as_ref()
-                    .is_err_and(|e| !retryable_recovery_error(e)))
-        {
-            fills.discard_unresolved_notionals();
-        }
-        if self.result.is_ok()
-            && let Some(snapshot) = self.snapshot.take()
-        {
-            self.result = task.apply_snapshot(self.attempt.epoch, *snapshot, fills, seen);
-            if matches!(self.result, Ok(true)) && !fills.is_empty() {
-                fills.start();
-            }
-        } else if fills.deadline.is_some() && fills.is_empty() {
-            // A live execution can close the gap while its REST read is pending.
-            self.result = Ok(true);
+        if let Some(deadline) = fills.deadline {
+            self.finish_fills(fills, deadline);
+        } else if matches!(self.result, Ok(true)) && !fills.is_empty() {
+            fills.start();
         }
         let mut attempt = self.attempt;
         if !task.session.is_current(attempt.epoch) {
@@ -279,7 +306,7 @@ struct PendingCombo {
     stream_time: Option<UnixNanos>,
     required: bool,
     queued: VecDeque<ComboEvent>,
-    _cancel: DropGuard,
+    cancel: DropGuard,
 }
 
 type ComboRead<'a> = BoxFuture<'a, Option<(ClientOrderId, anyhow::Result<bool>)>>;
@@ -292,10 +319,38 @@ struct ComboReads<'a> {
 }
 
 impl<'a> ComboReads<'a> {
-    fn finish(&mut self, client: ClientOrderId) -> bool {
+    fn release(&mut self, client: ClientOrderId) {
         let pending = self.pending.remove(&client).expect("active combo read");
         self.replay.extend(pending.queued);
-        pending.required
+    }
+
+    fn on_read(
+        &mut self,
+        client: ClientOrderId,
+        result: anyhow::Result<bool>,
+        recovery: Option<&mut Recovery>,
+        rx: &StreamReceiver,
+    ) {
+        if let Err(e) = result {
+            let pending = &self.pending[&client];
+            if pending.required
+                && let Some(pass) = recovery
+            {
+                if e.is::<combos::IncompleteFill>() || retryable_recovery_error(&e) {
+                    let decision = RecoveryDecision::ComboFailure {
+                        client,
+                        resolved: pending.cancel.token().clone(),
+                        error: e,
+                    };
+                    pass.defer(decision, rx);
+                    return;
+                }
+                pass.record_error(e);
+            } else {
+                log::warn!("Alpaca combo fill recovery for {client} failed: {e:#}");
+            }
+        }
+        self.release(client);
     }
 
     fn apply(&mut self, task: &'a StreamTask, epoch: u64, event: ComboEvent) -> anyhow::Result<()> {
@@ -335,7 +390,7 @@ impl<'a> ComboReads<'a> {
                 if let Some(id) = client
                     && self.pending.contains_key(&id)
                 {
-                    self.finish(id);
+                    self.release(id);
                 }
             }
             Ok(false) => {}
@@ -353,7 +408,7 @@ impl<'a> ComboReads<'a> {
                         stream_time,
                         required,
                         queued: VecDeque::new(),
-                        _cancel: cancel.clone().drop_guard(),
+                        cancel: cancel.clone().drop_guard(),
                     },
                 );
                 self.reads.push(
@@ -487,9 +542,6 @@ impl StreamTask {
         let mut seen = StreamEvidence::default();
 
         loop {
-            let can_poll = recovery.as_ref().is_some_and(|pass| {
-                pass.snapshot.is_none() || !combos.pending.values().any(|combo| combo.required)
-            });
             if let Some(event) = combos.replay.pop_front() {
                 if !self.session.is_current(epoch) {
                     continue;
@@ -504,23 +556,62 @@ impl StreamTask {
                 }
                 continue;
             }
-            let update = tokio::select! {
-                biased;
-                () = fill_gap_ready.notified() => None,
-                Some(result) = combos.reads.next(), if !combos.reads.is_empty() => {
-                    if self.session.is_current(epoch) && let Some((client, result)) = result {
-                        let required = combos.finish(client);
-                        if let Err(e) = result {
-                            if required && let Some(pass) = recovery.as_mut() {
-                                pass.record_error(e);
-                            } else {
-                                log::warn!("Alpaca combo fill recovery for {client} failed: {e:#}");
+
+            if let Some(pass) = &mut recovery
+                && let Some(decision) = pass.take_decision()
+            {
+                if !self.session.is_current(epoch) {
+                    recovery = None;
+                    continue;
+                }
+
+                match decision {
+                    RecoveryDecision::ComboFailure {
+                        client,
+                        resolved,
+                        error,
+                    } => {
+                        // A matching stream fill finishes the lookup and cancels its token.
+                        if !resolved.is_cancelled() {
+                            combos.release(client);
+                            pass.record_error(error);
+                        }
+                    }
+                    RecoveryDecision::Finish => {
+                        let pass = recovery.take().expect("active recovery");
+                        recovery = pass.finish(self, &mut fills, &mut backoff)?;
+
+                        if self.session.is_ready_for(epoch) {
+                            log::info!("Reconciled Alpaca private stream for epoch {epoch}");
+                            last_seen = last_seen.max(seen.latest);
+                            settlement.send_replace(epoch);
+                            seen = StreamEvidence::default();
+
+                            if std::mem::take(&mut account_dirty) {
+                                let _ = dirty.try_send(());
                             }
                         }
                     }
+                }
+                continue;
+            }
+            let draining = recovery
+                .as_ref()
+                .is_some_and(|pass| pass.decision.is_some());
+            let can_poll = !draining
+                && recovery.as_ref().is_some_and(|pass| {
+                    pass.snapshot.is_none() || !combos.pending.values().any(|combo| combo.required)
+                });
+            let update = tokio::select! {
+                biased;
+                () = fill_gap_ready.notified(), if !draining => None,
+                Some(result) = combos.reads.next(), if !draining && !combos.reads.is_empty() => {
+                    if self.session.is_current(epoch) && let Some((client, result)) = result {
+                        combos.on_read(client, result, recovery.as_mut(), rx);
+                    }
                     continue;
                 }
-                Some((read, steps)) = live_reads.next(), if !live_reads.is_empty() => {
+                Some((read, steps)) = live_reads.next(), if !draining && !live_reads.is_empty() => {
                     let mut state = lock_state(&self.state)?;
                     if let Some(next) = LiveFillRetry::finish(read, steps, &mut fills,
                         &mut state, &self.emitter, |e| self.session.is_current(e))
@@ -530,30 +621,28 @@ impl StreamTask {
                     continue;
                 }
                 event = async { recovery.as_mut().expect("active recovery").reads.next().await }, if can_poll => {
-                    let mut pass = recovery.take().expect("active recovery");
                     if !self.session.is_current(epoch) {
+                        recovery = None;
                         continue;
                     }
+                    let pass = recovery.as_mut().expect("active recovery");
                     if let Some(event) = event {
                         pass.advance(self, event, last_seen, &mut fills, &mut combos)?;
                     } else {
-                        recovery = pass.finish(self, &mut fills, &mut backoff, &seen)?;
-                        if self.session.is_ready_for(epoch) {
-                            log::info!("Reconciled Alpaca private stream for epoch {epoch}");
-                            last_seen = last_seen.max(seen.latest);
-                            settlement.send_replace(epoch);
-                            seen = StreamEvidence::default();
-                            if std::mem::take(&mut account_dirty) {
-                                let _ = dirty.try_send(());
-                            }
+                        pass.defer(RecoveryDecision::Finish, rx);
+
+                        // Apply recovered executions before newer queued fills for the same position
+                        if pass.result.is_ok() && let Some(snapshot) = pass.snapshot.take() {
+                            pass.result = self.apply_snapshot(epoch, *snapshot, &mut fills, &seen);
                         }
-                        continue;
                     }
-                    recovery = Some(pass);
                     continue;
                 }
                 frame = rx.recv() => {
                     let (source, frame) = frame.context("Alpaca private WebSocket message stream closed")?;
+                    if let Some((remaining, _)) = recovery.as_mut().and_then(|pass| pass.decision.as_mut()) {
+                        *remaining -= 1;
+                    }
                     if !self.session.is_current(source) || frame.is_control() {
                         continue;
                     }
@@ -604,10 +693,9 @@ impl StreamTask {
                 if self.session.is_current(epoch) {
                     let mut state = lock_state(&self.state)?;
 
-                    let mut closes = state.take_fill_gaps(&reconciliation::StartupScope::All);
-                    closes.extend(state.take_registered_closes());
-                    for close in closes {
-                        match fills.open_gap(&mut state, &self.emitter, close) {
+                    let gaps = state.take_fill_gaps(&reconciliation::StartupScope::All);
+                    for row in gaps.into_iter().chain(state.take_registered_closes()) {
+                        match fills.open_gap(&mut state, &self.emitter, row) {
                             Ok(Some(venue)) => start_read(venue, &fills, &state)?,
                             Ok(None) => {}
                             Err(e) => log::warn!("Invalid deferred Alpaca update: {e:#}"),
@@ -650,8 +738,56 @@ impl StreamTask {
                 Ok::<_, anyhow::Error>(())
             })();
             if let Err(e) = result {
+                if recovery.is_some() && e.is::<FillDeliveryFailed>() {
+                    return Err(e);
+                }
                 log::error!("Invalid Alpaca trade update: {e:#}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use serde_json::json;
+
+    use super::*;
+    use crate::{execution::combo_tests::combo_emitter, http::AlpacaApiError};
+
+    #[rstest]
+    #[case::transient(503, true)]
+    #[case::forbidden(403, false)]
+    fn stream_fill_only_supersedes_transient_read_errors(
+        #[case] status: u16,
+        #[case] ready: bool,
+        #[values(false, true)] external_notional: bool,
+    ) {
+        let mut fills = PendingFills::default();
+
+        if external_notional {
+            let (emitter, _events) = combo_emitter();
+            let order = serde_json::from_value(json!({
+                "id":"cash", "client_order_id":"manual", "symbol":"SPY", "asset_class":"us_equity",
+                "type":"market", "side":"buy", "time_in_force":"day", "status":"filled",
+                "notional":"100", "qty":null, "filled_qty":"0.2", "created_at":"2026-11-27T15:30:00Z",
+            })).unwrap();
+            fills
+                .open_gap(&mut OrderState::default(), &emitter, order)
+                .unwrap();
+            assert!(!fills.is_empty());
+            assert!(!fills.discard_failed_notional("tracked".into()));
+        }
+        let mut pass = Recovery::scheduled(RecoveryAttempt::new(1));
+        let error = AlpacaApiError {
+            status,
+            code: None,
+            rate_limit_reset: None,
+            message: String::new(),
+        };
+        pass.record_error(error.into());
+        pass.finish_fills(&mut fills, Instant::now());
+        assert!(fills.is_empty());
+        assert_eq!(pass.result.is_ok(), ready);
     }
 }

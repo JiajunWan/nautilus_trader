@@ -50,6 +50,10 @@ use crate::{option_spread, provider::instrument_id};
 const MAX_DEFERRED_GROUP_UPDATES: usize = 256;
 const MAX_DEFERRED_EXTERNAL_CLOSES: usize = 256;
 
+#[derive(Debug, thiserror::Error)]
+#[error("Failed to deliver an Alpaca fill")]
+pub(super) struct FillDeliveryFailed;
+
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct TradeUpdate {
     event: String,
@@ -1029,7 +1033,9 @@ impl OrderState {
             OrderStatus::Filled => {
                 let (parent, legs) = filled.context("Missing Alpaca combo fill")?;
                 for leg in legs {
-                    emitter.try_send_order_event(OrderEventAny::Filled(leg))?;
+                    emitter
+                        .try_send_order_event(OrderEventAny::Filled(leg))
+                        .context(FillDeliveryFailed)?;
                 }
                 emitter.emit_order_filled(
                     order,
@@ -1233,7 +1239,7 @@ impl OrderState {
         }
     }
 
-    /// Bound updates have already emitted their trades. Only their closing rows need recovery.
+    /// Returns bound order rows that still need executions after replay.
     pub(super) fn take_fill_gaps(&mut self, scope: &StartupScope) -> Vec<BrokerOrder> {
         self.deferred_group_updates
             .extract_if(.., |update| {
@@ -1419,7 +1425,7 @@ impl OrderState {
         Ok(())
     }
 
-    /// Returns true when a terminal update needs additional executions.
+    /// Returns true when an update needs additional executions.
     pub(super) fn handle(
         &mut self,
         update: &TradeUpdate,
@@ -1656,9 +1662,8 @@ impl OrderState {
             }
             tracked.set_status(OrderStatus::PartiallyFilled, &mut self.index);
         }
-        if (update.event == "fill" || update.is_cancel_or_expiry())
-            && tracked.filled_qty < update.order.filled_qty
-        {
+
+        if update.carries_fill_evidence() && tracked.filled_qty < update.order.filled_qty {
             if tracked.active_venue_id == Some(venue_id)
                 && update.order.supports_fill_recovery(tracked.active_venue_id)
             {
@@ -2848,6 +2853,29 @@ mod tests {
             state.client_for(row.venue_id().unwrap()),
             Some(row.client_id().unwrap())
         );
+    }
+
+    #[rstest]
+    fn partial_fills_open_one_gap_until_the_missing_trade_arrives() {
+        let (mut state, emitter, _events) = execution_rig();
+        let mut pending = super::super::reconnect_fills::PendingFills::default();
+        let id = ClientOrderId::from("client-id");
+        let mut partial = update("partial_fill", "partially_filled", "venue-a", id.as_str());
+        partial.qty = Some(Decimal::new(2, 1));
+        let mut deliver = |cumulative| {
+            partial.order.filled_qty = Decimal::from_str_exact(cumulative).unwrap();
+            pending
+                .handle_stream(&mut state, &emitter, &partial)
+                .unwrap()
+        };
+
+        assert_eq!(deliver("0.2"), None);
+        assert_eq!(deliver("0.4"), None);
+        assert_eq!(deliver("0.8"), Some("venue-a".into()));
+        assert_eq!(deliver("0.8"), None);
+        assert_eq!(deliver("0.6"), None);
+        assert!(pending.is_empty());
+        assert_eq!(state.tracked[&id].filled_qty, Decimal::new(8, 1));
     }
 
     #[rstest]

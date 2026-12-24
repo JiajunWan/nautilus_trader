@@ -18,7 +18,7 @@ use std::{cell::RefCell, rc::Rc};
 #[path = "../../tests/common/mod.rs"]
 mod common;
 
-use axum::{Json, Router, routing::get};
+use axum::{Json, Router, extract::Query, routing::get};
 use futures_util::{SinkExt, StreamExt};
 use nautilus_common::{
     cache::Cache,
@@ -31,7 +31,7 @@ use nautilus_model::{
     events::{OrderEventAny, order::spec::OrderReleasedSpec},
     identifiers::{TraderId, new_generic_spread_id},
     instruments::OptionContract,
-    orders::OrderTestBuilder,
+    orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
     types::{Price, Quantity},
 };
 use rstest::rstest;
@@ -213,9 +213,6 @@ fn spread_claims(ids: &[InstrumentId]) -> Cache {
 
 #[tokio::test]
 async fn startup_scope_selects_spread_parents_and_leg_positions_independently() {
-    use axum::extract::Query;
-    use nautilus_model::orders::stubs::TestOrderEventStubs;
-
     let instruments = legs(EQUITY_LEGS, AssetClass::Equity);
     let [long, short] = instruments.each_ref().map(Instrument::id);
     let legs = [(long, 1), (short, -1)];
@@ -668,7 +665,7 @@ async fn acknowledge(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net:
         .unwrap();
 }
 
-fn combo_emitter() -> (
+pub(super) fn combo_emitter() -> (
     ExecutionEventEmitter,
     mpsc::UnboundedReceiver<ExecutionEvent>,
 ) {
@@ -1259,4 +1256,404 @@ async fn exercise_superseded_lookup(reconciliation: bool) {
     consumer.abort();
     task.session.disconnect().await;
     rest_task.abort();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueuedFill {
+    MissingLegs,
+    ComboTimeout,
+    Stock,
+    Late,
+    DeliveryFailed,
+}
+
+struct RecoveryFixture {
+    task: StreamTask,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+    _peer: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    http_timeout_secs: u64,
+    tx: mpsc::UnboundedSender<(u64, nautilus_network::Message)>,
+}
+
+impl RecoveryFixture {
+    async fn start(
+        app: Router,
+        orders: &[(InstrumentId, &Value)],
+    ) -> (
+        Self,
+        StreamReceiver,
+        mpsc::UnboundedReceiver<ExecutionEvent>,
+    ) {
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = AlpacaExecutionClientConfig::builder()
+            .api_key("fixture-key".into())
+            .api_secret("fixture-secret".into())
+            .base_url_http(format!("http://{}", http.local_addr().unwrap()))
+            .build();
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", ws.local_addr().unwrap());
+        let control = SocketControl::new("ALPACA".into(), Some(*ALPACA), "alpaca-user-streams");
+        let (session, _peer) =
+            tokio::join!(Session::connect(url, Vec::new(), None, control), async {
+                accept_async(ws.accept().await.unwrap().0).await.unwrap()
+            });
+        let (session, _frames) = session.unwrap();
+        let (emitter, events) = combo_emitter();
+        let mut state = OrderState::default();
+        let mut snapshot = Vec::new();
+
+        for &(instrument, value) in orders {
+            let row: BrokerOrder = serde_json::from_value(value.clone()).unwrap();
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument)
+                .client_order_id(row.client_id().unwrap())
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from_decimal(row.qty.unwrap()).unwrap())
+                .price(Price::from_decimal(row.limit_price.unwrap()).unwrap())
+                .build();
+            order
+                .apply(TestOrderEventStubs::submitted(&order, config.account_id))
+                .unwrap();
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    config.account_id,
+                    row.venue_id().unwrap(),
+                ))
+                .unwrap();
+            state.register(&order);
+
+            let mut flat = value.clone();
+            flat["legs"] = Value::Null;
+            snapshot.push(flat);
+        }
+        let app = app
+            .route(
+                "/v2/account",
+                get(|| async { Json(json!({"currency":"USD","cash":"10000"})) }),
+            )
+            .route("/v2/orders", get(async move || Json(snapshot.clone())));
+
+        let server = tokio::spawn(axum::serve(http, app).into_future());
+        let task = StreamTask {
+            session,
+            http: AlpacaHttpClient::for_execution(&config).unwrap(),
+            emitter,
+            account_type: AccountType::Margin,
+            state: Arc::new(Mutex::new(state)),
+            accounts: Arc::new(AccountSnapshots::default()),
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let fixture = Self {
+            task,
+            server,
+            _peer,
+            http_timeout_secs: config.http_timeout_secs,
+            tx,
+        };
+        fixture.send(nautilus_network::RECONNECTED);
+        fixture.send(r#"{"stream":"authorization","data":{"status":"authorized"}}"#);
+        fixture.send(r#"{"stream":"listening","data":{"streams":["trade_updates"]}}"#);
+        (fixture, rx, events)
+    }
+
+    fn send(&self, text: &str) {
+        let epoch = self.task.session.socket.connection_epoch();
+        self.tx
+            .send((epoch, nautilus_network::Message::text(text)))
+            .unwrap();
+    }
+
+    fn fill(&self, event: &str, order: &Value, timestamp: &str, price: &str) {
+        self.send(
+            &json!({"stream":"trade_updates","data":{
+                "event":event, "order":order, "timestamp":timestamp, "qty":"1", "price":price,
+            }})
+            .to_string(),
+        );
+    }
+
+    async fn stop(&self) {
+        self.task.session.disconnect().await;
+        self.server.abort();
+    }
+}
+
+fn recovery_routes(
+    mut incomplete: Value,
+    started: mpsc::UnboundedSender<()>,
+    case: QueuedFill,
+) -> Router {
+    incomplete["legs"] = Value::Null;
+    let blocked = started.clone();
+    Router::new()
+        .route(
+            "/v2/orders/COMBO-OPEN-PARENT",
+            get(async move || {
+                blocked.send(()).unwrap();
+
+                if case == QueuedFill::ComboTimeout {
+                    std::future::pending::<()>().await;
+                }
+                Json(incomplete.clone())
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                if q.contains_key("order_id") {
+                    started.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                }
+                Json(json!([]))
+            }),
+        )
+}
+
+#[rstest]
+#[case::third_incomplete_combo_lookup(QueuedFill::MissingLegs)]
+#[case::required_combo_lookup_timeout(QueuedFill::ComboTimeout)]
+#[case::single_leg_deadline(QueuedFill::Stock)]
+#[case::after_queue_snapshot(QueuedFill::Late)]
+#[case::closed_event_channel(QueuedFill::DeliveryFailed)]
+#[tokio::test]
+async fn reconnect_checks_queued_fills_before_finishing(#[case] case: QueuedFill) {
+    let legs = INDEX_LEGS.map(|symbol| crate::provider::instrument_id(symbol).unwrap());
+    let spread = new_generic_spread_id(&[(legs[0], 1), (legs[1], -1)]).unwrap();
+    let combo = matches!(case, QueuedFill::MissingLegs | QueuedFill::ComboTimeout);
+    let (instrument, fill) = if combo {
+        (spread, response("COMBO-OPEN", "filled", INDEX_LEGS))
+    } else {
+        (
+            "SPY.ALPACA".into(),
+            json!({
+                "id":"SPY-ORDER", "client_order_id":"SPY-BUY", "symbol":"SPY", "asset_class":"us_equity",
+                "type":"limit", "side":"buy", "time_in_force":"day", "qty":"1", "limit_price":"650.00",
+                "status":"filled", "filled_qty":"1", "filled_avg_price":"649.95",
+                "created_at":TS, "filled_at":TS,
+            }),
+        )
+    };
+    let (started, mut lookup) = mpsc::unbounded_channel();
+    let app = recovery_routes(fill.clone(), started, case);
+    let (fixture, mut rx, mut events) = RecoveryFixture::start(app, &[(instrument, &fill)]).await;
+    let task = &fixture.task;
+    let epoch = task.session.socket.connection_epoch();
+    let (dirty, _requests) = mpsc::channel(1);
+    let (settle, recovered) = watch::channel(epoch);
+    let mut run =
+        Box::pin(task.run_session(&mut rx, reports::timestamp(TS).unwrap(), &dirty, &settle));
+    let lookups = if case == QueuedFill::MissingLegs {
+        3
+    } else {
+        1
+    };
+
+    for _ in 0..lookups {
+        tokio::select! {
+            biased;
+            result = timeout(Duration::from_secs(5), lookup.recv()) => result.unwrap().unwrap(),
+            result = &mut run => panic!("Unexpected recovery result: {result:?}"),
+        }
+    }
+    assert!(!task.session.is_ready());
+
+    if !combo {
+        assert!(matches!(events.try_recv(), Ok(ExecutionEvent::Account(_))));
+    }
+
+    if case == QueuedFill::DeliveryFailed {
+        events.close();
+    }
+    let price = fill["filled_avg_price"].as_str().unwrap();
+    let trade = || fixture.fill("fill", &fill, TS, price);
+
+    // Keep the consumer unpolled while the last REST response or timer and the queue become ready.
+    tokio::time::pause();
+
+    if case == QueuedFill::Late {
+        // The consumer yields partway through this batch. Later arrivals must not extend it.
+        for _ in 0..256 {
+            fixture
+                .tx
+                .send((epoch, nautilus_network::Message::pong(Vec::new())))
+                .unwrap();
+        }
+    } else {
+        trade();
+        trade();
+    }
+    let seconds = match case {
+        QueuedFill::MissingLegs => 1,
+        QueuedFill::ComboTimeout => fixture.http_timeout_secs + 1,
+        _ => 31,
+    };
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+
+    match case {
+        QueuedFill::Late => {
+            assert!(futures_util::poll!(&mut run).is_pending());
+            trade();
+            let e = timeout(Duration::from_secs(2), &mut run)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(e.to_string().contains("fill recovery timed out"));
+            drop(run);
+            assert_eq!(rx.len(), 1);
+        }
+        QueuedFill::DeliveryFailed => {
+            let e = timeout(Duration::from_secs(2), &mut run)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(format!("{e:#}").contains("Failed to send execution report"));
+        }
+        QueuedFill::Stock | QueuedFill::MissingLegs | QueuedFill::ComboTimeout => {
+            let result = futures_util::poll!(&mut run);
+            assert!(result.is_pending(), "{result:?}");
+
+            if combo {
+                for id in legs.into_iter().chain([spread]) {
+                    let Ok(ExecutionEvent::Order(OrderEventAny::Filled(f))) = events.try_recv()
+                    else {
+                        panic!("Missing fill for {id}")
+                    };
+                    assert_eq!(f.instrument_id, id);
+                    assert_eq!(f.last_qty, Quantity::from(1));
+                }
+                assert!(matches!(events.try_recv(), Ok(ExecutionEvent::Account(_))));
+            } else {
+                let Ok(ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills))) =
+                    events.try_recv()
+                else {
+                    panic!("Missing stock execution")
+                };
+                assert_eq!(report.order_status, OrderStatus::Filled);
+                assert_eq!(fills.len(), 1);
+                assert_eq!(fills[0].last_px, Price::from("649.95"));
+                assert_eq!(fills[0].last_qty, Quantity::from(1));
+            }
+        }
+    }
+    let ready = combo || case == QueuedFill::Stock;
+    assert_eq!(task.session.is_ready(), ready);
+    assert_eq!(recovered.has_changed().unwrap(), ready);
+    assert!(lookup.try_recv().is_err());
+    assert!(events.try_recv().is_err());
+    fixture.stop().await;
+}
+
+#[rstest]
+#[case::earlier_execution_in_snapshot(true)]
+#[case::earlier_execution_needs_lookup(false)]
+#[tokio::test]
+async fn reconnect_applies_snapshot_before_queued_partial_fill(#[case] available: bool) {
+    let legs = INDEX_LEGS.map(|symbol| crate::provider::instrument_id(symbol).unwrap());
+    let spread = new_generic_spread_id(&[(legs[0], 1), (legs[1], -1)]).unwrap();
+    let stock = InstrumentId::from("SPY.ALPACA");
+    let parent = response("COMBO-OPEN", "filled", INDEX_LEGS);
+    let earlier = json!({
+        "id":"SPY-ORDER", "client_order_id":"SPY-BUY", "symbol":"SPY", "asset_class":"us_equity",
+        "type":"limit", "side":"buy", "time_in_force":"day", "qty":"3", "limit_price":"650.00",
+        "status":"partially_filled", "filled_qty":"1", "filled_avg_price":"649.85",
+        "created_at":TS, "updated_at":LEG_FILLED,
+    });
+    let mut later = earlier.clone();
+    later["filled_qty"] = json!("2");
+    later["filled_avg_price"] = json!("649.90");
+    later["updated_at"] = json!(FILLED);
+    let activity = |id, cum_qty, price, ts| {
+        json!({
+            "id":id, "order_id":"SPY-ORDER", "symbol":"SPY", "side":"buy",
+            "qty":"1", "cum_qty":cum_qty, "price":price, "transaction_time":ts,
+        })
+    };
+    let first = activity("trade-1", "1", "649.85", LEG_FILLED);
+    let second = activity("trade-2", "2", "649.95", FILLED);
+    let (started, mut lookup) = mpsc::unbounded_channel();
+    let (targeted, mut reads) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v2/orders/COMBO-OPEN-PARENT",
+            get(async move || {
+                started.send(()).unwrap();
+                std::future::pending::<Json<Value>>().await
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                if let Some(id) = q.get("order_id") {
+                    targeted.send(id.clone()).unwrap();
+                    Json(json!([first, second]))
+                } else if available {
+                    Json(json!([first]))
+                } else {
+                    Json(json!([]))
+                }
+            }),
+        );
+    let (fixture, mut rx, mut events) =
+        RecoveryFixture::start(app, &[(spread, &parent), (stock, &earlier)]).await;
+    let task = &fixture.task;
+    let epoch = task.session.socket.connection_epoch();
+    let (dirty, _requests) = mpsc::channel(1);
+    let (settle, mut recovered) = watch::channel(epoch);
+    let mut run =
+        Box::pin(task.run_session(&mut rx, reports::timestamp(TS).unwrap(), &dirty, &settle));
+
+    // The required combo lookup holds the completed snapshot until the first frame releases it
+    tokio::select! {
+        result = timeout(Duration::from_secs(5), lookup.recv()) => result.unwrap().unwrap(),
+        result = &mut run => panic!("Unexpected recovery result: {result:?}"),
+    }
+    fixture.fill("fill", &parent, TS, "1.80");
+    fixture.fill("partial_fill", &later, FILLED, "649.95");
+    tokio::select! {
+        result = timeout(Duration::from_secs(5), recovered.changed()) => result.unwrap().unwrap(),
+        result = &mut run => panic!("Unexpected recovery result: {result:?}"),
+    }
+
+    assert!(task.session.is_ready());
+    assert_eq!(
+        reads.try_recv().ok().as_deref(),
+        (!available).then_some("SPY-ORDER")
+    );
+    assert!(reads.is_empty());
+
+    let mut trades = Vec::new();
+
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ExecutionEvent::Order(OrderEventAny::Filled(f)) if f.instrument_id == stock => {
+                trades.push((f.ts_event, f.last_qty, f.last_px));
+            }
+            ExecutionEvent::Report(ExecutionReport::Fill(f)) => {
+                trades.push((f.ts_event, f.last_qty, f.last_px));
+            }
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills)) => {
+                trades.extend(fills.iter().map(|f| (f.ts_event, f.last_qty, f.last_px)));
+            }
+            _ => {}
+        }
+    }
+
+    if !available {
+        // A delayed activity can arrive after the stream execution
+        trades.sort_unstable_by_key(|trade| trade.0);
+    }
+    let executed = |ts, px| {
+        (
+            reports::timestamp(ts).unwrap(),
+            Quantity::from(1),
+            Price::from(px),
+        )
+    };
+    assert_eq!(
+        trades,
+        [executed(LEG_FILLED, "649.85"), executed(FILLED, "649.95")]
+    );
+    fixture.stop().await;
 }

@@ -968,9 +968,10 @@ child updates once it can match the broker UUID to the local order.
 
 On a healthy private stream, an order closes immediately when its real executions
 cover the broker's cumulative filled quantity, including a zero-fill cancellation.
-If a cancellation, expiry, or final fill arrives ahead of an execution,
-the client publishes each available fill and holds the terminal status. It queries
-`FILL` activities only for broker order IDs with missing executions. Incoming stream
+If a partial fill, final fill, cancellation, or expiry reveals a gap, the client
+publishes available fills immediately and defers any terminal status. It queries
+`FILL` activities only for broker order IDs with missing executions. An earlier
+execution can therefore reach the strategy after a later one. Incoming stream
 fills can close the gap while a read is in flight, including a late fill on a prior
 replacement UUID. After 30 seconds, or on a permanent read error, the client logs
 the order ID and missing quantity and stops polling that order. Later executions or
@@ -1014,6 +1015,16 @@ option combo fill is missing leg details, the client requests the nested order u
 to three times. Duplicate notifications share the pending lookup. Later updates
 for the same parent wait in order, while unrelated executions can reach the
 strategy. A complete stream fill can also supply the missing legs.
+
+When a REST snapshot is ready, the client applies its available fills before
+processing private updates already queued on the current connection. This keeps
+earlier executions ahead of newer queued fills and lets the client identify
+missing executions before it resumes trading.
+
+Queued fills can close a gap at the recovery deadline or supply missing legs
+when a required combo lookup times out or fails with a transient error.
+Later arrivals do not extend this wait.
+
 Changing connections discards outstanding reads. New submissions and modifications
 resume once reconciliation completes on the current connection.
 
