@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Alpaca Trading and Market Data integration for US equities and options.
+//! Alpaca Trading and Market Data integration for US equities, options and indices.
 //!
 //! # Feature Flags
 //!
@@ -31,6 +31,11 @@ pub mod execution;
 pub mod factories;
 pub(crate) mod http;
 pub use http::request_option_catalog;
+mod latest;
+pub use latest::{
+    request_index_values, request_latest_index_bars, request_latest_index_values,
+    request_latest_stock_trades,
+};
 mod market_data;
 mod market_stream;
 mod option_provider;

@@ -44,7 +44,8 @@ use crate::{
     option_provider::is_option_symbol,
     option_spread,
     provider::{
-        MAX_INSTRUMENT_LOOKUPS, instrument_id, load_equities, load_instrument, merge_definition,
+        MAX_INSTRUMENT_LOOKUPS, index_instrument, instrument_id, load_equities, load_instrument,
+        merge_definition,
     },
 };
 
@@ -52,12 +53,15 @@ use crate::{
 pub(super) struct RefreshScope {
     pub all_equities: bool,
     pub ids: BTreeSet<InstrumentId>,
+    pub indices: BTreeSet<InstrumentId>,
 }
 
 impl RefreshScope {
     pub(super) fn configured(config: &AlpacaDataClientConfig) -> anyhow::Result<Self> {
         let mut ids = config
             .load_symbols
+            .as_deref()
+            .unwrap_or_default()
             .iter()
             .map(|symbol| instrument_id(symbol))
             .collect::<anyhow::Result<BTreeSet<_>>>()?;
@@ -69,8 +73,24 @@ impl RefreshScope {
             );
             ids.insert(id);
         }
+        let mut indices = BTreeSet::new();
+
+        for symbol in &config.index_symbols {
+            let id = instrument_id(symbol)?;
+            ensure!(
+                symbol
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    && !is_option_symbol(symbol)
+                    && !ids.contains(&id),
+                "Invalid or conflicting Alpaca index symbol {symbol}",
+            );
+            indices.insert(id);
+        }
+
         Ok(Self {
-            all_equities: config.load_symbols.is_empty(),
+            indices,
+            all_equities: config.load_symbols.is_none(),
             ids,
         })
     }
@@ -170,9 +190,18 @@ impl DefinitionRefresh {
     pub(super) async fn fetch(&self, mut scope: RefreshScope, initial: bool) -> anyhow::Result<()> {
         let clock = get_atomic_clock_realtime();
         let mut failure = None;
+
+        for id in &scope.indices {
+            scope.ids.remove(id);
+            let mut index = index_instrument(*id, clock.get_time_ns())?;
+            self.active_store()?
+                .accept(&mut index, initial, &self.sender)?;
+        }
+
         if scope.all_equities {
             match load_equities(&self.http, clock.get_time_ns()).await {
                 Ok(mut rows) => {
+                    rows.retain(|row| !scope.indices.contains(&row.id()));
                     for row in &rows {
                         scope.ids.remove(&row.id());
                     }

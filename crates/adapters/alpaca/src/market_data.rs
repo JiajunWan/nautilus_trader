@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Alpaca stock market-data messages and historical paging.
+//! Alpaca market data messages and historical paging.
 
 use std::{
     cmp::Reverse,
@@ -29,7 +29,7 @@ use nautilus_core::{
 };
 use nautilus_model::{
     data::{
-        Bar, BarType, InstrumentStatus, QuoteTick, TradeTick,
+        Bar, BarType, IndexPriceUpdate, InstrumentStatus, QuoteTick, TradeTick,
         bar::{get_bar_interval, get_bar_interval_ns},
     },
     enums::{AggressorSide, BarAggregation, MarketStatusAction, PriceType},
@@ -50,6 +50,7 @@ use crate::{
 // Single-order price increments are validated separately in execution::orders.
 pub(crate) const STOCK_PRICE_PRECISION: u32 = 4;
 pub(crate) const OPTION_PRICE_PRECISION: u32 = 2;
+pub(crate) const INDEX_PRICE_PRECISION: u32 = 2;
 
 const MAX_PAGE: usize = 10_000;
 const SIP_OVERNIGHT_LAUNCH: civil::DateTime = civil::datetime(2026, 12, 6, 20, 0, 0, 0);
@@ -59,6 +60,7 @@ static NEW_YORK: LazyLock<TimeZone> =
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StockFeedRoute {
     All,
+    Indices,
     Sip,
     Overnight,
 }
@@ -66,6 +68,7 @@ pub(super) enum StockFeedRoute {
 impl StockFeedRoute {
     pub(super) fn for_feed(feed: &str, sip_with_overnight: bool) -> Self {
         match (sip_with_overnight, feed) {
+            (_, "indices") => Self::Indices,
             (true, "sip") => Self::Sip,
             (true, "boats" | "overnight") => Self::Overnight,
             _ => Self::All,
@@ -73,7 +76,7 @@ impl StockFeedRoute {
     }
 
     pub(super) fn accepts(self, ts_event: UnixNanos) -> bool {
-        if self == Self::All {
+        if matches!(self, Self::All | Self::Indices) {
             return true;
         }
 
@@ -96,6 +99,10 @@ fn decimal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Err
     let raw = <&RawValue>::deserialize(deserializer)?;
     let value = raw.get().trim_matches('"');
     Decimal::from_str_exact(value).map_err(serde::de::Error::custom)
+}
+
+fn bar_volume<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Decimal>, D::Error> {
+    decimal(deserializer).map(Some)
 }
 
 fn price_decimal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
@@ -359,6 +366,35 @@ impl HistoricalOptionTrade {
 }
 
 stock_payload! {
+    IndexValue {
+        #[serde(rename = "v", deserialize_with = "price_decimal")]
+        value: Decimal,
+        #[serde(rename = "t")]
+        time: String,
+    }
+}
+
+impl IndexValue {
+    pub(crate) fn update(
+        &self,
+        id: InstrumentId,
+        received: Option<UnixNanos>,
+    ) -> anyhow::Result<IndexPriceUpdate> {
+        let event = self.event_time()?;
+        let price = Price::from_decimal_dp(
+            self.value,
+            self.value.scale().max(INDEX_PRICE_PRECISION) as u8,
+        )?;
+        Ok(IndexPriceUpdate::new(
+            id,
+            price,
+            event,
+            received.unwrap_or(event),
+        ))
+    }
+}
+
+stock_payload! {
     StockBar {
         #[serde(rename = "o", deserialize_with = "price_decimal")]
         open: Decimal,
@@ -368,8 +404,8 @@ stock_payload! {
         low: Decimal,
         #[serde(rename = "c", deserialize_with = "price_decimal")]
         close: Decimal,
-        #[serde(rename = "v", deserialize_with = "decimal")]
-        volume: Decimal,
+        #[serde(default, rename = "v", deserialize_with = "bar_volume")]
+        volume: Option<Decimal>,
         #[serde(rename = "t")]
         time: String,
     }
@@ -394,13 +430,19 @@ impl StockBar {
             Some(received) => received,
             None => historical_bar_close(ts_event, bar_type)?,
         };
+        let volume = if bar_type.spec().price_type == PriceType::Index {
+            Decimal::ZERO
+        } else {
+            self.volume.context("Missing Alpaca bar volume")?
+        };
+
         Bar::new_checked(
             bar_type,
             Price::from_decimal_dp(self.open, precision)?,
             Price::from_decimal_dp(self.high, precision)?,
             Price::from_decimal_dp(self.low, precision)?,
             Price::from_decimal_dp(self.close, precision)?,
-            Quantity::from_decimal(self.volume)?,
+            Quantity::from_decimal(volume)?,
             ts_event,
             ts_init,
         )
@@ -442,13 +484,11 @@ fn historical_bar_close(start: UnixNanos, bar_type: BarType) -> anyhow::Result<U
     }
 }
 
-pub(crate) fn timeframe(bar_type: BarType) -> anyhow::Result<String> {
+pub(crate) fn timeframe(bar_type: BarType, price: PriceType) -> anyhow::Result<String> {
     let spec = bar_type.spec();
     ensure!(
-        bar_type.is_standard()
-            && bar_type.is_externally_aggregated()
-            && spec.price_type == PriceType::Last,
-        "Alpaca only supplies standard external LAST bars: {bar_type}",
+        bar_type.is_standard() && bar_type.is_externally_aggregated() && spec.price_type == price,
+        "Alpaca only supplies standard external {price} bars: {bar_type}",
     );
     let step = spec.step.get();
     let unit = match spec.aggregation {
@@ -468,6 +508,7 @@ struct HistoricalPage<T> {
     quotes: Option<T>,
     trades: Option<T>,
     bars: Option<T>,
+    values: Option<T>,
     next_page_token: Option<String>,
 }
 
@@ -476,6 +517,7 @@ pub(crate) enum HistoryKind {
     Quotes,
     Trades,
     Bars,
+    Values,
 }
 
 impl HistoryKind {
@@ -484,6 +526,7 @@ impl HistoryKind {
             Self::Quotes => "quotes",
             Self::Trades => "trades",
             Self::Bars => "bars",
+            Self::Values => "values",
         }
     }
 
@@ -492,6 +535,7 @@ impl HistoryKind {
             Self::Quotes => page.quotes,
             Self::Trades => page.trades,
             Self::Bars => page.bars,
+            Self::Values => page.values,
         };
         (rows, page.next_page_token)
     }
@@ -539,14 +583,15 @@ pub(crate) async fn historical<W: DeserializeOwned, T>(
     .await
 }
 
-pub(crate) async fn option_history<W: DeserializeOwned, T>(
+pub(crate) async fn symbol_history<W: DeserializeOwned, T>(
     http: &AlpacaHttpClient,
+    resource: &str,
     id: InstrumentId,
     kind: HistoryKind,
     spec: &HistoryRequest,
     parse: impl Fn(W) -> anyhow::Result<Option<T>>,
 ) -> anyhow::Result<Vec<T>> {
-    let path = format!("/v1beta1/options/{}", kind.path());
+    let path = format!("/v1beta1/{resource}/{}", kind.path());
     let symbol = id.symbol.as_str();
     history_pages(
         http,
@@ -827,6 +872,9 @@ mod tests {
     #[case("SPY.ALPACA-1-SECOND-LAST-EXTERNAL", None)]
     fn validates_equity_bar_timeframes(#[case] bar_type: &str, #[case] expected: Option<&str>) {
         let bar_type = BarType::from(bar_type);
-        assert_eq!(timeframe(bar_type).ok().as_deref(), expected);
+        assert_eq!(
+            timeframe(bar_type, PriceType::Last).ok().as_deref(),
+            expected
+        );
     }
 }

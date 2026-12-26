@@ -13,13 +13,13 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Equity definitions from the Alpaca Trading API.
+//! Alpaca equity and index definitions.
 
 use anyhow::{Context, ensure};
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     identifiers::{InstrumentId, Symbol},
-    instruments::{Equity, Instrument, InstrumentAny},
+    instruments::{Equity, IndexInstrument, Instrument, InstrumentAny},
     types::{Currency, Price, Quantity},
 };
 use serde::Deserialize;
@@ -74,6 +74,25 @@ impl AlpacaAsset {
             .build()?;
         Ok(instrument.into())
     }
+}
+
+pub(crate) fn index_instrument(
+    id: InstrumentId,
+    ts_init: UnixNanos,
+) -> anyhow::Result<InstrumentAny> {
+    // Indices are quoted in points, USD identifies the reference market
+    Ok(IndexInstrument::builder()
+        .instrument_id(id)
+        .raw_symbol(id.symbol)
+        .currency(Currency::USD())
+        .price_precision(2)
+        .price_increment(Price::from("0.01"))
+        .size_precision(0)
+        .size_increment(Quantity::from(1))
+        .ts_event(ts_init)
+        .ts_init(ts_init)
+        .build()?
+        .into())
 }
 
 pub(crate) fn instrument_id(symbol: &str) -> anyhow::Result<InstrumentId> {

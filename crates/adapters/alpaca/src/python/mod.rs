@@ -152,6 +152,79 @@ fn py_request_option_chain_snapshot<'py>(
     })
 }
 
+/// Fetches the latest eligible trades on the configured primary stock feed.
+#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.alpaca")]
+#[pyfunction(name = "request_latest_stock_trades")]
+#[gen_stub(override_return_type(type_repr = "typing.Awaitable[dict[str, model.TradeTick]]", imports = ("typing",)))]
+fn py_request_latest_stock_trades<'py>(
+    py: Python<'py>,
+    config: AlpacaDataClientConfig,
+    symbols: Vec<String>,
+) -> PyResult<Bound<'py, PyAny>> {
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::request_latest_stock_trades(&config, &symbols)
+            .await
+            .map_err(|e| to_pyruntime_err(format!("{e:#}")))
+    })
+}
+
+/// Fetches the latest index values keyed by ticker.
+#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.alpaca")]
+#[pyfunction(name = "request_latest_index_values")]
+#[gen_stub(override_return_type(type_repr = "typing.Awaitable[dict[str, model.IndexPriceUpdate]]", imports = ("typing",)))]
+fn py_request_latest_index_values<'py>(
+    py: Python<'py>,
+    config: AlpacaDataClientConfig,
+    symbols: Vec<String>,
+) -> PyResult<Bound<'py, PyAny>> {
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::request_latest_index_values(&config, &symbols)
+            .await
+            .map_err(|e| to_pyruntime_err(format!("{e:#}")))
+    })
+}
+
+/// Fetches the latest available one-minute INDEX bars keyed by ticker.
+#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.alpaca")]
+#[pyfunction(name = "request_latest_index_bars")]
+#[gen_stub(override_return_type(type_repr = "typing.Awaitable[dict[str, model.Bar]]", imports = ("typing",)))]
+fn py_request_latest_index_bars<'py>(
+    py: Python<'py>,
+    config: AlpacaDataClientConfig,
+    symbols: Vec<String>,
+) -> PyResult<Bound<'py, PyAny>> {
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::request_latest_index_bars(&config, &symbols)
+            .await
+            .map_err(|e| to_pyruntime_err(format!("{e:#}")))
+    })
+}
+
+/// Fetches an index history over an inclusive RFC 3339 interval in ascending order.
+#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.adapters.alpaca")]
+#[pyfunction(name = "request_index_values", signature = (config, symbol, start, end, limit=None))]
+#[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[model.IndexPriceUpdate]]", imports = ("typing",)))]
+fn py_request_index_values<'py>(
+    py: Python<'py>,
+    config: AlpacaDataClientConfig,
+    symbol: String,
+    start: &str,
+    end: &str,
+    limit: Option<usize>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let start = start.parse().map_err(to_pyvalue_err)?;
+    let end = end.parse().map_err(to_pyvalue_err)?;
+    let limit = limit
+        .map(std::num::NonZeroUsize::try_from)
+        .transpose()
+        .map_err(to_pyvalue_err)?;
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::request_index_values(&config, &symbol, start, end, limit)
+            .await
+            .map_err(|e| to_pyruntime_err(format!("{e:#}")))
+    })
+}
+
 /// Exposed through `nautilus_trader.adapters.alpaca`.
 ///
 /// # Errors
@@ -166,6 +239,10 @@ pub fn alpaca(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         ALPACA_CLIENT_ID = *ALPACA_CLIENT_ID,
         ALPACA_VENUE = *ALPACA_VENUE,
     );
+    m.add_function(wrap_pyfunction!(py_request_index_values, m)?)?;
+    m.add_function(wrap_pyfunction!(py_request_latest_index_bars, m)?)?;
+    m.add_function(wrap_pyfunction!(py_request_latest_index_values, m)?)?;
+    m.add_function(wrap_pyfunction!(py_request_latest_stock_trades, m)?)?;
     m.add_function(wrap_pyfunction!(py_request_option_catalog, m)?)?;
     m.add_function(wrap_pyfunction!(py_request_option_snapshots, m)?)?;
     m.add_function(wrap_pyfunction!(py_request_option_chain_snapshot, m)?)?;

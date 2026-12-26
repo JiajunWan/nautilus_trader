@@ -345,13 +345,28 @@ impl AlpacaExecutionClient {
         Ok(())
     }
 
+    fn validate_order_instrument(&self, id: InstrumentId) -> anyhow::Result<()> {
+        ensure!(
+            !matches!(
+                self.core.cache().instrument(&id),
+                Some(InstrumentAny::IndexInstrument(_))
+            ),
+            "Alpaca index {id} is reference data only",
+        );
+        Ok(())
+    }
+
     fn submit(
         &self,
         orders: &[OrderAny],
         body: Value,
         group: Option<OrderGroup<'_>>,
     ) -> anyhow::Result<()> {
-        if let Err(error) = self.ensure_trading_ready() {
+        // All orders in a validated order group share the same instrument.
+        if let Err(error) = self
+            .validate_order_instrument(orders[0].instrument_id())
+            .and_then(|()| self.ensure_trading_ready())
+        {
             for order in orders {
                 self.emitter.emit_order_denied(order, &error.to_string());
             }
@@ -2088,6 +2103,11 @@ mod tests {
             .borrow_mut()
             .add_instrument(instrument.into())
             .unwrap();
+        let index = InstrumentId::from("SPX.ALPACA");
+        cache
+            .borrow_mut()
+            .add_instrument(crate::provider::index_instrument(index, 0.into()).unwrap())
+            .unwrap();
         let config = AlpacaExecutionClientConfig::builder()
             .api_key("fixture-key".into())
             .api_secret("fixture-secret".into())
@@ -2103,6 +2123,8 @@ mod tests {
             cache,
         );
         let client = AlpacaExecutionClient::new(core, &config).unwrap();
+        client.validate_order_instrument(id).unwrap();
+        assert!(client.validate_order_instrument(index).is_err());
         let limit = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(id)
             .side(OrderSide::Buy)

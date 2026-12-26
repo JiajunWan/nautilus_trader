@@ -29,7 +29,7 @@ use crate::{
     execution::fees::AlpacaFeeSyncSettings,
 };
 
-/// Configuration for Alpaca stock and options market data and instrument discovery.
+/// Configuration for Alpaca stock, option and index market data and instrument discovery.
 #[derive(Clone, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
@@ -52,22 +52,6 @@ pub struct AlpacaDataClientConfig {
     pub market_data_api_key: Option<SecretString>,
     /// Market data secret override.
     pub market_data_api_secret: Option<SecretString>,
-    /// Stock symbols to load at startup. An empty list loads all active equities.
-    #[builder(default)]
-    pub load_symbols: Vec<String>,
-    /// Exact option contract symbols to load at startup.
-    #[builder(default)]
-    pub load_option_symbols: Vec<String>,
-    /// Minutes between instrument definition refreshes. Zero disables periodic polling.
-    #[builder(default = 60)]
-    pub update_instruments_interval_mins: u64,
-    /// Primary stock market data feed.
-    #[builder(default)]
-    pub stock_feed: AlpacaStockFeed,
-    /// Optional overnight market data feed.
-    pub overnight_feed: Option<AlpacaOvernightFeed>,
-    /// Optional options market data feed.
-    pub option_feed: Option<AlpacaOptionFeed>,
     /// Public market data REST base URL override.
     pub base_url_http: Option<String>,
     /// Trading REST base URL override for instrument discovery.
@@ -79,20 +63,30 @@ pub struct AlpacaDataClientConfig {
     /// HTTP request timeout in seconds.
     #[builder(default = 10)]
     pub http_timeout_secs: u64,
+    /// Primary stock market data feed.
+    #[builder(default)]
+    pub stock_feed: AlpacaStockFeed,
+    /// Optional overnight market data feed.
+    pub overnight_feed: Option<AlpacaOvernightFeed>,
+    /// Optional options market data feed.
+    pub option_feed: Option<AlpacaOptionFeed>,
+    /// Stock symbols to preload. None loads all active equities, an empty list loads none.
+    pub load_symbols: Option<Vec<String>>,
+    /// Exact option contract symbols to load at startup.
+    #[builder(default)]
+    pub load_option_symbols: Vec<String>,
+    /// Index tickers managed by this client. An empty list disables the index stream.
+    #[builder(default)]
+    pub index_symbols: Vec<String>,
+    /// Minutes between instrument definition refreshes. Zero disables periodic polling.
+    #[builder(default = 60)]
+    pub update_instruments_interval_mins: u64,
 }
 
 impl fmt::Debug for AlpacaDataClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct(stringify!(AlpacaDataClientConfig))
             .field("environment", &self.environment)
-            .field("stock_feed", &self.stock_feed)
-            .field("overnight_feed", &self.overnight_feed)
-            .field("option_feed", &self.option_feed)
-            .field(
-                "update_instruments_interval_mins",
-                &self.update_instruments_interval_mins,
-            )
-            .field("http_timeout_secs", &self.http_timeout_secs)
             .field("base_url_http", &redact_option(self.base_url_http.as_ref()))
             .field(
                 "base_url_http_trading",
@@ -103,6 +97,14 @@ impl fmt::Debug for AlpacaDataClientConfig {
                 &redact_option(self.base_url_ws_public.as_ref()),
             )
             .field("proxy_url", &redact_option(self.proxy_url.as_ref()))
+            .field("http_timeout_secs", &self.http_timeout_secs)
+            .field("stock_feed", &self.stock_feed)
+            .field("overnight_feed", &self.overnight_feed)
+            .field("option_feed", &self.option_feed)
+            .field(
+                "update_instruments_interval_mins",
+                &self.update_instruments_interval_mins,
+            )
             .finish_non_exhaustive()
     }
 }

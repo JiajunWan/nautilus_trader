@@ -46,8 +46,8 @@ use crate::{
         with_broker_code,
     },
     market_data::{
-        STOCK_PRICE_PRECISION, StockBar, StockFeedRoute, StockQuote, StockStatus, StockTrade,
-        quote_has_two_sides,
+        INDEX_PRICE_PRECISION, IndexValue, STOCK_PRICE_PRECISION, StockBar, StockFeedRoute,
+        StockQuote, StockStatus, StockTrade, quote_has_two_sides,
     },
     provider::instrument_id,
 };
@@ -58,6 +58,7 @@ pub(crate) enum StockChannel {
     Trades,
     Bars,
     Statuses,
+    Values,
 }
 
 const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -73,6 +74,8 @@ pub(crate) struct StockSubscriptions {
     bars: BTreeSet<Symbol>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     statuses: BTreeSet<Symbol>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    values: BTreeSet<Symbol>,
 }
 
 impl StockSubscriptions {
@@ -87,6 +90,7 @@ impl StockSubscriptions {
             StockChannel::Trades => &mut self.trades,
             StockChannel::Bars => &mut self.bars,
             StockChannel::Statuses => &mut self.statuses,
+            StockChannel::Values => &mut self.values,
         };
         let mut changed = false;
         for symbol in symbols {
@@ -101,7 +105,7 @@ impl StockSubscriptions {
 
     fn for_feed(&self, feed: &str) -> Self {
         // Only the primary equity connection subscribes to CTA/UTP status.
-        if matches!(feed, "sip" | "iex") {
+        if matches!(feed, "sip" | "iex" | "indices") {
             self.clone()
         } else {
             Self {
@@ -113,20 +117,27 @@ impl StockSubscriptions {
         }
     }
 
-    fn sets(&self) -> [&BTreeSet<Symbol>; 4] {
-        [&self.quotes, &self.trades, &self.bars, &self.statuses]
+    fn sets(&self) -> [&BTreeSet<Symbol>; 5] {
+        [
+            &self.quotes,
+            &self.trades,
+            &self.bars,
+            &self.statuses,
+            &self.values,
+        ]
     }
 
     pub(crate) fn symbols(&self) -> impl Iterator<Item = &Symbol> {
         self.sets().into_iter().flatten()
     }
 
-    fn sets_mut(&mut self) -> [&mut BTreeSet<Symbol>; 4] {
+    fn sets_mut(&mut self) -> [&mut BTreeSet<Symbol>; 5] {
         [
             &mut self.quotes,
             &mut self.trades,
             &mut self.bars,
             &mut self.statuses,
+            &mut self.values,
         ]
     }
 
@@ -289,7 +300,7 @@ struct Authentication<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum WireFormat {
+pub(crate) enum WireFormat {
     Json,
     MsgPack,
 }
@@ -328,35 +339,7 @@ pub(crate) struct StockStream {
 }
 
 impl StockStream {
-    pub(crate) async fn connect(
-        sockets: &SocketControlFactory,
-        url: String,
-        feed: &'static str,
-        credential: AlpacaCredentials,
-        proxy_url: Option<&str>,
-    ) -> anyhow::Result<Self> {
-        Self::connect_with_format(sockets, url, feed, credential, proxy_url, WireFormat::Json).await
-    }
-
-    pub(crate) async fn connect_options(
-        sockets: &SocketControlFactory,
-        url: String,
-        feed: &'static str,
-        credential: AlpacaCredentials,
-        proxy_url: Option<&str>,
-    ) -> anyhow::Result<Self> {
-        Self::connect_with_format(
-            sockets,
-            url,
-            feed,
-            credential,
-            proxy_url,
-            WireFormat::MsgPack,
-        )
-        .await
-    }
-
-    async fn connect_with_format(
+    pub(crate) async fn connect_with_format(
         sockets: &SocketControlFactory,
         url: String,
         feed: &'static str,
@@ -596,6 +579,7 @@ fn dispatch(
                 "t" => StockChannel::Trades,
                 "b" => StockChannel::Bars,
                 "s" => StockChannel::Statuses,
+                "v" if route == StockFeedRoute::Indices => StockChannel::Values,
                 "subscription" => {
                     response = Some(SubscriptionResponse::Confirmed(serde_json::from_str(raw)?));
                     continue;
@@ -629,12 +613,21 @@ fn dispatch(
                 };
                 Data::InstrumentStatus(status)
             }
+            StockChannel::Values => {
+                let (id, row) = IndexValue::from_stream(raw, known_id)?;
+                Data::IndexPrice(row.update(id, ts_init)?)
+            }
             StockChannel::Bars => {
                 let (id, bar) = StockBar::from_stream(raw, known_id)?;
-                Data::Bar(bar.bar(live_bar_type(id), STOCK_PRICE_PRECISION, ts_init)?)
+                let (bar_type, precision) = if route == StockFeedRoute::Indices {
+                    (index_bar_type(id), INDEX_PRICE_PRECISION)
+                } else {
+                    (live_bar_type(id), STOCK_PRICE_PRECISION)
+                };
+                Data::Bar(bar.bar(bar_type, precision, ts_init)?)
             }
         };
-        if route != StockFeedRoute::All {
+        if matches!(route, StockFeedRoute::Sip | StockFeedRoute::Overnight) {
             let event_time = match &data {
                 Data::Quote(quote) => Some(quote.ts_event),
                 Data::Trade(trade) => Some(trade.ts_event),
@@ -683,6 +676,15 @@ fn publish_market_data(sender: &EventSender<DataEvent>, data: Data) -> anyhow::R
     sender
         .send(DataEvent::Data(data))
         .context("Sending Alpaca market data")
+}
+
+pub(crate) fn index_bar_type(id: InstrumentId) -> BarType {
+    use nautilus_model::{data::BarSpecification, enums::PriceType};
+    let spec = BarSpecification {
+        price_type: PriceType::Index,
+        ..BAR_SPEC_1_MINUTE_LAST
+    };
+    BarType::new(id, spec, AggregationSource::External)
 }
 
 pub(crate) fn live_bar_type(id: InstrumentId) -> BarType {

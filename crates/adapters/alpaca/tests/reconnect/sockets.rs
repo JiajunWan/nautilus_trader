@@ -117,6 +117,85 @@ async fn accept_market(listener: &TcpListener, path: &str) -> WebSocketStream<Tc
 }
 
 #[tokio::test]
+async fn index_aggregation_subscribes_to_native_values() {
+    timeout(Duration::from_secs(15), async {
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = AlpacaDataClientConfig::builder()
+            .index_symbols(vec!["SPX".into()])
+            .api_key("test".into())
+            .api_secret("test".into())
+            .base_url_http_trading(format!("http://{}", http.local_addr().unwrap()))
+            .base_url_ws_public(format!("ws://{}", ws.local_addr().unwrap()))
+            .build();
+
+        let app = Router::new().route("/v2/assets", get(async || Json(json!([]))));
+        let server = tokio::spawn(axum::serve(http, app).into_future());
+
+        let mut node = LiveNodeBuilder::from_config(LiveNodeConfig {
+            delay_post_stop: Duration::ZERO,
+            ..Default::default()
+        })
+        .unwrap()
+        .with_reconciliation(false)
+        .add_data_client(None, Box::new(AlpacaDataClientFactory), Box::new(config))
+        .unwrap()
+        .build()
+        .unwrap();
+        let broker = async {
+            let sip = accept_market(&ws, "/v2/sip").await;
+            let index = accept_market(&ws, "/v1beta1/indices").await;
+            (sip, index)
+        };
+        let (started, (_sip, mut socket)) = tokio::join!(node.start(), broker);
+        started.unwrap();
+
+        let id = InstrumentId::from("SPX.ALPACA");
+        let target = BarType::from("SPX.ALPACA-5-MINUTE-INDEX-INTERNAL");
+        let command = SubscribeCommand::Bars(SubscribeBars::new(
+            target,
+            None,
+            Some(*ALPACA_VENUE),
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        ));
+        let engine = &node.kernel().data_engine;
+        engine
+            .borrow_mut()
+            .execute_subscribe(command.clone())
+            .unwrap();
+        assert_eq!(engine.borrow().subscribed_index_prices(), [id]);
+        let frame = socket.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.into_data()).unwrap(),
+            json!({"action":"subscribe","values":["SPX"]})
+        );
+        socket
+            .send(Message::text(
+                r#"[{"T":"subscription","values":["SPX"],"bars":[]}]"#,
+            ))
+            .await
+            .unwrap();
+        engine
+            .borrow_mut()
+            .execute_unsubscribe(&command.into_unsubscribe(UUID4::new(), 0.into(), None))
+            .unwrap();
+        assert!(engine.borrow().subscribed_index_prices().is_empty());
+        let frame = socket.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.into_data()).unwrap(),
+            json!({"action":"unsubscribe","values":["SPX"]})
+        );
+        node.stop().await.unwrap();
+        server.abort();
+    })
+    .await
+    .expect("Index aggregation timed out");
+}
+
+#[tokio::test]
 async fn internal_bars_keep_their_external_source_across_reconnect() {
     timeout(Duration::from_secs(15), async {
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();

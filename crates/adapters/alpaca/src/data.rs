@@ -31,17 +31,18 @@ use definitions::{DefinitionRefresh, DefinitionStore, RefreshScope};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
 use nautilus_common::{
-    clients::{DataClient, execute_bar_subscriptions},
+    clients::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions},
     live::{runner::get_data_event_sender, sender::EventSender},
     messages::{
         DataEvent,
         data::{
             BarsResponse, DataRequestFailed, DataResponse, InstrumentResponse, InstrumentsResponse,
             QuotesResponse, RequestBars, RequestInstrument, RequestInstruments, RequestQuotes,
-            RequestTrades, SubscribeBars, SubscribeInstrument, SubscribeInstrumentStatus,
-            SubscribeInstruments, SubscribeQuotes, SubscribeTrades, TradesResponse,
-            UnsubscribeBars, UnsubscribeInstrument, UnsubscribeInstrumentStatus,
-            UnsubscribeInstruments, UnsubscribeQuotes, UnsubscribeTrades,
+            RequestTrades, SubscribeBars, SubscribeIndexPrices, SubscribeInstrument,
+            SubscribeInstrumentStatus, SubscribeInstruments, SubscribeQuotes, SubscribeTrades,
+            TradesResponse, UnsubscribeBars, UnsubscribeIndexPrices, UnsubscribeInstrument,
+            UnsubscribeInstrumentStatus, UnsubscribeInstruments, UnsubscribeQuotes,
+            UnsubscribeTrades,
         },
     },
 };
@@ -52,7 +53,9 @@ use nautilus_core::{
 use nautilus_live::{SocketControlFactory, task::TaskGroup};
 use nautilus_model::{
     data::{BarType, TradeTick},
+    enums::PriceType,
     identifiers::{ClientId, InstrumentId, Venue},
+    instruments::Instrument,
 };
 use serde::de::DeserializeOwned;
 use tokio::sync::{Notify, watch};
@@ -66,14 +69,17 @@ use crate::{
     config::AlpacaDataClientConfig,
     http::AlpacaHttpClient,
     market_data::{
-        HistoricalOptionTrade, HistoryKind, HistoryRequest, OPTION_PRICE_PRECISION,
-        STOCK_PRICE_PRECISION, StockBar, StockQuote, StockTrade, historical, historical_bar_open,
-        merge_history, option_history, quote_has_two_sides, timeframe,
+        HistoricalOptionTrade, HistoryKind, HistoryRequest, INDEX_PRICE_PRECISION,
+        OPTION_PRICE_PRECISION, STOCK_PRICE_PRECISION, StockBar, StockQuote, StockTrade,
+        historical, historical_bar_open, merge_history, quote_has_two_sides, symbol_history,
+        timeframe,
     },
-    market_stream::{StockChannel, StockStream, StockSubscriptions, live_bar_type},
+    market_stream::{
+        StockChannel, StockStream, StockSubscriptions, WireFormat, index_bar_type, live_bar_type,
+    },
     option_provider::{is_option_symbol, load_option_chain},
     option_spread,
-    provider::{load_equities, load_instrument},
+    provider::{index_instrument, load_equities, load_instrument},
 };
 
 const MAX_HISTORY_REQUESTS: usize = 4;
@@ -94,6 +100,7 @@ pub struct AlpacaDataClient {
     sessions: Vec<Arc<Session>>,
     subscriptions: watch::Sender<StockSubscriptions>,
     option_subscriptions: watch::Sender<StockSubscriptions>,
+    index_subscriptions: watch::Sender<StockSubscriptions>,
 }
 
 impl AlpacaDataClient {
@@ -120,6 +127,7 @@ impl AlpacaDataClient {
             sessions: Vec::new(),
             subscriptions: watch::channel(StockSubscriptions::default()).0,
             option_subscriptions: watch::channel(StockSubscriptions::default()).0,
+            index_subscriptions: watch::channel(StockSubscriptions::default()).0,
         })
     }
 
@@ -131,6 +139,25 @@ impl AlpacaDataClient {
         Ok(())
     }
 
+    fn change_index_prices(&self, ids: &[InstrumentId], subscribe: bool) -> anyhow::Result<()> {
+        self.check_subscription_state(subscribe)?;
+        let mut symbols = Vec::with_capacity(ids.len());
+
+        let result = execute_instrument_subscriptions(ids, |id| {
+            ensure!(
+                self.configured.indices.contains(&id),
+                "Configure {} in index_symbols to receive Alpaca index prices",
+                id.symbol,
+            );
+            symbols.push(id.symbol);
+            Ok(())
+        });
+
+        self.index_subscriptions
+            .send_if_modified(|s| s.change(StockChannel::Values, symbols, subscribe));
+        result
+    }
+
     fn change_bar_subscriptions(
         &self,
         bar_types: &[BarType],
@@ -138,27 +165,56 @@ impl AlpacaDataClient {
     ) -> anyhow::Result<()> {
         self.check_subscription_state(subscribe)?;
         let mut symbols = Vec::with_capacity(bar_types.len());
+        let mut indices = Vec::new();
+
         let result = execute_bar_subscriptions(bar_types, |bar_type| {
             let id = bar_type.instrument_id();
-            let expected = live_bar_type(id);
+            let index = self.configured.indices.contains(&id);
+            let expected = if index {
+                index_bar_type(id)
+            } else {
+                live_bar_type(id)
+            };
             ensure!(
                 bar_type == expected,
                 "Alpaca live bars require {expected}, received {bar_type}"
             );
+            if index {
+                indices.push(id.symbol);
+                return Ok(());
+            }
+
             validate_instruments(&[id])?;
             ensure!(
                 !option_spread::is_spread(id) && !is_option_symbol(id.symbol.as_str()),
-                "Alpaca live bars are only available for equities: {id}",
+                "Alpaca live bars require an equity or configured index: {id}",
             );
             symbols.push(id.symbol);
             Ok(())
         });
 
-        // Publish the accepted subset in one update even when other members failed
-        self.subscriptions.send_if_modified(|subscriptions| {
-            subscriptions.change(StockChannel::Bars, symbols, subscribe)
-        });
+        // Publish accepted members once per feed even when other members failed
+        for (sender, symbols) in [
+            (&self.subscriptions, symbols),
+            (&self.index_subscriptions, indices),
+        ] {
+            if !symbols.is_empty() {
+                sender.send_if_modified(|s| s.change(StockChannel::Bars, symbols, subscribe));
+            }
+        }
+
         result
+    }
+
+    fn validate_non_indices(&self, ids: &[InstrumentId]) -> anyhow::Result<()> {
+        for id in ids {
+            ensure!(
+                !self.configured.indices.contains(id),
+                "Use index prices or INDEX bars for {id}"
+            );
+        }
+
+        Ok(())
     }
 
     fn change_subscription(
@@ -168,6 +224,7 @@ impl AlpacaDataClient {
         subscribe: bool,
     ) -> anyhow::Result<()> {
         validate_instruments(ids)?;
+        self.validate_non_indices(ids)?;
         ensure!(
             !ids.iter().copied().any(option_spread::is_spread),
             "Alpaca spread quotes must be constructed from the leg quotes",
@@ -349,6 +406,8 @@ impl DataClient for AlpacaDataClient {
             .send_replace(StockSubscriptions::default());
         self.option_subscriptions
             .send_replace(StockSubscriptions::default());
+        self.index_subscriptions
+            .send_replace(StockSubscriptions::default());
         Ok(())
     }
 
@@ -395,70 +454,76 @@ impl DataClient for AlpacaDataClient {
             .as_ref()
             .map(SecretString::expose_secret);
         let feed = self.config.stock_feed;
-        let main = StockStream::connect(
-            &self.socket_factory,
-            format!("{ws_origin}{}", feed.ws_path()),
+        let mut feeds = vec![(
             feed.as_str(),
-            market_credentials.clone(),
-            proxy_url,
-        )
-        .await
-        .inspect_err(|error| log::error!("Connecting Alpaca primary stock data: {error:#}"))?;
-        let overnight = if let Some(feed) = self.config.overnight_feed {
-            match StockStream::connect(
-                &self.socket_factory,
-                format!("{ws_origin}{}", feed.ws_path()),
-                feed.as_str(),
-                market_credentials.clone(),
-                proxy_url,
-            )
-            .await
-            {
-                Ok(stream) => Some(stream),
-                Err(error) => {
-                    log::error!("Connecting Alpaca overnight data: {error:#}");
-                    main.session.disconnect().await;
-                    return Err(error);
-                }
-            }
-        } else {
-            None
-        };
+            feed.ws_path(),
+            WireFormat::Json,
+            &self.subscriptions,
+        )];
 
-        let options = if let Some(feed) = self.config.option_feed {
-            match StockStream::connect_options(
-                &self.socket_factory,
-                format!("{ws_origin}{}", feed.ws_path()),
+        if let Some(feed) = self.config.overnight_feed {
+            feeds.push((
                 feed.as_str(),
-                market_credentials,
+                feed.ws_path(),
+                WireFormat::Json,
+                &self.subscriptions,
+            ));
+        }
+
+        if let Some(feed) = self.config.option_feed {
+            feeds.push((
+                feed.as_str(),
+                feed.ws_path(),
+                WireFormat::MsgPack,
+                &self.option_subscriptions,
+            ));
+        }
+
+        if !self.configured.indices.is_empty() {
+            feeds.push((
+                "indices",
+                "/v1beta1/indices",
+                WireFormat::Json,
+                &self.index_subscriptions,
+            ));
+        }
+
+        let mut streams: Vec<(StockStream, _)> = Vec::new();
+
+        for (name, path, format, subscriptions) in feeds {
+            let url = format!("{ws_origin}{path}");
+            let credential = market_credentials.clone();
+
+            let connected = StockStream::connect_with_format(
+                &self.socket_factory,
+                url,
+                name,
+                credential,
                 proxy_url,
+                format,
             )
-            .await
-            {
-                Ok(stream) => Some(stream),
-                Err(error) => {
-                    main.session.disconnect().await;
-                    if let Some(overnight) = &overnight {
-                        overnight.session.disconnect().await;
+            .await;
+
+            match connected {
+                Ok(stream) => streams.push((stream, subscriptions.subscribe())),
+                Err(e) => {
+                    for (stream, _) in streams {
+                        stream.session.disconnect().await;
                     }
-                    return Err(error.context("Connecting Alpaca option data"));
+
+                    return Err(e);
                 }
             }
-        } else {
-            None
-        };
+        }
 
-        let sip_with_overnight = feed == AlpacaStockFeed::Sip && overnight.is_some();
+        let sip_with_overnight =
+            feed == AlpacaStockFeed::Sip && self.config.overnight_feed.is_some();
         let reconnect = Arc::new(Notify::new());
-        for (stream, subscriptions) in [
-            (Some(main), &self.subscriptions),
-            (overnight, &self.subscriptions),
-            (options, &self.option_subscriptions),
-        ] {
-            let Some(stream) = stream else { continue };
+
+        for (stream, subscriptions) in streams {
             self.sessions.push(stream.session.clone());
             self.tasks.spawn(stream.run(
-                subscriptions.subscribe(),
+                subscriptions,
                 self.sender.clone(),
                 self.tasks.cancellation_token(),
                 reconnect.clone(),
@@ -499,6 +564,7 @@ impl DataClient for AlpacaDataClient {
         drop(book);
         self.deliver_subscription(RefreshScope {
             all_equities: true,
+            indices: self.configured.indices.clone(),
             ..RefreshScope::default()
         })
     }
@@ -510,11 +576,15 @@ impl DataClient for AlpacaDataClient {
         let mut book = self.definitions.lock().unwrap();
         for id in cmd.instrument_ids {
             if book.subscriptions.ids.insert(id) && !book.deliver_current(id, &self.sender)? {
-                scope.ids.insert(id);
+                if self.configured.indices.contains(&id) {
+                    scope.indices.insert(id);
+                } else {
+                    scope.ids.insert(id);
+                }
             }
         }
         drop(book);
-        if !scope.ids.is_empty() {
+        if !scope.ids.is_empty() || !scope.indices.is_empty() {
             self.deliver_subscription(scope)?;
         }
         Ok(())
@@ -548,6 +618,14 @@ impl DataClient for AlpacaDataClient {
         self.change_subscription(StockChannel::Trades, &cmd.instrument_ids, true)
     }
 
+    fn subscribe_index_prices(&mut self, cmd: SubscribeIndexPrices) -> anyhow::Result<()> {
+        self.change_index_prices(&cmd.instrument_ids, true)
+    }
+
+    fn unsubscribe_index_prices(&mut self, cmd: &UnsubscribeIndexPrices) -> anyhow::Result<()> {
+        self.change_index_prices(&cmd.instrument_ids, false)
+    }
+
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         self.change_bar_subscriptions(&cmd.bar_types, true)
     }
@@ -574,6 +652,7 @@ impl DataClient for AlpacaDataClient {
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
         let client_id = request.client_id.unwrap_or(self.client_id);
         let http = self.trading.clone();
+        let indices = self.configured.indices.clone();
         self.spawn_request(request.request_id, async move {
             let clock = get_atomic_clock_realtime();
             let ts_init = clock.get_time_ns();
@@ -602,7 +681,16 @@ impl DataClient for AlpacaDataClient {
                     )
                     .await?
                 }
-                _ => load_equities(&http, ts_init).await?,
+                _ => {
+                    let mut rows = load_equities(&http, ts_init).await?;
+                    rows.retain(|row| !indices.contains(&row.id()));
+
+                    for id in indices {
+                        rows.push(index_instrument(id, ts_init)?);
+                    }
+
+                    rows
+                }
             };
             Ok(DataResponse::Instruments(InstrumentsResponse::new(
                 request.request_id,
@@ -620,11 +708,17 @@ impl DataClient for AlpacaDataClient {
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
         let id = request.single_instrument_id()?;
         validate_instruments(&[id])?;
+        let index = self.configured.indices.contains(&id);
         let client_id = request.client_id.unwrap_or(self.client_id);
         let http = self.trading.clone();
         self.spawn_request(request.request_id, async move {
             let ts_init = get_atomic_clock_realtime().get_time_ns();
-            let instrument = load_instrument(&http, id, ts_init).await?;
+            let instrument = if index {
+                index_instrument(id, ts_init)?
+            } else {
+                load_instrument(&http, id, ts_init).await?
+            };
+
             Ok(DataResponse::Instrument(Box::new(InstrumentResponse::new(
                 request.request_id,
                 client_id,
@@ -639,6 +733,7 @@ impl DataClient for AlpacaDataClient {
     }
 
     fn request_quotes(&self, request: RequestQuotes) -> anyhow::Result<()> {
+        self.validate_non_indices(&request.instrument_ids)?;
         validate_history_instruments(&request.instrument_ids)?;
         ensure!(
             !request
@@ -686,6 +781,7 @@ impl DataClient for AlpacaDataClient {
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
+        self.validate_non_indices(&request.instrument_ids)?;
         validate_history_instruments(&request.instrument_ids)?;
         validate_history_feed(&request.instrument_ids, request.params.as_ref())?;
         let spec = self.history(
@@ -717,7 +813,21 @@ impl DataClient for AlpacaDataClient {
         let id = bar_type.instrument_id();
         validate_history_instruments(&[id])?;
         validate_history_feed(&[id], request.params.as_ref())?;
-        let timeframe = timeframe(bar_type)?;
+        let index = self.configured.indices.contains(&id);
+
+        let timeframe = if index {
+            ensure!(
+                request
+                    .params
+                    .as_ref()
+                    .is_none_or(|p| !p.contains_key("feed")),
+                "Alpaca index bars do not support a feed override"
+            );
+            timeframe(bar_type, PriceType::Index)?
+        } else {
+            timeframe(bar_type, PriceType::Last)?
+        };
+
         let start = datetime_to_unix_nanos(request.start);
         let end = datetime_to_unix_nanos(request.end);
         // Include the first bar's open and keep the full last aggregation period
@@ -735,7 +845,9 @@ impl DataClient for AlpacaDataClient {
         let http = self.market.clone();
         self.spawn_request(request.request_id, async move {
             let option = is_option_symbol(id.symbol.as_str());
-            let precision = if option {
+            let precision = if index {
+                INDEX_PRICE_PRECISION
+            } else if option {
                 OPTION_PRICE_PRECISION
             } else {
                 STOCK_PRICE_PRECISION
@@ -746,8 +858,9 @@ impl DataClient for AlpacaDataClient {
                     && end.is_none_or(|ts| bar.ts_init <= ts);
                 Ok(in_window.then_some(bar))
             };
-            let runs = if option {
-                vec![option_history(&http, id, HistoryKind::Bars, &spec, parse).await?]
+            let runs = if option || index {
+                let resource = if index { "indices" } else { "options" };
+                vec![symbol_history(&http, resource, id, HistoryKind::Bars, &spec, parse).await?]
             } else {
                 stock_history(
                     &http,
@@ -882,8 +995,9 @@ async fn trade_history(
                     .await
                 }
                 Source::Option(id) => {
-                    option_history(
+                    symbol_history(
                         http,
+                        "options",
                         id,
                         HistoryKind::Trades,
                         spec,

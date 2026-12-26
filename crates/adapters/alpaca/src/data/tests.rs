@@ -676,7 +676,7 @@ async fn reconnects_share_one_refresh_worker_and_rescan_all_equities() {
 #[tokio::test]
 async fn option_chain_query_and_subscription_lifetimes_have_distinct_scopes() {
     let (mut cfg, mut requests, mut events) = fixture().await;
-    cfg.load_symbols = vec!["SPY".into()];
+    cfg.load_symbols = Some(vec!["SPY".into()]);
     let mut client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
     let refresh = client.refresh();
     let market = [
@@ -814,7 +814,7 @@ async fn definition_refresh_completes_as_quota_replenishes() {
 #[tokio::test]
 async fn failed_lookup_preserves_its_definition_and_other_ids_can_advance() {
     let (mut cfg, mut requests, mut events) = fixture().await;
-    cfg.load_symbols = vec!["SPY".into(), "QQQ".into()];
+    cfg.load_symbols = Some(vec!["SPY".into(), "QQQ".into()]);
     let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
     let refresh = client.refresh();
     for success in [true, false] {
@@ -859,7 +859,7 @@ async fn failed_lookup_preserves_its_definition_and_other_ids_can_advance() {
 async fn reset_cancels_an_in_flight_periodic_refresh() {
     let (mut config, mut requests, mut events) = fixture().await;
     assert_eq!(config.update_instruments_interval_mins, 60);
-    config.load_symbols = vec!["SPY".into()];
+    config.load_symbols = Some(vec!["SPY".into()]);
     let mut client = AlpacaDataClient::new("ALPACA".into(), &config).unwrap();
     let market = [
         client.subscriptions.subscribe(),
@@ -1275,5 +1275,26 @@ async fn retrieves_option_bars_and_rejects_historical_option_quotes_and_feed_ove
         "2026-11-25T15:01:00Z"
             .parse::<nautilus_core::UnixNanos>()
             .unwrap()
+    );
+}
+
+mod indices;
+
+#[rstest]
+#[case(json!({}), true, &[])]
+#[case(json!({"load_symbols":null}), true, &[])]
+#[case(json!({"load_symbols":[]}), false, &[])]
+#[case(json!({"load_symbols":["SPY"]}), false, &["SPY.ALPACA"])]
+fn equity_preload_scope(
+    #[case] config: Value,
+    #[case] all_equities: bool,
+    #[case] expected: &[&str],
+) {
+    let config: AlpacaDataClientConfig = serde_json::from_value(config).unwrap();
+    let scope = RefreshScope::configured(&config).unwrap();
+    assert_eq!(scope.all_equities, all_equities);
+    assert_eq!(
+        scope.ids,
+        expected.iter().map(|id| InstrumentId::from(*id)).collect()
     );
 }
