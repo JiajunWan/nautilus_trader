@@ -17,10 +17,8 @@
 //!
 //! <https://developers.binance.com/en/docs/products/derivatives-trading-portfolio-margin/user-data-streams>
 
-use std::borrow::Cow;
-
 use rust_decimal::Decimal;
-use serde::{Deserialize, Deserializer, de};
+use serde::Deserialize;
 use ustr::Ustr;
 
 use crate::{
@@ -31,6 +29,9 @@ use crate::{
     },
     futures::websocket::streams::messages::{
         AccountUpdateReason, BinanceExecutionType, LeverageConfig,
+    },
+    papi::serialization::{
+        deserialize_child_order_id, deserialize_exact_decimal, deserialize_optional_exact_decimal,
     },
     spot::{enums::BinanceSpotOrderType, websocket::trading::user_data::BinanceSpotExecutionType},
 };
@@ -1107,43 +1108,6 @@ pub struct BinancePapiAlgoOrderData {
         deserialize_with = "deserialize_optional_exact_decimal"
     )]
     pub activation_price: Option<Decimal>,
-}
-
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct DecimalToken<'a>(#[serde(borrow)] Cow<'a, str>);
-
-fn deserialize_exact_decimal<'de, D>(deserializer: D) -> Result<Decimal, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let DecimalToken(value) = DecimalToken::deserialize(deserializer)?;
-    Decimal::from_str_exact(&value).map_err(de::Error::custom)
-}
-
-fn deserialize_optional_exact_decimal<'de, D>(deserializer: D) -> Result<Option<Decimal>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<DecimalToken<'_>>::deserialize(deserializer)?;
-    value
-        .filter(|value| !value.0.is_empty())
-        .map(|value| Decimal::from_str_exact(&value.0).map_err(de::Error::custom))
-        .transpose()
-}
-
-fn deserialize_child_order_id<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer)?
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            value
-                .parse()
-                .map_err(|_| de::Error::custom("Invalid PAPI child order ID"))
-        })
-        .transpose()
 }
 
 #[cfg(test)]

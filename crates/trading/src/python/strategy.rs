@@ -80,7 +80,9 @@ use nautilus_model::{
         Bar, BarType, CustomData, DataType, FundingRateUpdate, IndexPriceUpdate, InstrumentStatus,
         MarkPriceUpdate, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         close::InstrumentClose,
-        option_chain::{OptionChainSlice, OptionGreeks},
+        option_chain::{
+            OptionChainLegSource, OptionChainReference, OptionChainSlice, OptionGreeks,
+        },
     },
     enums::{BookType, OmsType, OrderSide, PositionSide, TimeInForce},
     events::{
@@ -1754,6 +1756,28 @@ impl PyStrategy {
             .map_err(to_pyruntime_err)
     }
 
+    /// Modifies an order.
+    ///
+    /// For algorithm orders, the native strategy uses the cached execution client when
+    /// `client_id` is omitted. After dispatch, modifications go through risk even if the
+    /// execution client has yet to acknowledge the order.
+    ///
+    /// A supplied `quantity`, `price`, or `trigger_price` counts as an update if it differs from
+    /// the order's current value. A supplied quantity also counts while the order is pending
+    /// update, even when it is unchanged.
+    ///
+    /// The strategy checks for an update before the closed and pending-cancel checks. For a
+    /// closed or pending-cancel order, an otherwise valid modification logs a warning and
+    /// returns successfully without sending a command.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - The strategy is not registered or the order is absent from the cache.
+    /// - The order type does not support a supplied limit or trigger price.
+    /// - No supplied value counts as an update.
+    /// - Order modification fails.
     #[pyo3(name = "modify_order")]
     #[pyo3(signature = (client_order_id, quantity=None, price=None, trigger_price=None, client_id=None, params=None))]
     fn py_modify_order(
@@ -2819,7 +2843,11 @@ impl PyStrategy {
     }
 
     #[pyo3(name = "subscribe_option_chain")]
-    #[pyo3(signature = (series_id, strike_range, snapshot_interval_ms=None, client_id=None, params=None))]
+    #[pyo3(signature = (series_id, strike_range, snapshot_interval_ms=None, client_id=None, *, leg_source=None, atm_reference=None, params=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the actor subscription API"
+    )]
     fn py_subscribe_option_chain(
         &mut self,
         py: Python<'_>,
@@ -2827,6 +2855,8 @@ impl PyStrategy {
         strike_range: PyStrikeRange,
         snapshot_interval_ms: Option<u64>,
         client_id: Option<ClientId>,
+        leg_source: Option<OptionChainLegSource>,
+        atm_reference: Option<OptionChainReference>,
         params: Option<Py<PyDict>>,
     ) -> PyResult<()> {
         self.ensure_registered()?;
@@ -2840,6 +2870,8 @@ impl PyStrategy {
             strike_range.inner,
             snapshot_interval_ms,
             client_id,
+            leg_source.unwrap_or_default(),
+            atm_reference,
             params_map,
         )
         .map_err(to_pyvalue_err)?;

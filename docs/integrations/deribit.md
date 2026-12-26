@@ -82,10 +82,16 @@ All instrument IDs should include the `.DERIBIT` suffix when referencing them
 
 ### Quantity units
 
-Nautilus quantities map to Deribit's `amount` field, not the optional `contracts` field. Deribit reports
-perpetual and inverse futures amounts in USD units, and reports options and linear futures amounts in the
-underlying base currency. The Deribit `contract_size` field converts between `amount` and contract count. The
-adapter does not apply it again as the Nautilus multiplier.
+Nautilus quantities map directly to Deribit's `amount` field. Inverse futures, including perpetuals
+and futures spreads, use USD. Spot, linear derivatives, options, and option spreads use the base
+currency. For inverse USD amounts, the adapter sends the same quantity with either value of
+`quote_quantity`. Deribit's `contract_size` converts between `amount` and the optional `contracts` field.
+The Nautilus multiplier is one.
+
+For derivatives, `is_inverse` is true when `instrument_type` is `reversed` and false when the field
+is `linear`, `null`, or omitted. A single-instrument lookup fails on any other string, including an
+empty string. Bulk lookups log a warning and skip that definition while returning the other valid
+instruments.
 
 ### Perpetual futures
 
@@ -157,7 +163,7 @@ The adapter rejects these features locally for routed pairs:
 - Order types other than `MARKET`, `LIMIT`, and `STOP_LIMIT`.
 - Time in force other than `GTC`, `IOC`, and `FOK`.
 - Stop-limit triggers other than `LAST_PRICE` or `DEFAULT`.
-- Reduce-only, iceberg, and contingent orders, including brackets.
+- Reduce-only and contingent orders, including brackets.
 - Public trade and bar history requests and subscriptions.
 
 Post-only remains supported with `reject_post_only=true`. Order book data remains supported.
@@ -180,9 +186,8 @@ Examples:
 InstrumentId.from_str("BTC-FS-25DEC26_PERP.DERIBIT")
 ```
 
-The adapter models future combos as `CryptoFuturesSpread`, priced in USD as the spread
-between legs, with crypto settlement currency and `is_inverse` set per the upstream
-`instrument_type`.
+The adapter models future combos as `CryptoFuturesSpread`. It prices the spread between legs in USD
+and uses a crypto settlement currency.
 
 ### Option combos
 
@@ -627,17 +632,20 @@ self.subscribe_data(
 
 An order's instrument must be loaded by the execution client.
 The adapter validates order parameters and queues `OrderSubmitted` before sending an order.
-For an unsupported order type, the adapter queues `OrderDenied` with `UNSUPPORTED_ORDER_TYPE`
-and returns `Ok(())` without sending the order. If any other validation fails or the adapter
-cannot queue an event, it returns an error without sending the order. The execution engine
-handles that error as `OrderDenied`.
+For the following cases, the adapter queues `OrderDenied` and returns `Ok(())` without sending the order.
+
+- `UNSUPPORTED_ORDER_TYPE` for an unsupported order type.
+- `UNSUPPORTED_QUOTE_QUANTITY` for a quote quantity in unsupported units.
+- `VALIDATION_FAILED: Deribit does not support display_qty` for an explicit display quantity.
+
+For other validation or event-queue failures, the adapter returns an error without sending the order.
+The execution engine handles that error as `OrderDenied`.
 
 For order lists, the adapter skips closed members. It validates the remaining members and queues
 all `OrderSubmitted` events before sending any member. A validation or queuing failure prevents
-all venue requests for that list. If the first validation failure is an unsupported order type,
-the adapter queues `OrderDenied` for each remaining member and returns `Ok(())` once all denials
-are queued. The offending member receives `UNSUPPORTED_ORDER_TYPE` and the other members receive
-`ORDER_LIST_DENIED`.
+all venue requests for that list. If the first failure matches one of the cases above, the adapter
+queues `OrderDenied` for each remaining member and returns `Ok(())` once all denials are queued.
+The offending member receives the specific reason and the other members receive `ORDER_LIST_DENIED`.
 
 Below are the order types, execution instructions, and time-in-force options supported on Deribit.
 Option combos accept only `LIMIT` orders. Routed spot pairs have the additional restrictions listed
@@ -659,10 +667,12 @@ under [Spot](#spot).
 
 ### Execution instructions
 
-| Instruction   | Supported | Notes                                                                            |
-| ------------- | --------- | -------------------------------------------------------------------------------- |
-| `post_only`   | ✓         | Order will be rejected if it would take liquidity. Uses `reject_post_only=true`. |
-| `reduce_only` | ✓         | Order can only reduce an existing position.                                      |
+| Instruction      | Supported | Notes                                                                                   |
+| ---------------- | --------- | --------------------------------------------------------------------------------------- |
+| `post_only`      | ✓         | Order will be rejected if it would take liquidity. Uses `reject_post_only=true`.        |
+| `reduce_only`    | ✓         | Order can only reduce an existing position.                                             |
+| `quote_quantity` | ✓         | USD-quoted inverse perpetuals, inverse dated futures, and inverse futures spreads only. |
+| `display_qty`    | -         | *Not currently implemented*. The adapter denies iceberg and other display instructions. |
 
 ### Time in force
 
@@ -976,6 +986,17 @@ This session-based approach allows:
 - Isolated failure domains (data auth failure does not affect execution).
 - Clear audit trail in Deribit's session logs.
 
+### Connection readiness
+
+`is_connected()` requires an active WebSocket. When credentials are configured, the data client also
+requires successful authentication on that socket. The execution client requires authentication and
+confirmation of the order, trade, and portfolio subscriptions. If re-authentication fails, public
+feeds can resume while the credentialed client remains unready.
+
+A repeated `connect()` uses the existing session. After any required account or instrument bootstrap,
+it waits up to 10 seconds for WebSocket readiness. It returns an error if the transport closes,
+re-authentication exhausts its retries, or the wait times out.
+
 ### Best practices
 
 The adapter follows Deribit's
@@ -1138,22 +1159,26 @@ are logged and the WebSocket subscribe is skipped.
 `Sockudo` when the `transport-sockudo` Cargo feature is enabled, as in published Python wheels. A Rust build
 without that feature defaults to `Tungstenite`.
 
-Set the same `load_ids` on the data and execution clients. A non-empty set is the only reconciliation
-scope: records for other instruments are omitted, including instruments `product_types` already loaded.
-With `load_ids` unset or empty, an unresolved open order or non-flat position fails the report request.
-An unresolved closed order or fill inside the request window fails a direct report request. A bounded
-mass-status query keeps the other reports and marks that history incomplete. An unbounded query does not.
-See [Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety). Also set
-`reconciliation_instrument_ids` to the same set, or a continuous position check can treat an omitted
-position as flat.
+Set the same `load_ids` on the data and execution clients. A non-empty set limits reconciliation to
+those instruments, including when `product_types` loads other instruments. With `load_ids` unset or
+empty, every instrument is in scope. Set `reconciliation_instrument_ids` to the same set, or a
+continuous position check can treat an omitted position as flat.
+
+Report requests fail when the adapter cannot resolve the instrument for an in-scope order that may
+be active or an in-scope non-flat position. Bulk order reads also fail when the adapter cannot parse
+an in-scope order from an open orders endpoint or an in-scope history order that may be active.
+
+For in-scope orders and fills inside the request window, direct bulk reads fail when a closed order
+or fill has no cached instrument or the adapter cannot parse a closed history order. Bounded mass
+status keeps the other reports and marks history incomplete in those cases. Unbounded mass status
+logs missing historical instruments and fails on closed history parse errors.
+See [Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety).
 
 The execution client waits up to 10 seconds after emitting the initial account snapshot for the
-account to appear in the engine cache. Connect fails if the account is still missing. If the private
-WebSocket reconnects, a repeated connect waits for the replacement session to authenticate and
-confirm its order, trade, and portfolio subscriptions.
+account to appear in the engine cache. Connect fails if the account is still missing.
 
-Once the replacement private WebSocket connects, the execution client can defer reduce-only orders
-until that connection authenticates. It rejects an unsent order if the connection drops or
+After the private WebSocket reconnects, the execution client can defer reduce-only orders
+until the replacement socket authenticates. It rejects an unsent order if the connection drops or
 re-authentication fails after its retries or times out.
 During [live node shutdown](../concepts/live.md#submission-recovery-at-shutdown), `delay_post_stop`
 limits when the client can dispatch deferred orders. The client rejects orders still waiting at
@@ -1166,9 +1191,10 @@ not fetch missing definitions.
 
 After a stop or reset, the next connect refetches `load_ids` omitted from the `product_types` queries,
 even if they are cached. A new connection after stop also reloads the instruments needed by current
-account activity. Reset clears the adapter's HTTP and WebSocket instrument caches only when
-disconnected. A connected client keeps its definitions to decode order and fill updates and
-republishes retained account definitions missing from the engine cache on the next connect.
+account activity. Reset clears the adapter's HTTP and WebSocket instrument caches when the client
+has no established session. A client that retains its session keeps its definitions to decode
+order and fill updates. It republishes retained account definitions missing from the engine cache
+on the next connect.
 
 ### Production configuration
 

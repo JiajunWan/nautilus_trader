@@ -302,13 +302,6 @@ impl DeribitExecutionClient {
             return Ok(false);
         }
 
-        if !self.ws_client.is_active() {
-            self.ws_client
-                .await_transport_active()
-                .await
-                .context("WebSocket failed to become active")?;
-        }
-
         let account_missing = self.core.cache().account(&self.core.account_id).is_none();
         if account_missing {
             self.initialize_account().await?;
@@ -326,7 +319,7 @@ impl DeribitExecutionClient {
             self.load_account_instruments(false).await;
         }
 
-        self.ws_client.await_private_session().await?;
+        self.ws_client.await_session_ready().await?;
 
         Ok(true)
     }
@@ -908,7 +901,7 @@ impl DeribitExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for DeribitExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.session_established()
+        self.core.session_established() && self.ws_client.is_session_ready()
     }
 
     fn client_id(&self) -> ClientId {
@@ -1102,11 +1095,10 @@ impl ExecutionClient for DeribitExecutionClient {
             }
 
             log::debug!("Subscribed to user order, trade, and portfolio updates");
-            self.ws_client.await_private_session().await?;
-
             // Spawn stream handler to dispatch WebSocket messages to the execution engine
             let stream = self.ws_client.stream()?;
             self.spawn_stream_handler(stream)?;
+            self.ws_client.await_session_ready().await?;
             self.start_delivery_timer()?;
 
             Ok::<(), anyhow::Error>(())
@@ -1290,6 +1282,7 @@ impl ExecutionClient for DeribitExecutionClient {
             self.http_client.request_order_status_reports_in_scope(
                 self.core.account_id,
                 None,
+                None,
                 start,
                 None,
                 false,
@@ -1312,6 +1305,13 @@ impl ExecutionClient for DeribitExecutionClient {
         let historical_incomplete = order_read.historical_incomplete()
             || fill_read.historical_incomplete()
             || position_read.historical_incomplete();
+
+        if start.is_none()
+            && let Some(e) = order_read.historical_parse_error
+        {
+            return Err(e);
+        }
+
         let order_reports = order_read.reports;
         let fill_reports = fill_read.reports;
         let mut position_reports = position_read.reports;
@@ -1989,20 +1989,24 @@ async fn collect_order_status_report(
 
         parse_user_order_msg(&order, &instrument, account_id, ts_init)?
     } else if let Some(client_order_id) = &cmd.client_order_id {
-        let reports = http_client
+        let read = http_client
             .request_order_status_reports_in_scope(
                 account_id,
                 cmd.instrument_id,
+                Some(*client_order_id),
                 None,
                 None,
                 false, // Search all orders, not just open
                 scope,
             )
-            .await?
-            .reports;
+            .await?;
+
+        if let Some(e) = read.historical_parse_error {
+            return Err(e);
+        }
 
         // Bulk reports can omit orders outside the cached products or venue history window
-        reports
+        read.reports
             .into_iter()
             .find(|report| report.client_order_id == Some(*client_order_id))
             .context("order lookup by client order ID was inconclusive")?
@@ -2040,6 +2044,7 @@ async fn collect_order_status_reports(
         .request_order_status_reports_in_scope(
             account_id,
             cmd.instrument_id,
+            None,
             cmd.start,
             cmd.end,
             cmd.open_only,

@@ -605,7 +605,7 @@ Local reconciliation timeouts do not cancel queued commands; see
 
 OKX is consolidating USD and USDC spot books. This is a breaking venue change. Affected
 `Crypto-USD` instruments are replaced by `Crypto-USDC` instruments. See the
-[OKX changelog](https://www.okx.com/docs-v5/log_en/#upcoming-changes-okx-to-migrate-usd-spot-trading-pairs).
+[OKX changelog](https://www.okx.com/docs-v5/log_en/#2026-09-30-usd-spot-trading-pair-migration).
 
 | Event                  | Time                            |
 | ---------------------- | ------------------------------- |
@@ -711,7 +711,7 @@ OKX `sprd-orders` WebSocket updates do not include fee fields. The adapter fails
 update, so it emits neither a fill event nor an order-state update. Startup reconciliation recovers the order
 from REST. Set `open_check_interval_secs` to poll open orders continuously. Historical and reconciliation fill
 reports from the REST
-[`sprd/trades` endpoint](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-trades) include OKX fee
+[`sprd/trades` endpoint](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-trades-last-7-days) include OKX fee
 data.
 
 Supported spread order instructions:
@@ -1273,7 +1273,7 @@ untracked at dispatch time, this path does not emit strategy-owned order events 
 Upstream references:
 
 - [Order channel and `category` field](https://www.okx.com/docs-v5/en/#order-book-trading-trade-ws-order-channel)
-- [Liquidation warning channel](https://www.okx.com/docs-v5/en/#trading-account-websocket-liquidation-warning-channel)
+- [Liquidation warning channel](https://www.okx.com/docs-v5/en/#trading-account-websocket-position-risk-warning)
 - [Auto-Deleveraging mechanism](https://www.okx.com/help/okx-contract-auto-deleveraging-adl)
 - [Liquidation mechanism](https://www.okx.com/help/introduction-to-liquidation)
 
@@ -1312,8 +1312,8 @@ Conditional/algo orders (`STOP_MARKET`, `STOP_LIMIT`, `MARKET_IF_TOUCHED`,
 
 ### Pricing modes
 
-Options orders can be priced in three mutually exclusive ways. Pass the pricing mode via
-order `params`:
+Options orders can be priced in three mutually exclusive ways. For USD or IV pricing, pass the
+price in `strategy.submit_order(..., params=...)`:
 
 | Mode  | Parameter | Description                                      |
 | ----- | --------- | ------------------------------------------------ |
@@ -1321,24 +1321,34 @@ order `params`:
 | USD   | `px_usd`  | Price in USD terms.                              |
 | IV    | `px_vol`  | Price in implied volatility (1.0 = 100%).        |
 
-```python
-# Price in USD
-order = strategy.order_factory.limit(
-    instrument_id=InstrumentId.from_str("BTC-USD-261225-50000-C.OKX"),
-    order_side=OrderSide.BUY,
-    quantity=Quantity.from_int(1),
-    price=Price.from_str("0"),  # Placeholder; px_usd takes precedence
-    params={"px_usd": "100.5"},
-)
+Use a strategy configured for [OKX client order IDs](#client-order-id-requirements) and a loaded
+`option`. Set `quantity` to a valid contract `Quantity` and `reference_price` to a positive `Price`
+in the contract's currency with at most `option.price_precision` decimal places. Nautilus uses this
+price for risk checks, so choose a value that reflects the intended option premium. The adapter
+sends only the selected price field to OKX. Set the value in `params` to your intended limit before submitting.
 
-# Price in implied volatility
+To submit an order priced in USD:
+
+```python
 order = strategy.order_factory.limit(
-    instrument_id=InstrumentId.from_str("BTC-USD-261225-50000-C.OKX"),
+    instrument_id=option.id,
     order_side=OrderSide.BUY,
-    quantity=Quantity.from_int(1),
-    price=Price.from_str("0"),  # Placeholder; px_vol takes precedence
-    params={"px_vol": "0.55"},
+    quantity=quantity,
+    price=reference_price,
 )
+strategy.submit_order(order, params={"px_usd": "100.5"})
+```
+
+To submit an order priced in implied volatility:
+
+```python
+order = strategy.order_factory.limit(
+    instrument_id=option.id,
+    order_side=OrderSide.BUY,
+    quantity=quantity,
+    price=reference_price,
+)
+strategy.submit_order(order, params={"px_vol": "0.55"})
 ```
 
 When modifying an order, the same `px_usd` or `px_vol` params can be passed to the modify
@@ -1465,21 +1475,23 @@ prices from YES-side prices when a strategy needs both outcomes.
 
 ### Event contract trading
 
-Pass the OKX event outcome through order `params` when submitting event contract orders:
+Use a strategy configured for [OKX client order IDs](#client-order-id-requirements) and a loaded
+`event_contract`. Choose a quantity and limit price that meet its size limits, lot size, and tick
+size. This example passes `outcome` in `strategy.submit_order(..., params=...)` to submit a limit buy
+for the YES outcome:
 
 ```python
 order = strategy.order_factory.limit(
-    instrument_id=InstrumentId.from_str("BTC-ABOVE-DAILY-261224-1600-65000.OKX"),
+    instrument_id=event_contract.id,
     order_side=OrderSide.BUY,
     quantity=Quantity.from_int(1),
-    price=Price.from_str("0.42"),
-    params={"outcome": "yes"},
+    price=Price.from_str("0.420"),
 )
-strategy.submit_order(order)
+strategy.submit_order(order, params={"outcome": "yes"})
 ```
 
-OKX requires `outcome` for `EVENTS` orders, which the adapter validates before
-sending. OKX ignores the obsolete `speedBump` request parameter, so the adapter
+OKX requires `outcome` to be `"yes"` or `"no"` for `EVENTS` orders. The adapter checks that it is
+present before sending. OKX ignores the obsolete `speedBump` request parameter, so the adapter
 omits it. Remove `speed_bump` from existing client calls and order `params`.
 
 Settlement fills arrive with OKX order category `delivery`. The adapter parses this
@@ -1748,7 +1760,7 @@ Order operation buckets mirror OKX's published limits where available.
 | `algo-cancel`  | 1               | OKX 20 orders / 2 seconds, rounded down for full batches.  |
 
 :::info
-See the [OKX rate limit documentation](https://www.okx.com/docs-v5/en/#rest-api-rate-limit).
+See the [OKX rate limit documentation](https://www.okx.com/docs-v5/en/#overview-rate-limits).
 :::
 
 ## Reconciliation
@@ -1829,6 +1841,12 @@ marking reports incomplete does not restore that recovery coverage.
 OKX defines `50004` and `51149` as [unknown request outcomes](https://my.okx.com/docs-v5/en/#error-code).
 The adapter leaves these submissions unresolved. The OKX client does not enable submission retention itself;
 the default `RetainUnresolved` execution policy preserves them when reconciliation checks exhaust.
+
+An invalid or mismatched algo placement acknowledgment also leaves the submission unresolved.
+The adapter keeps the original order context so a matching private WebSocket update can resolve it.
+For a non-chase child order with uncertain ownership after an invalid acknowledgment, the adapter
+can look up the parent algo order. An inconclusive lookup leaves the child order for reconciliation
+and logs a warning.
 
 To resolve unacknowledged submissions locally after recovery exhaustion, select `ResolveLocally` when
 constructing the node:
