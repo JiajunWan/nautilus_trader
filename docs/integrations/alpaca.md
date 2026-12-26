@@ -1,12 +1,13 @@
 # Alpaca
 
 The Alpaca adapter connects NautilusTrader to the [Alpaca Trading and Market Data APIs](https://docs.alpaca.markets/us/)
-for US equities and options. Equity instrument IDs use the trading symbol and the `ALPACA` venue,
+for US equities, options and indices. Equity instrument IDs use the trading symbol and the `ALPACA` venue,
 for example `SPY.ALPACA`. Option IDs use the full OCC contract symbol with the same venue.
 
 | Product                                    | Market data                                                        | Order execution                                                                     |
 | ------------------------------------------ | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
 | [Equities](#market-data)                   | Live and historical quotes, trades, and bars.                      | [Whole shares](#orders), including eligible extended-hours orders.                  |
+| [Indices](#index-data)                    | Live and historical index values and bars.                         | Reference data only.                                                               |
 | [Options](#option-market-data)             | Live quotes and trades, historical trades and bars, and snapshots. | [Whole contracts](#single-leg-options) on supported equity, ETF, and index options. |
 | [Option spreads](#multi-leg-option-orders) | Quotes for individual legs only.                                   | One-lot DAY limit orders with two to four legs.                                     |
 
@@ -139,6 +140,7 @@ and the corresponding `endpoint` as filters.
 | Stocks        | `alpaca-sip-data-streams` or `alpaca-iex-data-streams`         |
 | Overnight     | `alpaca-boats-data-streams` or `alpaca-overnight-data-streams` |
 | Options       | `alpaca-opra-data-streams` or `alpaca-indicative-data-streams` |
+| Indices       | `alpaca-indices-data-streams`                                  |
 | Trade updates | `alpaca-user-streams`                                          |
 
 The transport handles recovery automatically. To request a manual reconnect
@@ -212,11 +214,47 @@ To query an individual historical source directly, set `params["feed"]` to
 
 [alpaca-overnight-launch]: https://docs.alpaca.markets/us/docs/nms-exchanges-235-overnight-dec-6-2026
 
+### Last trade
+
+Call `self.subscribe_trades(instrument_id)` for live trades. Read `trade.price` in `on_trade` or
+use `self.cache.price(instrument_id, PriceType.LAST)` for the most recent cached trade.
+For a one-off query, `await request_latest_stock_trades(config, ["SPY"])` returns
+a dictionary of trade ticks on the primary stock feed. Alpaca's
+[latest trades endpoint](https://docs.alpaca.markets/us/reference/stocklatesttrades-1)
+excludes some trade conditions, including odd lots, so its price can differ from the stream.
+The standalone queries below and the latest trades query leave the streaming cache unchanged.
+
+### Index data
+
+Set `index_symbols=["SPX", "VIX"]` on `AlpacaDataClientConfig` to load index
+definitions and enable the separate [index WebSocket](https://docs.alpaca.markets/us/docs/real-time-index-data).
+The list defines which indices the client manages for subscriptions and historical bars.
+Strategies subscribe to individual indices at runtime. The default empty list disables
+the index connection. Check index entitlements separately
+from SIP and OPRA before enabling it. Index authentication failure prevents the configured
+data client from starting. Use uppercase index tickers such as `SPX` even for weekly
+options with the `SPXW` root.
+
+Subscribe with `self.subscribe_index_prices(InstrumentId.from_str("SPX.ALPACA"))`.
+Read `index_price.value` in `on_index_price` or use `self.cache.price(instrument_id, PriceType.INDEX)`.
+Values are in index points. Index bars have zero volume. For native live minute bars use
+`SPX.ALPACA-1-MINUTE-INDEX-EXTERNAL`. For local aggregation from index values use
+`SPX.ALPACA-5-MINUTE-INDEX-INTERNAL`. Request historical external INDEX bars through
+`request_bars` without a stock feed override.
+
+Python also exposes standalone async queries from `nautilus_trader.adapters.alpaca`.
+These calls use the market data credentials and need no active streaming client.
+
+- `await request_latest_index_values(config, ["SPX", "VIX"])` returns index updates by ticker.
+- `await request_latest_index_bars(config, ["SPX"])` returns the latest minute bars by ticker.
+- `await request_index_values(config, "VIX", "2026-12-16T14:30:00Z", "2026-12-16T15:00:00Z")`
+  returns updates in ascending time order, optionally bounded by a positive `limit`.
+
 ### Timestamps and quote filtering
 
-External live bars use one-minute LAST aggregation. Historical bars retain the
+External live equity bars use one-minute LAST aggregation. Historical bars retain the
 Alpaca opening timestamp as `ts_event` and use the bar-window close for
-`ts_init`. Historical equity and option bar requests include both bounds on
+`ts_init`. Historical equity, index and option bar requests include both bounds on
 `ts_init`. The adapter starts one period earlier and counts only bars closing
 inside the requested window toward `limit`. Daily, weekly and monthly bars use
 the New York calendar. For example, a request for the 09:31 and 09:32 closes
@@ -266,10 +304,12 @@ market data connection reauthenticates, and every 60 minutes. Set
 `update_instruments_interval_mins` to change the interval. Zero disables
 the timer and leaves reconnect and explicit refreshes active.
 
-An empty `load_symbols` discovers all active US equities on each refresh.
-Otherwise the client fetches the configured stocks by ID, along with
-`load_option_symbols` and instruments with active definition, quote, trade
-or bar subscriptions. Removing the last subscription drops the ID from future
+Omit `load_symbols` or set it to `None` to discover all active US equities on each refresh.
+Set `load_symbols=["SPY"]` to preload specific stocks or `load_symbols=[]` to skip equity
+preloading. If you previously used `[]` for all equities, omit the field instead.
+These settings leave the stock WebSocket enabled. Refreshes also include
+`load_option_symbols` and instruments with active definition, quote, trade or bar
+subscriptions. Removing the last subscription drops the ID from future
 refreshes unless configuration still includes it. An execution-only node reads
 definitions for its positions and open orders when connecting. Each list can
 retry one transient read failure within its existing startup time budget. An
@@ -381,7 +421,7 @@ across all contract pages. If the calendar request fails or omits a required
 date, the instrument or chain request fails and can be retried. Directory
 queries only return expiry dates and do not fetch the calendar.
 
-SPX index spot data requires a separate provider. For direct OPRA chain snapshots of SPXO, use
+Use the [index feed](#index-data) for SPX spot values. For direct OPRA chain snapshots of SPXO, use
 `/v1beta1/options/snapshots/SPXO`.
 
 #### Streaming example

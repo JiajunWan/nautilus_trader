@@ -20,6 +20,10 @@ __all__ = [
     "AlpacaOptionSnapshot",
     "AlpacaOvernightFeed",
     "AlpacaStockFeed",
+    "request_index_values",
+    "request_latest_index_bars",
+    "request_latest_index_values",
+    "request_latest_stock_trades",
     "request_option_catalog",
     "request_option_chain_snapshot",
     "request_option_snapshots",
@@ -34,18 +38,6 @@ class AlpacaDataClientConfig:
     @property
     def environment(self) -> AlpacaEnvironment: ...
     @property
-    def stock_feed(self) -> AlpacaStockFeed: ...
-    @property
-    def overnight_feed(self) -> AlpacaOvernightFeed | None: ...
-    @property
-    def option_feed(self) -> AlpacaOptionFeed | None: ...
-    @property
-    def load_symbols(self) -> list[str]: ...
-    @property
-    def load_option_symbols(self) -> list[str]: ...
-    @property
-    def update_instruments_interval_mins(self) -> int: ...
-    @property
     def base_url_http(self) -> str | None: ...
     @property
     def base_url_http_trading(self) -> str | None: ...
@@ -53,6 +45,20 @@ class AlpacaDataClientConfig:
     def base_url_ws_public(self) -> str | None: ...
     @property
     def http_timeout_secs(self) -> int: ...
+    @property
+    def stock_feed(self) -> AlpacaStockFeed: ...
+    @property
+    def overnight_feed(self) -> AlpacaOvernightFeed | None: ...
+    @property
+    def option_feed(self) -> AlpacaOptionFeed | None: ...
+    @property
+    def load_symbols(self) -> list[str] | None: ...
+    @property
+    def load_option_symbols(self) -> list[str]: ...
+    @property
+    def index_symbols(self) -> list[str]: ...
+    @property
+    def update_instruments_interval_mins(self) -> int: ...
     def __new__(
         cls,
         *,
@@ -61,16 +67,17 @@ class AlpacaDataClientConfig:
         api_secret: str | None = None,
         market_data_api_key: str | None = None,
         market_data_api_secret: str | None = None,
-        stock_feed: AlpacaStockFeed | None = None,
-        overnight_feed: AlpacaOvernightFeed | None = None,
-        option_feed: AlpacaOptionFeed | None = None,
-        load_symbols: typing.Sequence[str] | None = None,
-        load_option_symbols: typing.Sequence[str] | None = None,
         base_url_http: str | None = None,
         base_url_http_trading: str | None = None,
         base_url_ws_public: str | None = None,
         proxy_url: str | None = None,
         http_timeout_secs: int | None = None,
+        stock_feed: AlpacaStockFeed | None = None,
+        overnight_feed: AlpacaOvernightFeed | None = None,
+        option_feed: AlpacaOptionFeed | None = None,
+        load_symbols: typing.Sequence[str] | None = None,
+        load_option_symbols: typing.Sequence[str] | None = None,
+        index_symbols: typing.Sequence[str] | None = None,
         update_instruments_interval_mins: int | None = None,
     ) -> AlpacaDataClientConfig: ...
 
@@ -147,6 +154,18 @@ class AlpacaStockFeed(enum.Enum):
     SIP = ...
     IEX = ...
 
+def request_index_values(
+    config: AlpacaDataClientConfig, symbol: str, start: str, end: str, limit: int | None = None
+) -> typing.Awaitable[list[model.IndexPriceUpdate]]: ...
+def request_latest_index_bars(
+    config: AlpacaDataClientConfig, symbols: typing.Sequence[str]
+) -> typing.Awaitable[dict[str, model.Bar]]: ...
+def request_latest_index_values(
+    config: AlpacaDataClientConfig, symbols: typing.Sequence[str]
+) -> typing.Awaitable[dict[str, model.IndexPriceUpdate]]: ...
+def request_latest_stock_trades(
+    config: AlpacaDataClientConfig, symbols: typing.Sequence[str]
+) -> typing.Awaitable[dict[str, model.TradeTick]]: ...
 def request_option_catalog(
     config: AlpacaDataClientConfig,
     underlying: str,

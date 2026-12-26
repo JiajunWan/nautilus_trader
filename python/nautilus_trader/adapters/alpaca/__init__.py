@@ -13,7 +13,7 @@
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
 """
-Integration adapter for Alpaca US equity and options APIs.
+Integration adapter for Alpaca US equity, option and index APIs.
 """
 
 from nautilus_trader._fixup import fixup_module_names
@@ -33,6 +33,10 @@ __all__ = [
     "AlpacaOptionSnapshot",
     "AlpacaOvernightFeed",
     "AlpacaStockFeed",
+    "request_index_values",
+    "request_latest_index_bars",
+    "request_latest_index_values",
+    "request_latest_stock_trades",
     "request_option_catalog",
     "request_option_chain_snapshot",
     "request_option_snapshots",
