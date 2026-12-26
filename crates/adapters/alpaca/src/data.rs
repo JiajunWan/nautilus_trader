@@ -31,7 +31,7 @@ use definitions::{DefinitionRefresh, DefinitionStore, RefreshScope};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
 use nautilus_common::{
-    clients::DataClient,
+    clients::{DataClient, execute_bar_subscriptions},
     live::{runner::get_data_event_sender, sender::EventSender},
     messages::{
         DataEvent,
@@ -51,7 +51,7 @@ use nautilus_core::{
 };
 use nautilus_live::{SocketControlFactory, task::TaskGroup};
 use nautilus_model::{
-    data::TradeTick,
+    data::{BarType, TradeTick},
     identifiers::{ClientId, InstrumentId, Venue},
 };
 use serde::de::DeserializeOwned;
@@ -70,7 +70,7 @@ use crate::{
         STOCK_PRICE_PRECISION, StockBar, StockQuote, StockTrade, historical, historical_bar_open,
         merge_history, option_history, quote_has_two_sides, timeframe,
     },
-    market_stream::{StockChannel, StockStream, StockSubscriptions, validate_live_bar},
+    market_stream::{StockChannel, StockStream, StockSubscriptions, live_bar_type},
     option_provider::{is_option_symbol, load_option_chain},
     option_spread,
     provider::{load_equities, load_instrument},
@@ -123,6 +123,44 @@ impl AlpacaDataClient {
         })
     }
 
+    fn check_subscription_state(&self, subscribe: bool) -> anyhow::Result<()> {
+        ensure!(
+            !subscribe || (self.tasks.is_open() && !self.sessions.is_empty()),
+            "Alpaca market data client has not connected",
+        );
+        Ok(())
+    }
+
+    fn change_bar_subscriptions(
+        &self,
+        bar_types: &[BarType],
+        subscribe: bool,
+    ) -> anyhow::Result<()> {
+        self.check_subscription_state(subscribe)?;
+        let mut symbols = Vec::with_capacity(bar_types.len());
+        let result = execute_bar_subscriptions(bar_types, |bar_type| {
+            let id = bar_type.instrument_id();
+            let expected = live_bar_type(id);
+            ensure!(
+                bar_type == expected,
+                "Alpaca live bars require {expected}, received {bar_type}"
+            );
+            validate_instruments(&[id])?;
+            ensure!(
+                !option_spread::is_spread(id) && !is_option_symbol(id.symbol.as_str()),
+                "Alpaca live bars are only available for equities: {id}",
+            );
+            symbols.push(id.symbol);
+            Ok(())
+        });
+
+        // Publish the accepted subset in one update even when other members failed
+        self.subscriptions.send_if_modified(|subscriptions| {
+            subscriptions.change(StockChannel::Bars, symbols, subscribe)
+        });
+        result
+    }
+
     fn change_subscription(
         &self,
         channel: StockChannel,
@@ -134,10 +172,7 @@ impl AlpacaDataClient {
             !ids.iter().copied().any(option_spread::is_spread),
             "Alpaca spread quotes must be constructed from the leg quotes",
         );
-        ensure!(
-            !subscribe || (self.tasks.is_open() && !self.sessions.is_empty()),
-            "Alpaca market data client has not connected",
-        );
+        self.check_subscription_state(subscribe)?;
         let (options, stocks): (Vec<_>, Vec<_>) = ids
             .iter()
             .map(|id| id.symbol)
@@ -514,12 +549,7 @@ impl DataClient for AlpacaDataClient {
     }
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
-        let mut ids = Vec::with_capacity(cmd.bar_types.len());
-        for bar_type in cmd.bar_types {
-            validate_live_bar(bar_type)?;
-            ids.push(bar_type.instrument_id());
-        }
-        self.change_subscription(StockChannel::Bars, &ids, true)
+        self.change_bar_subscriptions(&cmd.bar_types, true)
     }
 
     fn unsubscribe_instrument_status(
@@ -538,12 +568,7 @@ impl DataClient for AlpacaDataClient {
     }
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
-        let mut ids = Vec::with_capacity(cmd.bar_types.len());
-        for &bar_type in &cmd.bar_types {
-            validate_live_bar(bar_type)?;
-            ids.push(bar_type.instrument_id());
-        }
-        self.change_subscription(StockChannel::Bars, &ids, false)
+        self.change_bar_subscriptions(&cmd.bar_types, false)
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {

@@ -20,14 +20,14 @@ mod option_wire;
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_common::{live::sender::EventSender, messages::DataEvent};
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_live::SocketControlFactory;
 use nautilus_model::{
-    data::{BarSpecification, BarType, Data},
-    enums::{AggregationSource, BarAggregation, PriceType},
-    identifiers::Symbol,
+    data::{BarType, Data, bar::BAR_SPEC_1_MINUTE_LAST},
+    enums::AggregationSource,
+    identifiers::{InstrumentId, Symbol},
 };
 use nautilus_network::{RECONNECTED, error::SendError, websocket::WebSocketClient};
 use option_wire::OptionMessage;
@@ -631,12 +631,7 @@ fn dispatch(
             }
             StockChannel::Bars => {
                 let (id, bar) = StockBar::from_stream(raw, known_id)?;
-                let bar_type = BarType::new(
-                    id,
-                    BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
-                    AggregationSource::External,
-                );
-                Data::Bar(bar.bar(bar_type, STOCK_PRICE_PRECISION, ts_init)?)
+                Data::Bar(bar.bar(live_bar_type(id), STOCK_PRICE_PRECISION, ts_init)?)
             }
         };
         if route != StockFeedRoute::All {
@@ -690,16 +685,8 @@ fn publish_market_data(sender: &EventSender<DataEvent>, data: Data) -> anyhow::R
         .context("Sending Alpaca market data")
 }
 
-pub(crate) fn validate_live_bar(bar_type: BarType) -> anyhow::Result<()> {
-    let spec = bar_type.spec();
-    ensure!(
-        bar_type.is_externally_aggregated()
-            && spec.aggregation == BarAggregation::Minute
-            && spec.step.get() == 1
-            && spec.price_type == PriceType::Last,
-        "Alpaca live bars require 1-MINUTE-LAST-EXTERNAL: {bar_type}",
-    );
-    Ok(())
+pub(crate) fn live_bar_type(id: InstrumentId) -> BarType {
+    BarType::new(id, BAR_SPEC_1_MINUTE_LAST, AggregationSource::External)
 }
 
 #[cfg(test)]

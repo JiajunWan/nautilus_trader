@@ -445,8 +445,10 @@ fn historical_bar_close(start: UnixNanos, bar_type: BarType) -> anyhow::Result<U
 pub(crate) fn timeframe(bar_type: BarType) -> anyhow::Result<String> {
     let spec = bar_type.spec();
     ensure!(
-        bar_type.is_externally_aggregated() && spec.price_type == PriceType::Last,
-        "Alpaca only supplies external LAST bars: {bar_type}",
+        bar_type.is_standard()
+            && bar_type.is_externally_aggregated()
+            && spec.price_type == PriceType::Last,
+        "Alpaca only supplies standard external LAST bars: {bar_type}",
     );
     let step = spec.step.get();
     let unit = match spec.aggregation {
@@ -819,6 +821,9 @@ mod tests {
     #[case("SPY.ALPACA-1-MINUTE-LAST-EXTERNAL", Some("1Min"))]
     #[case("SPY.ALPACA-4-HOUR-LAST-EXTERNAL", Some("4Hour"))]
     #[case("SPY.ALPACA-1-MINUTE-LAST-INTERNAL", None)]
+    #[case("SPY.ALPACA-5-MINUTE-LAST-EXTERNAL@1-MINUTE-EXTERNAL", None)]
+    #[case("SPY.ALPACA-1-MINUTE-MARK-EXTERNAL", None)]
+    #[case("SPY.ALPACA-1-MINUTE-INDEX-EXTERNAL", None)]
     #[case("SPY.ALPACA-1-SECOND-LAST-EXTERNAL", None)]
     fn validates_equity_bar_timeframes(#[case] bar_type: &str, #[case] expected: Option<&str>) {
         let bar_type = BarType::from(bar_type);

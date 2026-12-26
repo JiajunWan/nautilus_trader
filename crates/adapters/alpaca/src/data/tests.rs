@@ -20,12 +20,13 @@ use axum::{
     routing::get,
 };
 use futures_util::SinkExt;
-use nautilus_common::live::runner::set_data_event_sender;
+use nautilus_common::{live::runner::set_data_event_sender, messages::data::SubscriptionError};
 use nautilus_core::datetime::iso8601_to_unix_nanos;
 use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
     data::Data,
     enums::MarketStatusAction,
+    identifiers::new_generic_spread_id,
     instruments::{Instrument, InstrumentAny},
 };
 use rstest::rstest;
@@ -330,6 +331,112 @@ async fn accept_stock_socket(listener: &TcpListener) -> WebSocketStream<TcpStrea
         .await
         .unwrap();
     socket
+}
+
+#[tokio::test]
+async fn live_bar_batches_keep_valid_members_and_only_release_matching_types() {
+    timeout(WAIT, async {
+        let (mut cfg, mut requests, mut events) = fixture().await;
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.base_url_ws_public = Some(format!("ws://{}", ws.local_addr().unwrap()));
+        let mut client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+
+        let broker = async {
+            let (_, reply) = requests.recv().await.unwrap();
+            reply.send((StatusCode::OK, Json(json!([])))).unwrap();
+            accept_stock_socket(&ws).await
+        };
+
+        let (connected, mut socket) = tokio::join!(client.connect(), broker);
+        connected.unwrap();
+
+        let spy = BarType::from("SPY.ALPACA-1-MINUTE-LAST-EXTERNAL");
+        let aapl = BarType::from("AAPL.ALPACA-1-MINUTE-LAST-EXTERNAL");
+        let unsupported = BarType::from("SPY.ALPACA-5-MINUTE-LAST-EXTERNAL");
+        let composite = BarType::from("AAPL.ALPACA-1-MINUTE-LAST-EXTERNAL@30-SECOND-EXTERNAL");
+        let option = InstrumentId::from("SPY270115C00650000.ALPACA");
+        let spread = new_generic_spread_id(&[
+            (option, 1),
+            (InstrumentId::from("SPY270115C00660000.ALPACA"), -1),
+        ])
+        .unwrap();
+        let types = [
+            spy,
+            unsupported,
+            live_bar_type(option),
+            live_bar_type(spread),
+            BarType::from("SPY.ALPACA-1-MINUTE-LAST-INTERNAL"),
+            BarType::from("SPY.ALPACA-1-MINUTE-BID-EXTERNAL"),
+            BarType::from("QQQ.XNAS-1-MINUTE-LAST-EXTERNAL"),
+            composite,
+            aapl,
+        ];
+        let e = client
+            .subscribe_bars(SubscribeBars::new(
+                types,
+                Some(client.client_id()),
+                None,
+                UUID4::new(),
+                0.into(),
+                None,
+                None,
+            ))
+            .unwrap_err()
+            .downcast::<SubscriptionError>()
+            .unwrap();
+        assert_eq!(e.bar_types_accepted, [spy, aapl]);
+        assert!(e.instrument_ids_accepted.is_empty());
+        assert!(e.source.to_string().contains(&unsupported.to_string()));
+        let frame = socket.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.into_data()).unwrap(),
+            json!({"action":"subscribe","bars":["AAPL","SPY"]})
+        );
+
+        let e = client
+            .unsubscribe_bars(&UnsubscribeBars::new(
+                [composite, spy],
+                None,
+                Some(*ALPACA),
+                UUID4::new(),
+                0.into(),
+                None,
+                None,
+            ))
+            .unwrap_err()
+            .downcast::<SubscriptionError>()
+            .unwrap();
+        assert_eq!(e.bar_types_accepted, [spy]);
+        assert!(e.source.to_string().contains(&composite.to_string()));
+
+        // The subscription acknowledgement arrives after the release
+        socket
+            .send(Message::text(
+                r#"[{"T":"subscription","bars":["AAPL","SPY"]}]"#,
+            ))
+            .await
+            .unwrap();
+        let frame = socket.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.into_data()).unwrap(),
+            json!({"action":"unsubscribe","bars":["SPY"]})
+        );
+        let rows: Vec<Value> =
+            serde_json::from_str(include_str!("../../test_data/stock_stream_mixed.json")).unwrap();
+        let row = rows.iter().find(|row| row["T"] == "b").unwrap();
+        for frame in [json!([{"T":"subscription","bars":["AAPL"]}]), json!([row])] {
+            socket.send(Message::text(frame.to_string())).await.unwrap();
+        }
+
+        let Some(DataEvent::Data(Data::Bar(bar))) = events.recv().await else {
+            panic!("Expected an AAPL bar");
+        };
+
+        assert_eq!(bar.bar_type, aapl);
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .expect("Alpaca bar subscription timed out");
 }
 
 #[tokio::test]

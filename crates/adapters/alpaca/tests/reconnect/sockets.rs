@@ -17,14 +17,24 @@ use nautilus_alpaca::{
     common::enums::{AlpacaOptionFeed, AlpacaOvernightFeed},
     config::AlpacaDataClientConfig,
     data::AlpacaDataClient,
+    factories::AlpacaDataClientFactory,
 };
 use nautilus_common::{
     clients::DataClient,
     live::runner::set_system_event_sender,
-    messages::{SystemEvent, execution::ModifyOrder, system::SocketState},
+    messages::{
+        SystemEvent,
+        data::{SubscribeBars, SubscribeCommand},
+        execution::ModifyOrder,
+        system::SocketState,
+    },
 };
-use nautilus_live::SocketReconnectRequestOutcome;
-use nautilus_model::{identifiers::VenueOrderId, orders::stubs::TestOrderEventStubs};
+use nautilus_live::{
+    SocketReconnectRequestOutcome, builder::LiveNodeBuilder, config::LiveNodeConfig,
+};
+use nautilus_model::{
+    data::BarType, identifiers::VenueOrderId, orders::stubs::TestOrderEventStubs,
+};
 use tokio::time::timeout;
 
 use super::*;
@@ -104,6 +114,98 @@ async fn accept_market(listener: &TcpListener, path: &str) -> WebSocketStream<Tc
     };
     socket.send(response).await.unwrap();
     socket
+}
+
+#[tokio::test]
+async fn internal_bars_keep_their_external_source_across_reconnect() {
+    timeout(Duration::from_secs(15), async {
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = AlpacaDataClientConfig::builder()
+            .api_key("test".into())
+            .api_secret("test".into())
+            .base_url_http_trading(format!("http://{}", http.local_addr().unwrap()))
+            .base_url_ws_public(format!("ws://{}", ws.local_addr().unwrap()))
+            .build();
+
+        let assets = json!([{
+            "symbol": "AAPL", "class": "us_equity", "exchange": "NASDAQ",
+            "status": "active", "tradable": true, "fractionable": true
+        }]);
+
+        let app = Router::new().route("/v2/assets", get(async move || Json(assets)));
+
+        let server = tokio::spawn(axum::serve(http, app).into_future());
+
+        let mut node = LiveNodeBuilder::from_config(LiveNodeConfig {
+            delay_post_stop: Duration::ZERO,
+            ..Default::default()
+        })
+        .unwrap()
+        .with_reconciliation(false)
+        .add_data_client(None, Box::new(AlpacaDataClientFactory), Box::new(config))
+        .unwrap()
+        .build()
+        .unwrap();
+        let (started, mut socket) = tokio::join!(node.start(), accept_market(&ws, "/v2/sip"));
+        started.unwrap();
+
+        let target = BarType::from("AAPL.ALPACA-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL");
+        let source = target.composite();
+        let invalid = BarType::from("AAPL.ALPACA-1-MINUTE-LAST-EXTERNAL@30-SECOND-EXTERNAL");
+
+        let subscribe = |bars: &[BarType]| {
+            SubscribeCommand::Bars(SubscribeBars::new(
+                bars,
+                None,
+                Some(*ALPACA_VENUE),
+                UUID4::new(),
+                0.into(),
+                None,
+                None,
+            ))
+        };
+
+        let engine = &node.kernel().data_engine;
+        let internal = subscribe(&[target]);
+        let direct = subscribe(&[source, invalid]);
+
+        {
+            let mut engine = engine.borrow_mut();
+            engine.execute_subscribe(direct.clone()).unwrap();
+            assert_eq!(engine.subscribed_bars(), [source]);
+            engine.execute_subscribe(internal.clone()).unwrap();
+            engine
+                .execute_unsubscribe(&direct.into_unsubscribe(UUID4::new(), 0.into(), None))
+                .unwrap();
+            assert!(engine.subscribed_bars().contains(&source));
+            assert!(engine.subscribed_bars().contains(&target.standard()));
+        }
+
+        let frame = socket.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.into_data()).unwrap(),
+            json!({"action":"subscribe","bars":["AAPL"]})
+        );
+
+        // Lose the acknowledgement and recover only the remaining source
+        drop(socket);
+        let mut socket = super::equity_status::subscribed_sip(&ws, "bars").await;
+        engine
+            .borrow_mut()
+            .execute_unsubscribe(&internal.into_unsubscribe(UUID4::new(), 0.into(), None))
+            .unwrap();
+        let frame = socket.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.into_data()).unwrap(),
+            json!({"action":"unsubscribe","bars":["AAPL"]})
+        );
+        assert!(engine.borrow().subscribed_bars().is_empty());
+        node.stop().await.unwrap();
+        server.abort();
+    })
+    .await
+    .expect("Alpaca bar recovery timed out");
 }
 
 #[tokio::test]
