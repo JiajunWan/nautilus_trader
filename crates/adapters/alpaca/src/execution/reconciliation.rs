@@ -34,7 +34,6 @@ use nautilus_model::{
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::Quantity,
 };
-use nautilus_network::http::HttpClientError;
 use rust_decimal::Decimal;
 
 use super::{
@@ -47,7 +46,7 @@ use super::{
 };
 use crate::{
     common::ALPACA,
-    http::{AlpacaApiError, AlpacaHttpClient},
+    http::{AlpacaApiError, AlpacaHttpClient, is_http_error},
     option_spread,
 };
 
@@ -1080,7 +1079,7 @@ impl Snapshot {
                     }
                     self.fills.extend(fills);
                 }
-                Err(e) if e.is::<AlpacaApiError>() || e.is::<HttpClientError>() => {
+                Err(e) if is_http_error(&e) => {
                     log::warn!("Cannot recover Alpaca fills for order {venue}: {e:#}");
                     self.complete = false;
                 }
@@ -1303,9 +1302,17 @@ impl Snapshot {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
+    use axum::{
+        Json, Router,
+        extract::{Path, Query},
+        routing::get,
+    };
+    use nautilus_common::{clients::ExecutionClient, live::runner::set_exec_event_sender};
+    use nautilus_live::config::LiveNodeConfig;
     use nautilus_model::{
         enums::{OrderSide, OrderType},
         identifiers::{ClientOrderId, InstrumentId},
+        instruments::stubs::equity_aapl,
         orders::OrderTestBuilder,
         types::{Price, Quantity},
     };
@@ -1320,7 +1327,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::config::AlpacaDataClientConfig;
+    use crate::{
+        config::{AlpacaDataClientConfig, AlpacaExecutionClientConfig},
+        http::tests::spend_trading_quota,
+    };
 
     #[test]
     fn dropping_startup_read_releases_pending_fills_and_allows_retry() {
@@ -1465,19 +1475,33 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn picks_up_leg_exposure_if_parent_fills_during_position_read() {
-        use std::{
-            cell::RefCell,
-            rc::Rc,
-            sync::atomic::{AtomicBool, Ordering},
-        };
+    fn execution_client(listener: &TcpListener, cache: Cache) -> AlpacaExecutionClient {
+        use std::{cell::RefCell, rc::Rc};
 
-        use axum::{Json, Router, routing::get};
         use nautilus_live::ExecutionClientCore;
         use nautilus_model::enums::{AccountType, OmsType};
 
-        use crate::config::AlpacaExecutionClientConfig;
+        let config = AlpacaExecutionClientConfig::builder()
+            .api_key("fixture".into())
+            .api_secret("fixture".into())
+            .base_url_http(format!("http://{}", listener.local_addr().unwrap()))
+            .build();
+        let core = ExecutionClientCore::new(
+            "TEST-001".into(),
+            "ALPACA".into(),
+            *ALPACA,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Margin,
+            None,
+            Rc::new(RefCell::new(cache)),
+        );
+        AlpacaExecutionClient::new(core, &config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn picks_up_leg_exposure_if_parent_fills_during_position_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         let open_parent = serde_json::from_value(json!({
             "id":"parent","client_order_id":"manual","order_class":"mleg","type":"limit",
@@ -1512,23 +1536,8 @@ mod tests {
                 async {Json(json!([]))}
             }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = AlpacaExecutionClientConfig::builder()
-            .api_key("fixture".into())
-            .api_secret("fixture".into())
-            .base_url_http(format!("http://{}", listener.local_addr().unwrap()))
-            .build();
+        let client = execution_client(&listener, Cache::default());
         let server = tokio::spawn(axum::serve(listener, app).into_future());
-        let core = ExecutionClientCore::new(
-            "TEST-001".into(),
-            "ALPACA".into(),
-            *ALPACA,
-            OmsType::Netting,
-            config.account_id,
-            AccountType::Margin,
-            None,
-            Rc::new(RefCell::new(Cache::default())),
-        );
-        let client = AlpacaExecutionClient::new(core, &config).unwrap();
         let (positions, parents, positions_at) = snapshot
             .positions_and_open_parents(
                 &StartupRead::begin(&client.orders, None).unwrap(),
@@ -1550,6 +1559,122 @@ mod tests {
             positions[1].signed_qty().unwrap(),
             -rust_decimal::Decimal::ONE
         );
+        server.abort();
+    }
+
+    fn filled_order(id: &str, qty: usize) -> serde_json::Value {
+        json!({
+            "id": id, "client_order_id": id, "symbol": "SPY", "asset_class": "us_equity",
+            "type": "limit", "side": "buy", "time_in_force": "gtc", "status": "filled",
+            "qty": qty.to_string(), "filled_qty": qty.to_string(), "filled_avg_price": "600.00",
+            "limit_price": "600.00", "created_at": "2026-11-25T15:30:00Z",
+        })
+    }
+
+    fn fill_activity(id: &str, cumulative: usize) -> serde_json::Value {
+        json!({
+            "id": format!("fill-{id}-{cumulative}"), "order_id": id, "symbol": "SPY",
+            "side": "buy", "qty": "1", "price": "600.00", "cum_qty": cumulative.to_string(),
+            "transaction_time": "2026-11-27T15:30:00Z",
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_waits_for_quota_between_fill_pages_and_before_positions() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut spy = equity_aapl();
+        spy.id = "SPY.ALPACA".into();
+        spy.raw_symbol = "SPY".into();
+        let instrument = spy.id;
+        let mut cache = Cache::default();
+        cache.add_instrument(spy.into()).unwrap();
+        let mut client = execution_client(&listener, cache);
+        let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+        set_exec_event_sender(tx);
+        client.start().unwrap();
+
+        // Orders and the first fill page spend the last two calls at 200 requests per minute
+        let start = tokio::time::Instant::now();
+        spend_trading_quota(&client.http, 200, 198).await;
+        let app = Router::new()
+            .route("/v2/orders", get(async || Json([filled_order("A", 101)])))
+            .route(
+                "/v2/account/activities/FILL",
+                get(async move |Query(q): Query<HashMap<String, String>>| {
+                    if let Some(cursor) = q.get("page_token") {
+                        assert_eq!(cursor, "fill-A-100");
+                        assert!(start.elapsed() >= Duration::from_millis(300));
+                        Json(vec![fill_activity("A", 101)])
+                    } else {
+                        Json((1..=100).map(|qty| fill_activity("A", qty)).collect())
+                    }
+                }),
+            )
+            .route(
+                "/v2/positions",
+                get(async move || {
+                    assert!(start.elapsed() >= Duration::from_millis(600));
+                    Json(json!([{
+                        "symbol": "SPY", "asset_class": "us_equity", "side": "long",
+                        "qty": "101", "avg_entry_price": "600.00",
+                    }]))
+                }),
+            );
+
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let mass = timeout(
+            LiveNodeConfig::default().timeout_reconciliation,
+            client.generate_startup_mass_status(None, &[]),
+        )
+        .await
+        .expect("Startup exceeded the default reconciliation timeout")
+        .unwrap()
+        .unwrap();
+        assert_eq!(mass.order_reports().len(), 1);
+        assert_eq!(mass.fill_reports()[&VenueOrderId::from("A")].len(), 101);
+        assert_eq!(
+            mass.position_reports()[&instrument][0].quantity,
+            Quantity::from(101)
+        );
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconciles_fill_only_orders_as_quota_replenishes() {
+        // At 1,000 requests per minute the batch exceeds the two-second per-request timeout
+        const ORDERS: usize = 48;
+        let fills = (0..ORDERS)
+            .map(|i| fill_activity(&i.to_string(), 1))
+            .collect::<Vec<_>>();
+        let app = Router::new()
+            .route("/v2/orders", get(|| async { Json(json!([])) }))
+            .route(
+                "/v2/account/activities/FILL",
+                get(async move || Json(fills)),
+            )
+            .route(
+                "/v2/orders/{id}",
+                get(async move |Path(id): Path<String>| Json(filled_order(&id, 1))),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = AlpacaExecutionClientConfig::builder()
+            .api_key("fixture-key".into())
+            .api_secret("fixture-secret".into())
+            .base_url_http(format!("http://{}", listener.local_addr().unwrap()))
+            .http_timeout_secs(2)
+            .build();
+        let http = AlpacaHttpClient::for_execution(&config).unwrap();
+        let state = Mutex::new(OrderState::default());
+        let start = "2026-11-27T15:00:00Z".parse().unwrap();
+
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        spend_trading_quota(&http, 1_000, 998).await;
+        let result = snapshot(&http, &state, Some(start), None, false)
+            .await
+            .unwrap();
+        assert!(result.complete);
+        assert_eq!(result.orders.len(), ORDERS);
+        assert_eq!(result.simple_fills().count(), ORDERS);
         server.abort();
     }
 

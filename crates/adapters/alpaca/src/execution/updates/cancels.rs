@@ -205,7 +205,7 @@ impl OrderState {
         &mut self,
         id: ClientOrderId,
         alias: &str,
-    ) -> Option<(VenueOrderId, UUID4)> {
+    ) -> Option<(&OrderAny, VenueOrderId, UUID4)> {
         let Entry::Occupied(entry) = self.cancels.replacing.entry(id) else {
             return None;
         };
@@ -216,7 +216,8 @@ impl OrderState {
         self.forget_replacement_request(alias);
         let target = self.validate_cancel_target(id, pending.predecessor);
         self.resolve_cancel(id, target);
-        Some((pending.predecessor, pending.command_id))
+        let order = self.working_order(id, pending.predecessor)?;
+        Some((order, pending.predecessor, pending.command_id))
     }
 
     pub(in crate::execution) fn pending_replacement(
@@ -237,19 +238,11 @@ impl OrderState {
         ts_event: UnixNanos,
         emitter: &ExecutionEventEmitter,
     ) {
-        let Some((venue, command_id)) = self.replacement_refused(id, alias) else {
+        let Some((order, venue, command_id)) = self.replacement_refused(id, alias) else {
             log::debug!("Unmatched Alpaca replacement rejection for client order ID {alias}");
             return;
         };
-        if let Some(order) = self.working_order(id, venue) {
-            emitter.emit_order_modify_rejected(
-                order,
-                Some(venue),
-                reason,
-                ts_event,
-                Some(command_id),
-            );
-        }
+        emitter.emit_order_modify_rejected(order, Some(venue), reason, ts_event, Some(command_id));
     }
 
     pub(in crate::execution) fn observe_submit_response(

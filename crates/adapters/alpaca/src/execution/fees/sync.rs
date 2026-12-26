@@ -33,7 +33,7 @@ use super::{
 use crate::{
     common::enums::AlpacaEnvironment,
     config::AlpacaExecutionClientConfig,
-    http::{AlpacaApiError, AlpacaHttpClient},
+    http::{AlpacaHttpClient, RateLimited, broker_rate_limit_delay},
 };
 
 const FEE_OVERLAP: DurationNanos = DurationNanos::new(3 * 86_400_000_000_000);
@@ -273,13 +273,15 @@ fn retryable(fee: &AlpacaReconciledFee) -> bool {
     fee.attribution == AlpacaFeeAttribution::Unmatched && lookup_key(fee).is_some()
 }
 
-pub(super) fn retry_delay(interval: Duration, error: &anyhow::Error) -> Duration {
+fn retry_delay(interval: Duration, error: &anyhow::Error) -> Duration {
+    interval.max(rate_limit_delay(error).unwrap_or_default())
+}
+
+pub(super) fn rate_limit_delay(error: &anyhow::Error) -> Option<Duration> {
     error
-        .downcast_ref::<AlpacaApiError>()
-        .filter(|error| error.status == 429)
-        .and_then(|error| error.rate_limit_reset)
-        .and_then(|reset| Duration::try_from(reset.duration_since(Timestamp::now())).ok())
-        .map_or(interval, |remaining| interval.max(remaining))
+        .downcast_ref::<RateLimited>()
+        .map(RateLimited::retry_after)
+        .or_else(|| broker_rate_limit_delay(error, Timestamp::now()))
 }
 
 #[cfg(test)]

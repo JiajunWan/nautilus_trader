@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 use super::*;
-use crate::config::AlpacaDataClientConfig;
+use crate::{config::AlpacaDataClientConfig, http::tests::spend_trading_quota};
 
 const FILL_START: &str = "2026-11-18T00:00:00Z";
 const START: &str = "2026-11-20T00:00:00Z";
@@ -450,4 +450,33 @@ async fn fee_pagination_retries_throttled_page_without_restarting_backfill() {
     assert_eq!(rows.len(), 101);
     assert_eq!(first.load(Ordering::SeqCst), 1);
     assert_eq!(second.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fee_pagination_resumes_at_the_same_cursor_after_local_throttling() {
+    let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/v2/account/activities/FEE",
+        get(async move |Query(query): Query<HashMap<String, String>>| {
+            let cursor = query.get("page_token");
+            sent.send(cursor.cloned()).unwrap();
+            let rows = if cursor.is_none() {
+                (0..100).map(|i| fee(i, "REG", "-1.00")).collect()
+            } else {
+                vec![fee(100, "REG", "-1.00")]
+            };
+            Json(rows)
+        }),
+    );
+    let http = client(app).await;
+
+    // Page one spends the last token. A 12-second refill exceeds the 10-second HTTP timeout.
+    let start = tokio::time::Instant::now();
+    spend_trading_quota(&http, 5, 4).await;
+    let rows = fetch_fee_rows(&http, ns(START), ns(END)).await.unwrap();
+    assert_eq!(rows.len(), 101);
+    assert_eq!(requests.try_recv().unwrap(), None);
+    assert_eq!(requests.try_recv().unwrap(), Some(fee_id(99)));
+    assert!(requests.try_recv().is_err());
+    assert!(start.elapsed() >= Duration::from_secs(12));
 }

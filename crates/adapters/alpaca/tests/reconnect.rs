@@ -956,5 +956,8 @@ mod cancels;
 #[path = "reconnect/periodic.rs"]
 mod periodic;
 
+#[path = "reconnect/rate_limit.rs"]
+mod rate_limit;
+
 #[path = "reconnect/sockets.rs"]
 mod sockets;

@@ -78,6 +78,40 @@ REST requests and WebSocket handshakes to Alpaca omit the NautilusTrader User-Ag
 An explicitly configured WebSocket proxy receives the shared transport's User-Agent
 on its CONNECT request.
 
+### REST rate limits
+
+Within one process, clients and standalone queries share a request budget
+for the same API key and REST origin (scheme, host and port). Paper and
+Live trading have separate budgets. Instrument discovery uses the Trading API
+budget, while the trading calendar and Market Data API each have their own.
+Use the same market data credentials across clients that share a subscription.
+
+Each budget starts at 200 requests per minute. The adapter charges each
+request once before sending it. The latest `X-RateLimit-Limit` sets the
+capacity and refill rate while preserving local usage. Capacity refills
+continuously up to one minute's allowance. At 200 requests per minute,
+one request becomes available every 300 ms.
+
+Reads and order commands can each use the entire shared Trading API budget.
+Instrument discovery or reconciliation can exhaust it before an order command.
+The adapter ignores `X-RateLimit-Remaining`. Restarting the process starts
+with a full local budget. Earlier requests and traffic from other processes
+can leave less capacity at Alpaca and cause HTTP 429 responses.
+
+Reads sharing a budget acquire capacity in arrival order. Once admitted, they
+can run concurrently. Waiting counts toward `http_timeout_secs`. If the wait
+would use up the timeout, the read fails locally. Order submissions, modifications and
+cancellations never queue for capacity. When the local budget is exhausted,
+the adapter sends no request and emits `OrderRejected`, `OrderModifyDenied`
+or `OrderCancelDenied`, respectively. For a locally throttled modification or
+cancellation, `causation_id` identifies the command and `venue_order_id` identifies
+the target order, even if the cache still shows its predecessor.
+
+The adapter passes `X-RateLimit-Reset` on HTTP 429 to the recovery and fee
+retry logic. A broker HTTP 429 leaves the command outcome uncertain.
+The adapter uses trade updates and reconciliation to resolve it and never
+automatically resubmits the command.
+
 ### Connection readiness
 
 A successful `connect()` means every configured market feed has authenticated its

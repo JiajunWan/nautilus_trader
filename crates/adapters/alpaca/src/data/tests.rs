@@ -15,6 +15,7 @@
 
 use axum::{
     Json, Router,
+    extract::Path,
     http::{StatusCode, Uri},
     routing::get,
 };
@@ -37,7 +38,7 @@ use tokio::{
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
 use super::*;
-use crate::common::enums::AlpacaOvernightFeed;
+use crate::{common::enums::AlpacaOvernightFeed, http::tests::spend_trading_quota};
 
 const WAIT: Duration = Duration::from_secs(5);
 type Reply = oneshot::Sender<(StatusCode, Json<Value>)>;
@@ -662,6 +663,45 @@ async fn option_chain_query_and_subscription_lifetimes_have_distinct_scopes() {
         s.change(StockChannel::Quotes, [option.symbol], false);
     });
     assert_eq!(scope().ids, [spy].into());
+}
+
+#[tokio::test(start_paused = true)]
+async fn definition_refresh_completes_as_quota_replenishes() {
+    const SYMBOLS: u32 = 48;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = AlpacaDataClientConfig::builder()
+        .api_key("refresh-key".into())
+        .api_secret("secret".into())
+        .base_url_http_trading(format!("http://{}", listener.local_addr().unwrap()))
+        .load_symbols((0..SYMBOLS).map(|i| format!("S{i}")).collect())
+        .http_timeout_secs(2)
+        .build();
+    let app = Router::new().route(
+        "/v2/assets/{symbol}",
+        get(async |Path(symbol): Path<String>| Json(asset(&symbol, "NYSE"))),
+    );
+
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+
+    // At one call per 60 ms, the full refresh exceeds the per-request timeout
+    spend_trading_quota(&client.trading, 1_000, 1_000).await;
+    let start = tokio::time::Instant::now();
+    let mut pending = client.configured.ids.clone();
+    let refresh = client.refresh();
+    refresh
+        .fetch(client.configured.clone(), false)
+        .await
+        .unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(60) * SYMBOLS);
+
+    while let Ok(DataEvent::Data(Data::Instrument(row))) = events.try_recv() {
+        assert!(pending.remove(&row.id()));
+    }
+    assert!(pending.is_empty());
+    server.abort();
 }
 
 #[tokio::test]

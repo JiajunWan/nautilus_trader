@@ -113,7 +113,7 @@ use crate::{
         },
     },
     config::AlpacaExecutionClientConfig,
-    http::{AlpacaApiError, AlpacaHttpClient},
+    http::{AlpacaApiError, AlpacaHttpClient, RateLimited, broker_rate_limit_delay},
     option_provider::is_option_symbol,
     option_spread,
 };
@@ -985,14 +985,31 @@ impl ExecutionClient for AlpacaExecutionClient {
                     state.observe_cancel(&replacement)
                 }
                 Err(error) => {
-                    if let CommandFailure::VenueRejected(reason) = classify(&error) {
-                        lock_state(&state)?.reject_replacement(
-                            cmd.client_order_id,
-                            &staged_id,
-                            &reason,
-                            now(),
-                            &emitter,
-                        );
+                    match classify(&error) {
+                        CommandFailure::NotSent(reason) => {
+                            if let Some((order, venue, command_id)) = lock_state(&state)?
+                                .replacement_refused(cmd.client_order_id, &staged_id)
+                            {
+                                emitter.emit_order_modify_denied_event(
+                                    order.strategy_id(),
+                                    order.instrument_id(),
+                                    order.client_order_id(),
+                                    Some(venue),
+                                    &reason,
+                                    now(),
+                                    Some(command_id),
+                                );
+                            }
+                        }
+                        CommandFailure::VenueRejected(reason) => lock_state(&state)?
+                            .reject_replacement(
+                                cmd.client_order_id,
+                                &staged_id,
+                                &reason,
+                                now(),
+                                &emitter,
+                            ),
+                        CommandFailure::Ambiguous(_) => {}
                     }
                     Err(error)
                 }
@@ -1056,14 +1073,24 @@ impl ExecutionClient for AlpacaExecutionClient {
                 CancelRoute::Done => return Ok(()),
             };
             if let Err(error) = http.delete(&format!("/v2/orders/{venue}")).await {
-                if let CommandFailure::VenueRejected(reason) = classify(&error) {
-                    emitter.emit_order_cancel_rejected(
+                match classify(&error) {
+                    CommandFailure::NotSent(reason) => emitter.emit_order_cancel_denied_event(
+                        target_order.strategy_id(),
+                        target_order.instrument_id(),
+                        client_id,
+                        Some(venue),
+                        &reason,
+                        now(),
+                        Some(command_id),
+                    ),
+                    CommandFailure::VenueRejected(reason) => emitter.emit_order_cancel_rejected(
                         &target_order,
                         Some(venue),
                         &reason,
                         now(),
                         Some(command_id),
-                    );
+                    ),
+                    CommandFailure::Ambiguous(_) => {}
                 }
                 return Err(error);
             }
@@ -1772,6 +1799,10 @@ fn deny_cancel(emitter: &ExecutionEventEmitter, order: &OrderAny, command_id: UU
 }
 
 fn classify(error: &anyhow::Error) -> CommandFailure {
+    if let Some(local) = error.downcast_ref::<RateLimited>() {
+        return CommandFailure::not_sent(local.to_string());
+    }
+
     if let Some(error) = error.downcast_ref::<AlpacaApiError>()
         && matches!(error.status, 400 | 401 | 403 | 422)
     {
@@ -1855,20 +1886,20 @@ impl RecoveryAttempt {
         backoff: Duration,
         now: Timestamp,
     ) -> Duration {
-        let throttled = error
-            .downcast_ref::<AlpacaApiError>()
-            .filter(|e| e.status == 429);
+        let broker_delay = broker_rate_limit_delay(error, now);
+
         // Paper can replenish quota before Reset. Allow one ordinary backoff per streak.
         let start = Instant::now();
         self.deadline = start + backoff;
-        if self.rate_limited
-            && let Some(reset) = throttled.and_then(|e| e.rate_limit_reset)
-            && let Ok(remaining) = Duration::try_from(reset.duration_since(now))
+        if let Some(local) = error.downcast_ref::<RateLimited>() {
+            self.deadline = self.deadline.max(local.retry_at);
+        } else if self.rate_limited
+            && let Some(remaining) = broker_delay
             && let Some(reset_deadline) = start.checked_add(remaining)
         {
             self.deadline = self.deadline.max(reset_deadline);
         }
-        self.rate_limited = throttled.is_some();
+        self.rate_limited = broker_delay.is_some();
         self.deadline - start
     }
 }
@@ -1916,12 +1947,14 @@ fn recovery_backoff() -> anyhow::Result<ExponentialBackoff> {
 }
 
 fn retryable_recovery_error(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<HttpClientError>(),
-        Some(HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_))
-    ) || error
-        .downcast_ref::<AlpacaApiError>()
-        .is_some_and(|e| matches!(e.status, 408 | 429 | 500..=599))
+    error.is::<RateLimited>()
+        || matches!(
+            error.downcast_ref::<HttpClientError>(),
+            Some(HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_))
+        )
+        || error
+            .downcast_ref::<AlpacaApiError>()
+            .is_some_and(|e| matches!(e.status, 408 | 429 | 500..=599))
 }
 
 async fn order_fills(
@@ -2131,6 +2164,17 @@ mod tests {
             matches!(classify(&error), CommandFailure::VenueRejected(_)),
             definitive
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_limit_schedules_recovery_at_the_first_available_slot() {
+        let retry_at = Instant::now() + Duration::from_secs(20);
+        let error = anyhow::Error::new(RateLimited { retry_at }).context("Reading Alpaca fills");
+        let mut attempt = RecoveryAttempt::new(1);
+        assert!(retryable_recovery_error(&error));
+        attempt.schedule_retry(&error, Duration::from_secs(1), Timestamp::now());
+        assert_eq!(attempt.deadline, retry_at);
+        assert!(!attempt.rate_limited);
     }
 
     #[rstest]

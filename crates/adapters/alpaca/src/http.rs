@@ -13,11 +13,14 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+mod rate_limit;
+
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::Context;
@@ -26,17 +29,22 @@ use jiff::{
     civil::{Date, Time},
 };
 use nautilus_core::string::secret::{REDACTED, SecretString};
-use nautilus_network::http::{HttpClient, HttpRedirectPolicy, HttpResponse, Method};
+use nautilus_network::http::{
+    HttpClient, HttpClientError, HttpRedirectPolicy, HttpResponse, Method,
+};
+pub(crate) use rate_limit::RateLimited;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::sync::Mutex;
 use url::Url;
 
+use self::rate_limit::Quotas;
 use crate::{
-    common::{credential::AlpacaCredentials, with_broker_code},
+    common::{credential::AlpacaCredentials, enums::AlpacaEnvironment, with_broker_code},
     config::{AlpacaDataClientConfig, AlpacaExecutionClientConfig},
     option_provider::{OptionCatalogEntry, load_option_catalog},
 };
 
+const CALENDAR_PATH: &str = "/v2/calendar";
+const RATE_LIMIT: &str = "x-ratelimit-limit";
 const RATE_LIMIT_RESET: &str = "x-ratelimit-reset";
 const STRATEGY_REASON_MAX_CHARS: usize = 256;
 
@@ -93,6 +101,22 @@ pub(crate) struct AlpacaApiError {
     pub(crate) message: String,
 }
 
+pub(crate) fn is_http_error(error: &anyhow::Error) -> bool {
+    error.is::<RateLimited>() || error.is::<AlpacaApiError>() || error.is::<HttpClientError>()
+}
+
+/// A 429 without a future reset still permits retrying a read after ordinary backoff.
+pub(crate) fn broker_rate_limit_delay(error: &anyhow::Error, now: Timestamp) -> Option<Duration> {
+    let broker = error
+        .downcast_ref::<AlpacaApiError>()
+        .filter(|e| e.status == 429)?;
+    let delay = broker
+        .rate_limit_reset
+        .and_then(|reset| Duration::try_from(reset.duration_since(now)).ok())
+        .unwrap_or_default();
+    Some(delay)
+}
+
 impl fmt::Display for AlpacaApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Alpaca HTTP {}", self.status)?;
@@ -141,7 +165,9 @@ pub(crate) struct AlpacaHttpClient {
     client: HttpClient,
     base_url: String,
     credentials: Arc<AlpacaCredentials>,
-    market_closes: Arc<Mutex<BTreeMap<Date, Time>>>,
+    quotas: Arc<Quotas>,
+    timeout: Duration,
+    market_closes: Arc<tokio::sync::Mutex<BTreeMap<Date, Time>>>,
 }
 
 impl fmt::Debug for AlpacaHttpClient {
@@ -155,6 +181,7 @@ impl AlpacaHttpClient {
     pub(crate) fn for_market_data(config: &AlpacaDataClientConfig) -> anyhow::Result<Self> {
         Self::new(
             &config.market_http_url()?,
+            None,
             &config.market_credentials()?,
             config.http_timeout_secs,
             config.proxy_url.as_ref().map(SecretString::expose_secret),
@@ -164,6 +191,7 @@ impl AlpacaHttpClient {
     pub(crate) fn for_execution(config: &AlpacaExecutionClientConfig) -> anyhow::Result<Self> {
         Self::new(
             &config.trading_http_url()?,
+            Some(config.environment),
             &config.credentials()?,
             config.http_timeout_secs,
             config.proxy_url.as_ref().map(SecretString::expose_secret),
@@ -173,6 +201,7 @@ impl AlpacaHttpClient {
     pub(crate) fn for_trading_data(config: &AlpacaDataClientConfig) -> anyhow::Result<Self> {
         Self::new(
             &config.trading_http_url()?,
+            Some(config.environment),
             &config.credentials()?,
             config.http_timeout_secs,
             config.proxy_url.as_ref().map(SecretString::expose_secret),
@@ -181,6 +210,7 @@ impl AlpacaHttpClient {
 
     fn new(
         base_url: &Url,
+        trading: Option<AlpacaEnvironment>,
         credentials: &AlpacaCredentials,
         timeout_secs: u64,
         proxy_url: Option<&str>,
@@ -196,7 +226,7 @@ impl AlpacaHttpClient {
         let client = HttpClient::builder()
             .redact_url(true)
             .headers(headers)
-            .header_keys(vec![RATE_LIMIT_RESET.to_owned()])
+            .header_keys(vec![RATE_LIMIT.to_owned(), RATE_LIMIT_RESET.to_owned()])
             .timeout_secs(timeout_secs)
             .use_system_proxy(base_url.scheme() == "https")
             .maybe_proxy_url(proxy_url.map(str::to_owned))
@@ -206,6 +236,8 @@ impl AlpacaHttpClient {
             client,
             base_url: base_url.as_str().trim_end_matches('/').to_owned(),
             credentials: Arc::new(credentials.clone()),
+            quotas: Quotas::shared(base_url, trading, credentials.key()),
+            timeout: Duration::from_secs(timeout_secs),
             market_closes: Arc::default(),
         })
     }
@@ -237,7 +269,7 @@ impl AlpacaHttpClient {
         if let Some(start) = missing.next() {
             let end = missing.next_back().unwrap_or(start);
             let days: Vec<TradingDay> = self
-                .get("/v2/calendar", &[("start", start), ("end", end)])
+                .get(CALENDAR_PATH, &[("start", start), ("end", end)])
                 .await
                 .with_context(|| {
                     format!("Loading Alpaca trading calendar from {start} to {end}")
@@ -255,18 +287,7 @@ impl AlpacaHttpClient {
         path: &str,
         query: &Q,
     ) -> anyhow::Result<T> {
-        let response = self
-            .client
-            .request_with_params(
-                Method::GET,
-                self.url(path),
-                Some(query),
-                None,
-                None,
-                None,
-                None,
-            )
-            .await?;
+        let response = self.request(&Method::GET, path, Some(query), None).await?;
         self.decode(response, &Method::GET)
     }
 
@@ -288,8 +309,7 @@ impl AlpacaHttpClient {
 
     pub(crate) async fn delete(&self, path: &str) -> anyhow::Result<()> {
         let response = self
-            .client
-            .delete(self.url(path), None, None, None, None)
+            .request::<()>(&Method::DELETE, path, None, None)
             .await?;
         self.check_status(response, &Method::DELETE)?;
         Ok(())
@@ -302,23 +322,36 @@ impl AlpacaHttpClient {
         body: &B,
     ) -> anyhow::Result<T> {
         let body = serde_json::to_vec(body)?;
-        let response = self
-            .client
-            .request(
-                method.clone(),
-                self.url(path),
-                None,
-                None,
-                Some(body),
-                None,
-                None,
-            )
-            .await?;
+        let response = self.request::<()>(method, path, None, Some(body)).await?;
         self.decode(response, method)
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base_url)
+    async fn request<Q: Serialize>(
+        &self,
+        method: &Method,
+        path: &str,
+        query: Option<&Q>,
+        body: Option<Vec<u8>>,
+    ) -> anyhow::Result<HttpResponse> {
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let quota = self.quotas.for_path(path);
+        quota.admit(method, deadline).await?;
+        let url = format!("{}{path}", self.base_url);
+        let send =
+            self.client
+                .request_with_params(method.clone(), url, query, None, body, None, None);
+        let response = tokio::time::timeout_at(deadline, send)
+            .await
+            .map_err(|_| HttpClientError::TimeoutError("Alpaca HTTP request timed out".into()))??;
+
+        if let Some(limit) = response
+            .headers
+            .get(RATE_LIMIT)
+            .and_then(|value| value.parse().ok())
+        {
+            quota.set_limit(limit);
+        }
+        Ok(response)
     }
 
     fn check_status(
@@ -387,12 +420,23 @@ impl AlpacaHttpClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
 
+    use axum::{Json, Router, http::StatusCode};
     use rstest::rstest;
+    use tokio::net::TcpListener;
 
     use super::*;
+
+    pub(crate) async fn spend_trading_quota(http: &AlpacaHttpClient, limit: u32, calls: u32) {
+        let quota = http.quotas.for_path("/v2/account");
+        quota.set_limit(limit.try_into().unwrap());
+        let deadline = tokio::time::Instant::now() + http.timeout;
+        for _ in 0..calls {
+            quota.admit(&Method::GET, deadline).await.unwrap();
+        }
+    }
 
     fn http_client() -> AlpacaHttpClient {
         let config = AlpacaDataClientConfig::builder()
@@ -400,6 +444,111 @@ mod tests {
             .api_secret("credential-canary-private-suffix".into())
             .build();
         AlpacaHttpClient::for_trading_data(&config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn trading_clients_share_quota_across_methods_and_recreation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(async move |method: Method, uri: axum::http::Uri| {
+            tx.send(method).unwrap();
+            let limit = if uri.path() == CALENDAR_PATH {
+                "1000"
+            } else {
+                "4"
+            };
+            ([("X-RateLimit-Limit", limit)], Json(7))
+        });
+
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let data = AlpacaDataClientConfig::builder()
+            .base_url_http_trading(format!("{url}/"))
+            .base_url_http(url.clone())
+            .api_key("shared-key".into())
+            .api_secret("secret".into())
+            .build();
+        let execution = AlpacaExecutionClientConfig::builder()
+            .base_url_http(url)
+            .api_key("shared-key".into())
+            .api_secret("secret".into())
+            .build();
+        let trading = AlpacaHttpClient::for_trading_data(&data).unwrap();
+        assert_eq!(trading.get::<u32, _>("/assets", &()).await.unwrap(), 7);
+        drop(trading);
+        let execution = AlpacaHttpClient::for_execution(&execution).unwrap();
+        assert_eq!(execution.post::<u32, _>("/orders", &()).await.unwrap(), 7);
+        assert_eq!(
+            execution.patch::<u32, _>("/orders/1", &()).await.unwrap(),
+            7
+        );
+        execution.delete("/orders/1").await.unwrap();
+        let blocked = execution.delete("/orders/2").await.unwrap_err();
+        assert!(blocked.is::<RateLimited>());
+        drop(execution);
+        let recreated = AlpacaHttpClient::for_trading_data(&data).unwrap();
+        assert_eq!(
+            recreated.get::<u32, _>(CALENDAR_PATH, &()).await.unwrap(),
+            7
+        );
+        let blocked = recreated.get::<u32, _>("/assets", &()).await.unwrap_err();
+        assert!(blocked.is::<RateLimited>());
+        let market = AlpacaHttpClient::for_market_data(&data).unwrap();
+        assert_eq!(market.get::<u32, _>("/bars", &()).await.unwrap(), 7);
+        let sent: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+        assert_eq!(
+            sent,
+            [
+                Method::GET,
+                Method::POST,
+                Method::PATCH,
+                Method::DELETE,
+                Method::GET,
+                Method::GET
+            ]
+        );
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::standard("200")]
+    #[case::zero_limit("0")]
+    #[case::invalid_limit("invalid")]
+    #[tokio::test]
+    async fn broker_balance_and_reset_do_not_override_local_usage(#[case] limit: &'static str) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = AlpacaExecutionClientConfig::builder()
+            .base_url_http(format!("http://{}", listener.local_addr().unwrap()))
+            .api_key("recovery-key".into())
+            .api_secret("secret".into())
+            .build();
+        let reset = Timestamp::now().as_second() + 60;
+        let app = Router::new().fallback(async move |method: Method| {
+            let status = if method == Method::POST {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::OK
+            };
+            (
+                status,
+                [
+                    ("X-RateLimit-Limit", limit.to_owned()),
+                    ("X-RateLimit-Remaining", "0".to_owned()),
+                    ("X-RateLimit-Reset", reset.to_string()),
+                ],
+                Json(42),
+            )
+        });
+
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let client = AlpacaHttpClient::for_execution(&config).unwrap();
+        assert_eq!(client.get::<u32, _>("/account", &()).await.unwrap(), 42);
+        let error = client.post::<u32, _>("/orders", &()).await.unwrap_err();
+        let remote = error.downcast_ref::<AlpacaApiError>().unwrap();
+        assert_eq!(remote.status, 429);
+        assert_eq!(remote.rate_limit_reset.unwrap().as_second(), reset);
+        assert_eq!(client.get::<u32, _>("/account", &()).await.unwrap(), 42);
+        server.abort();
     }
 
     #[rstest]

@@ -30,10 +30,7 @@ pub use sync::{AlpacaFeeSync, AlpacaFeeSyncSettings, AlpacaFeeSyncUpdate};
 
 use self::lookup::{FillEvidence, match_fills, requested_executions};
 use super::reports::{self, unique_activities};
-use crate::{
-    config::AlpacaExecutionClientConfig,
-    http::{AlpacaApiError, AlpacaHttpClient},
-};
+use crate::{config::AlpacaExecutionClientConfig, http::AlpacaHttpClient};
 
 /// A snapshot of posted fees, with signed amounts in the original currencies.
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -176,19 +173,17 @@ async fn fetch_fee_rows(
                 }
                 retries = 0;
             }
-            Err(error)
+            Err(e)
                 if retries < 3
-                    && error
-                        .downcast_ref::<AlpacaApiError>()
-                        .is_some_and(|e| e.status == 429) =>
+                    && let Some(delay) = sync::rate_limit_delay(&e) =>
             {
                 // Retain the completed prefix and retry this exact page. A long initial
                 // backfill can otherwise repeatedly exhaust the quota at the same cursor.
                 let backoff = Duration::from_secs(1 << retries);
-                tokio::time::sleep(sync::retry_delay(backoff, &error)).await;
+                tokio::time::sleep(backoff.max(delay)).await;
                 retries += 1;
             }
-            Err(error) => return Err(error),
+            Err(e) => return Err(e),
         }
     }
     let mut rows = Vec::new();

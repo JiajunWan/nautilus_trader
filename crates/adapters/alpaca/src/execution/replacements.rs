@@ -26,7 +26,6 @@ use nautilus_model::{
     identifiers::{ClientOrderId, VenueOrderId},
     orders::Order,
 };
-use nautilus_network::http::HttpClientError;
 
 use super::{
     AlpacaExecutionClient, lock_state,
@@ -35,7 +34,7 @@ use super::{
     updates::OrderState,
 };
 use crate::{
-    http::{AlpacaApiError, AlpacaHttpClient},
+    http::{AlpacaHttpClient, is_http_error},
     provider::instrument_id,
 };
 
@@ -239,7 +238,7 @@ pub(super) async fn complete_history(
                     rows.entry(row.id.clone()).or_insert(row);
                 }
             }
-            Err(e) if e.is::<AlpacaApiError>() || e.is::<HttpClientError>() => {
+            Err(e) if is_http_error(&e) => {
                 log::warn!("Cannot recover Alpaca replacement history for {id}: {e:#}");
                 complete = false;
             }
