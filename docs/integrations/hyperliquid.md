@@ -249,7 +249,13 @@ reconciliation sweeps to the default perp dex plus the listed HIP-3 builder dexe
   cached instruments, and startup reconciliation falls back to querying every listed builder dex
   (`perpDexs`) once `historicalOrders` or `userFills` reaches the 2,000-record venue cap.
 - `[]`: restricts perp coverage and unfiltered reconciliation sweeps to the default dex only.
-- `["xyz", ...]`: covers the default dex plus the named builder dexes.
+- `["xyz", ...]`: covers the default dex plus the named builder dexes. Match the case of the
+  names in `perpDexs`. The client trims surrounding whitespace from configured names.
+
+When the execution client connects at startup or after a full disconnect, it checks a non-empty
+list against Hyperliquid's `perpDexs` response. This check also applies when `product_types`
+excludes `PERP`. If the lookup fails or the response omits a configured name, the client stops
+startup before arming scheduled cancellation or opening its WebSocket.
 
 Excluded builder dexes are treated as outside the client's order-query and bulk position coverage
 (`supports_order_status_query` and `provides_bulk_position_coverage` return `false`), so cached
@@ -473,8 +479,24 @@ clamps such an order to its total fills. Thus, it closes `Filled` at a quantity 
 size. The clamp applies only when the `userFills` history is complete and under its 2,000-record limit.
 Otherwise the adapter keeps the venue's quantity, and the order remains unresolved.
 
-For this clamp, a single-order lookup fetches `userFills` only for a reduce-only order reported `Filled`.
-`QueryOrder` and `GenerateOrderStatusReport` also read fill history for [eligible ordinary filled orders](#order-fill-recovery).
+- **Streamed cancellations.** Hyperliquid can shrink a resting reduce-only order without a trade.
+  The adapter applies the cancellation without treating the reduction as a pending fill. It also
+  treats the size change as ambiguous when a perpetual order update omits the reduce-only flag and
+  the adapter has no record of it, unless the venue reports `filled`. A trade received after
+  cancellation can still update the order.
+- **Single-order lookups.** `QueryOrder` and `GenerateOrderStatusReport` read `userFills` when a
+  canceled reduce-only order reports a changed size or an original size of zero. An unchanged
+  positive size needs no fill lookup. `QueryOrder` reports the cancellation and any matching trades.
+  `GenerateOrderStatusReport` returns the status and the total of distinct matching trades, including
+  cached trades. `LiveNode` requests the fill reports separately if that total exceeds the cached
+  filled quantity. Each read costs 20 REST weight plus one per 20 returned fills. Capped or incomplete
+  history can omit trades. If the initial fill request fails or takes more than two seconds, the
+  adapter returns the cancellation with no recovered fills. An invalid required commission defers recovery.
+  The commands also read fill history for [eligible ordinary filled orders](#order-fill-recovery).
+- **Startup reconciliation.** Historical cancellations appear in mass status only when the retained
+  window contains a trade for that order. For reported working and canceled reduce-only orders,
+  reconciliation preserves cached fills when the history omits them. A trade in the retained window
+  with an invalid commission blocks startup reconciliation for its matching reduce-only cancellation.
 
 #### Command and direct requests
 
@@ -502,11 +524,11 @@ transitions wait for venue fills. If fill history is unavailable or incomplete, 
 locally after the venue closes it.
 
 For orders the adapter does not track (external orders, quote-denominated orders, and most orders
-reloaded after a restart), a cancellation reported before its fills is discarded, not held. A partially
-filled IOC order can therefore stay `PartiallyFilled` after all its fills arrive, until reconciliation
-processes another report of the cancellation. Open-order checks, `QueryOrder`, and startup reconciliation
-request that report. Open-order checks are off by default; set
-`LiveExecutionEngineConfig.open_check_interval_secs` to enable them.
+reloaded after a restart), reconciliation discards a cancellation report that shows fills that have
+yet to arrive. A partially filled IOC order can therefore stay `PartiallyFilled` until another
+cancellation report arrives. Open-order checks, `QueryOrder`, and startup reconciliation can supply
+that report. Open-order checks are off by default. To enable them, set
+`LiveExecutionEngineConfig.open_check_interval_secs`.
 
 ### Differences from standard perpetuals
 
@@ -1255,8 +1277,10 @@ the entry alone and holds the TP/SL children locally until the entry's first fil
 - **Entry closed without a fill**: A canceled, rejected, or expired entry emits `OrderCanceled`
   for each held child.
 - **Cancel of a held child**: The adapter emits `OrderCanceled` without a venue request.
-- **Restart**: The adapter restores held children from cached order lists when it connects, and
-  submits those whose entry already has a fill.
+- **Restart**: When the cache contains the order list, the adapter restores held children and
+  submits those whose entry already has a fill. It skips resubmission of held `FOK` market and
+  trigger-market children. A skipped child that already reached the venue can appear as an
+  external order under its CLOID.
 - **In-flight checks**: A live node tracks each held child as an unacknowledged submission. When
   its retries run out, it logs a `Submission recovery exhausted` warning and leaves the child unchanged.
 
@@ -1344,6 +1368,11 @@ so excess precision produces a misleading "user or API wallet does not exist" er
 | `FOK`         | -          | -    | *Not supported*.     |
 | `GTD`         | -          | -    | *Not supported*.     |
 
+The execution client emits `OrderDenied` before submission for `MARKET`, `STOP_MARKET`, and
+`MARKET_IF_TOUCHED` orders with `FOK`. Direct HTTP and WebSocket submissions and replacements return
+an error before posting these orders. The adapter submits `MARKET` orders with `GTC` or `IOC` as
+IOC limit orders.
+
 Venue `orderStatus` and `historicalOrders` payloads can report `FrontendMarket`
 or `LiquidationMarket` instead of `IOC`. The adapter maps both to `IOC` and does
 not submit those labels.
@@ -1370,7 +1399,7 @@ Unique fills received after closure still reconcile with their venue quantities 
 | Instruction      | Perpetuals | Spot | Notes                                                        |
 | ---------------- | ---------- | ---- | ------------------------------------------------------------ |
 | `post_only`      | ✓          | ✓    | Equivalent to ALO time in force.                             |
-| `reduce_only`    | ✓          | ✓    | Close-only orders.                                           |
+| `reduce_only`    | ✓          | ✓    | [Close-only orders](#reduce-only-fill-quantity).             |
 | `quote_quantity` | ✓          | ✓    | Quote amount converted to a base size from the cached quote. |
 
 :::info
@@ -1771,7 +1800,7 @@ CARGO_BUILD_JOBS=16 bash scripts/strip-adapter-env.bash \
 
 `--timeout` sets the snapshot timeout in seconds, where `0` disables snapshot deadlines, and
 `--rounds` sets the number of rounds (12 by default). The harness enables stale stream recovery
-with a 20-second threshold, since the venue pushes `l2Book` about every five seconds.
+with a 20-second threshold.
 
 The harness requires the mainnet WebSocket stream and the public info API. See
 [Stress harnesses](../developer_guide/spec_data_testing.md#stress-harnesses) for the shared flags

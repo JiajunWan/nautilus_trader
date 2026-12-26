@@ -24,7 +24,7 @@
 use std::time::{Duration, Instant};
 use std::{
     any::Any,
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     fmt::{Debug, Display},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::{Rc, Weak},
@@ -65,7 +65,7 @@ use nautilus_execution::models::fill::FillModelHandle;
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Data, DataBatch, DataRef, HasTsInit},
-    enums::{AccountType, AggregationSource, BookType},
+    enums::{AccountType, AggregationSource, BarIntervalType, BookType, PriceType},
     identifiers::{AccountId, ClientId, ComponentId, InstrumentId, StrategyId, TraderId, Venue},
     instruments::{Instrument, InstrumentAny},
     position::Position,
@@ -666,7 +666,7 @@ impl BacktestEngine {
     fn register_data_instrument(
         &mut self,
         item: DataRef<'_>,
-        last_instrument: &mut Option<InstrumentId>,
+        last_instrument: &mut Option<(InstrumentId, bool)>,
     ) {
         if is_defi(item) {
             return;
@@ -678,17 +678,21 @@ impl BacktestEngine {
         }
 
         let instr_id = item.instrument_id();
-
         if matches!(item, DataRef::Instrument(_)) {
-            // Definition-only chunks do not require book data
             self.add_market_data_client_if_not_exists(instr_id.venue);
             return;
         }
 
-        if *last_instrument != Some(instr_id) {
-            self.replay_metadata.has_data.insert(instr_id);
+        if last_instrument.is_none_or(|(id, _)| id != instr_id) {
             self.add_market_data_client_if_not_exists(instr_id.venue);
-            *last_instrument = Some(instr_id);
+            *last_instrument = Some((instr_id, false));
+        }
+
+        if let Some((_, has_data @ false)) = last_instrument
+            && !is_index_reference(item)
+        {
+            self.replay_metadata.has_data.insert(instr_id);
+            *has_data = true;
         }
 
         if item.is_order_book_data() {
@@ -1077,16 +1081,7 @@ impl BacktestEngine {
             return Err(e);
         }
 
-        // Drain on_start data subscriptions so aggregators subscribe before the first data
-        // point, else internal aggregation drops the first tick. Trading/exec stay queued
-        loop {
-            self.drain_data_commands()?;
-            let callbacks_pending = actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)?;
-            if data_cmd_queue_is_empty() && !callbacks_pending {
-                break;
-            }
-        }
-
+        self.drain_startup_data_commands()?;
         self.log_pre_run();
         Ok(())
     }
@@ -1114,6 +1109,8 @@ impl BacktestEngine {
             self.last_ns = start_ns;
         }
 
+        let mut ran_pre_data_timers = false;
+
         while let Some(ts_init) = self.next_replay_timestamp(streaming)? {
             if ts_init > end_ns {
                 break;
@@ -1121,6 +1118,7 @@ impl BacktestEngine {
 
             if ts_init > self.last_ns {
                 self.advance_time_impl(ts_init)?;
+                ran_pre_data_timers = self.run_pre_data_bar_timers(ts_init)?;
             }
 
             // A timer fired during clock advance may have requested shutdown,
@@ -1130,7 +1128,7 @@ impl BacktestEngine {
                 break;
             }
 
-            if !self.replay_data_row(ts_init)? {
+            if !self.replay_data_row(ts_init, ran_pre_data_timers)? {
                 continue;
             }
 
@@ -1175,7 +1173,11 @@ impl BacktestEngine {
         }
     }
 
-    fn replay_data_row(&mut self, ts_init: UnixNanos) -> anyhow::Result<bool> {
+    fn replay_data_row(
+        &mut self,
+        ts_init: UnixNanos,
+        ran_pre_data_timers: bool,
+    ) -> anyhow::Result<bool> {
         let settlement_scope = {
             let Some(mut data) = self.data_iterator.peek() else {
                 return Ok(false);
@@ -1217,7 +1219,18 @@ impl BacktestEngine {
             .peek()
             .is_none_or(|next| next.ts_init() > prev_last_ns)
         {
-            self.flush_accumulator_events(prev_last_ns)?;
+            let timer_scope = if ran_pre_data_timers {
+                SettlementScope::All
+            } else {
+                SettlementScope::Data(None)
+            };
+
+            self.flush_accumulator_events(prev_last_ns, timer_scope)?;
+            let settlement_scope = match timer_scope {
+                SettlementScope::All => timer_scope,
+                SettlementScope::Data(_) => settlement_scope,
+            };
+
             self.finalize_timestamp(prev_last_ns, settlement_scope)?;
         }
 
@@ -1278,12 +1291,16 @@ impl BacktestEngine {
             end_ns
         };
 
-        self.flush_accumulator_events(flush_ts)?;
+        self.flush_accumulator_events(flush_ts, SettlementScope::Data(None))?;
 
         Ok(())
     }
 
     fn settlement_scope(data: DataRef<'_>) -> SettlementScope {
+        if is_index_reference(data) {
+            return SettlementScope::Data(None);
+        }
+
         match data {
             DataRef::BookDelta(_)
             | DataRef::BookDeltas(_)
@@ -1555,7 +1572,7 @@ impl BacktestEngine {
                 self.end_ns
             };
 
-            if let Err(e) = self.flush_accumulator_events(flush_ts) {
+            if let Err(e) = self.flush_accumulator_events(flush_ts, SettlementScope::Data(None)) {
                 if self.funding_error.is_some()
                     || self
                         .venues
@@ -2325,11 +2342,9 @@ impl BacktestEngine {
     ) -> anyhow::Result<()> {
         if matches!(
             data,
-            DataRef::Instrument(_)
-                | DataRef::IndexPrice(_)
-                | DataRef::OptionGreeks(_)
-                | DataRef::Custom(_)
-        ) {
+            DataRef::Instrument(_) | DataRef::OptionGreeks(_) | DataRef::Custom(_)
+        ) || is_index_reference(data)
+        {
             return Ok(());
         }
 
@@ -2425,7 +2440,8 @@ impl BacktestEngine {
             .peek_next_time()
             .filter(|ts_event| *ts_event <= ts_before)
         {
-            let settlement_scope = self.run_timer_handlers_at(ts_event)?;
+            let settlement_scope =
+                self.run_timer_handlers_at(ts_event, SettlementScope::Data(None))?;
 
             if self.kernel.is_shutdown_requested() {
                 self.accumulator.clear();
@@ -2457,7 +2473,11 @@ impl BacktestEngine {
         Ok(())
     }
 
-    fn flush_accumulator_events(&mut self, ts_now: UnixNanos) -> anyhow::Result<()> {
+    fn flush_accumulator_events(
+        &mut self,
+        ts_now: UnixNanos,
+        scope_at_limit: SettlementScope,
+    ) -> anyhow::Result<()> {
         // Bail after shutdown so handler-scheduled alerts do not fire post-stop
         if self.kernel.is_shutdown_requested() {
             self.accumulator.clear();
@@ -2467,13 +2487,18 @@ impl BacktestEngine {
         let last_ns = self.last_ns;
 
         self.accumulate_time_events(ts_now);
-
         while let Some(ts_event) = self
             .accumulator
             .peek_next_time()
             .filter(|ts_event| *ts_event <= ts_now)
         {
-            let settlement_scope = self.run_timer_handlers_at(ts_event)?;
+            let prior_scope = if ts_event == ts_now {
+                scope_at_limit
+            } else {
+                SettlementScope::Data(None)
+            };
+
+            let settlement_scope = self.run_timer_handlers_at(ts_event, prior_scope)?;
 
             if self.kernel.is_shutdown_requested() {
                 self.accumulator.clear();
@@ -2497,8 +2522,50 @@ impl BacktestEngine {
         Ok(())
     }
 
+    fn run_pre_data_bar_timers(&mut self, ts_now: UnixNanos) -> anyhow::Result<bool> {
+        if self.kernel.is_shutdown_requested() || self.accumulator.peek_next_time() != Some(ts_now)
+        {
+            return Ok(false);
+        }
+
+        let handlers = {
+            let data_engine = self.kernel.data_engine.borrow();
+            if data_engine.config().time_bars_interval_type != BarIntervalType::RightOpen {
+                return Ok(false);
+            }
+
+            let replayed = OnceCell::new();
+            self.accumulator.take_at(ts_now, |handler| {
+                data_engine.is_time_bar_close_before_data(handler, |bar_type| {
+                    replayed
+                        .get_or_init(|| self.data_iterator.internal_bar_types_at(ts_now))
+                        .contains(&bar_type)
+                })
+            })
+        };
+
+        let ran = !handlers.is_empty();
+
+        for handler in handlers {
+            handler.run();
+
+            if self.iteration == 0 {
+                self.drain_startup_data_commands()?;
+            } else {
+                self.drain_command_queues()?;
+            }
+
+            if self.kernel.is_shutdown_requested() {
+                self.accumulator.clear();
+                break;
+            }
+        }
+
+        Ok(ran)
+    }
+
     fn process_next_timer(&mut self) -> anyhow::Result<bool> {
-        self.flush_accumulator_events(self.last_ns)?;
+        self.flush_accumulator_events(self.last_ns, SettlementScope::Data(None))?;
 
         if self.kernel.is_shutdown_requested() {
             return Ok(true);
@@ -2512,15 +2579,18 @@ impl BacktestEngine {
             Some(t) if t > self.end_ns => Ok(true),
             Some(t) => {
                 self.last_ns = t;
-                self.flush_accumulator_events(t)?;
+                self.flush_accumulator_events(t, SettlementScope::Data(None))?;
                 Ok(false)
             }
         }
     }
 
-    fn run_timer_handlers_at(&mut self, ts_event: UnixNanos) -> anyhow::Result<SettlementScope> {
+    fn run_timer_handlers_at(
+        &mut self,
+        ts_event: UnixNanos,
+        mut settlement_scope: SettlementScope,
+    ) -> anyhow::Result<SettlementScope> {
         self.last_ns = ts_event;
-        let mut settlement_scope = SettlementScope::Data(None);
 
         while self.accumulator.peek_next_time() == Some(ts_event) {
             let handler = self
@@ -2561,12 +2631,8 @@ impl BacktestEngine {
             }
 
             self.accumulate_time_events(ts_now);
-
             if self.accumulator.peek_next_time() == Some(ts_now) {
-                if matches!(self.run_timer_handlers_at(ts_now)?, SettlementScope::All) {
-                    settlement_scope = SettlementScope::All;
-                }
-
+                settlement_scope = self.run_timer_handlers_at(ts_now, settlement_scope)?;
                 continue;
             }
 
@@ -2961,6 +3027,17 @@ impl BacktestEngine {
             }
         }
         Ok(())
+    }
+
+    fn drain_startup_data_commands(&self) -> anyhow::Result<()> {
+        // Activate subscriptions before the first row and leave startup orders queued
+        loop {
+            self.drain_data_commands()?;
+            let callbacks_pending = actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)?;
+            if data_cmd_queue_is_empty() && !callbacks_pending {
+                return Ok(());
+            }
+        }
     }
 
     #[cfg_attr(
@@ -3441,6 +3518,11 @@ fn is_defi(data: DataRef<'_>) -> bool {
     }
 }
 
+fn is_index_reference(data: DataRef<'_>) -> bool {
+    matches!(data, DataRef::IndexPrice(_))
+        || matches!(data, DataRef::Bar(bar) if bar.bar_type.spec().price_type == PriceType::Index)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{cell::Cell, rc::Rc};
@@ -3494,11 +3576,14 @@ mod tests {
         types::{AccountBalance, MarginBalance},
     };
     use nautilus_model::{
-        data::{Data, IndexPriceUpdate, InstrumentClose, InstrumentStatus, QuoteTick},
+        data::{
+            Bar, BarSpecification, BarType, Data, IndexPriceUpdate, InstrumentClose,
+            InstrumentStatus, QuoteTick,
+        },
         enums::{
-            AccountType, BookType, ContingencyType, InstrumentCloseType, LiquiditySide,
-            MarketStatus, MarketStatusAction, OmsType, OrderSide, OrderStatus, OrderType,
-            PositionSide, TimeInForce, TriggerType,
+            AccountType, BarAggregation, BookType, ContingencyType, InstrumentCloseType,
+            LiquiditySide, MarketStatus, MarketStatusAction, OmsType, OrderSide, OrderStatus,
+            OrderType, PositionSide, TimeInForce, TriggerType,
         },
         events::{OrderEventAny, order::spec::OrderUpdatedSpec},
         identifiers::{
@@ -5538,6 +5623,131 @@ mod tests {
     }
 
     #[rstest]
+    fn test_index_references_leave_resting_order_and_execution_book_unchanged(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+    ) {
+        let engine = create_immediate_engine(&crypto_perpetual_ethusdt);
+        let id = crypto_perpetual_ethusdt.id;
+        let exchange = &engine.venues[&id.venue];
+
+        let bar = |aggregation, source, price, ts| {
+            let price = Price::from(price);
+
+            Bar::new(
+                BarType::new(
+                    id,
+                    BarSpecification::new(1, aggregation, source),
+                    AggregationSource::External,
+                ),
+                price,
+                price,
+                price,
+                price,
+                Quantity::from("10.000"),
+                ts,
+                ts,
+            )
+        };
+
+        let last = bar(BarAggregation::Hour, PriceType::Last, "1010.00", 1.into());
+        exchange.borrow_mut().process_bar(last).unwrap();
+
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(engine.trader_id())
+            .instrument_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.000"))
+            .price(Price::from("1000.00"))
+            .build();
+        let order_id = order.client_order_id();
+        engine
+            .kernel
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        send_execution_command(TradingCommand::SubmitOrder(create_submit_order_command(
+            &order,
+        )));
+        engine.drain_command_queues().unwrap();
+
+        let book_before = {
+            let exchange = exchange.borrow();
+            let book = exchange.get_book(id).unwrap();
+
+            (
+                book.best_bid_price(),
+                book.best_ask_price(),
+                book.update_count,
+            )
+        };
+
+        let index = bar(BarAggregation::Minute, PriceType::Index, "990.00", 2.into());
+        exchange.borrow_mut().process_bar(index).unwrap();
+        let mut processed = AHashSet::new();
+
+        for row in [
+            Data::Bar(index),
+            Data::IndexPrice(IndexPriceUpdate::new(
+                id,
+                Price::from("985.00"),
+                3.into(),
+                3.into(),
+            )),
+        ] {
+            let data = DataRef::from(&row);
+            assert!(matches!(
+                BacktestEngine::settlement_scope(data),
+                SettlementScope::Data(None)
+            ));
+            BacktestEngine::route_data_to_exchange(
+                &engine.venues,
+                &mut processed,
+                &engine.kernel.clock,
+                data,
+            )
+            .unwrap();
+        }
+
+        {
+            let exchange = exchange.borrow();
+            let book = exchange.get_book(id).unwrap();
+            assert_eq!(
+                (
+                    book.best_bid_price(),
+                    book.best_ask_price(),
+                    book.update_count
+                ),
+                book_before,
+            );
+        }
+
+        assert_eq!(
+            engine
+                .kernel
+                .cache
+                .borrow()
+                .order(&order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Accepted,
+        );
+
+        let last = bar(BarAggregation::Hour, PriceType::Last, "995.00", 4.into());
+        exchange.borrow_mut().process_bar(last).unwrap();
+        assert_eq!(
+            engine
+                .kernel
+                .cache
+                .borrow()
+                .order(&order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Filled,
+        );
+    }
+
+    #[rstest]
     fn test_immediate_cancel_of_order_with_deferred_acceptance(
         #[values(
             DeferredAcceptance::Initialized,
@@ -5968,12 +6178,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case::strategy(&["ROLL"], true)]
-    #[case::snapshots(&["portfolio_equity_curve.SIM-001", "portfolio_snapshot.SIM-001"], false)]
-    #[case::strategy_first(&["a_strategy", "portfolio_equity_curve.SIM-001"], true)]
-    #[case::strategy_last(&["portfolio_equity_curve.SIM-001", "z_strategy"], true)]
+    #[case::strategy(&["ROLL"], SettlementScope::Data(None), true)]
+    #[case::snapshots(
+        &["portfolio_equity_curve.SIM-001", "portfolio_snapshot.SIM-001"],
+        SettlementScope::Data(None),
+        false
+    )]
+    #[case::strategy_first(
+        &["a_strategy", "portfolio_equity_curve.SIM-001"],
+        SettlementScope::Data(None),
+        true
+    )]
+    #[case::strategy_last(
+        &["portfolio_equity_curve.SIM-001", "z_strategy"],
+        SettlementScope::Data(None),
+        true
+    )]
+    #[case::snapshots_after_bar(&["portfolio_snapshot.SIM-001"], SettlementScope::All, true)]
     fn test_timer_handler_sets_last_ns_to_fire_time(
         #[case] timer_names: &[&str],
+        #[case] prior_scope: SettlementScope,
         #[case] settle_all: bool,
     ) {
         let mut engine = create_engine();
@@ -6011,7 +6235,9 @@ mod tests {
             );
         }
 
-        let settlement_scope = engine.run_timer_handlers_at(UnixNanos::from(20)).unwrap();
+        let settlement_scope = engine
+            .run_timer_handlers_at(UnixNanos::from(20), prior_scope)
+            .unwrap();
 
         assert_eq!(fired.get(), timer_names.len());
         assert_eq!(engine.last_ns, UnixNanos::from(20));
@@ -6067,7 +6293,9 @@ mod tests {
             engine.end_ns = UnixNanos::from(200);
             assert!(engine.process_next_timer().unwrap());
         } else {
-            engine.flush_accumulator_events(ts_now).unwrap();
+            engine
+                .flush_accumulator_events(ts_now, SettlementScope::Data(None))
+                .unwrap();
         }
 
         assert!(fired.get());

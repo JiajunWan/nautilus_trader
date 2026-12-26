@@ -16,8 +16,6 @@
 //! Wire frames and handler-output message types for Lighter streams.
 
 use ahash::AHashMap;
-#[cfg(test)]
-use nautilus_core::string::secret::REDACTED;
 use nautilus_core::{
     serialization::{
         deserialize_decimal, deserialize_decimal_from_str, deserialize_decimal_native,
@@ -82,6 +80,7 @@ pub enum NautilusWsMessage {
         market_id: i64,
     },
     ExecutionReports(Vec<ExecutionReport>),
+    AccountOrdersSnapshot(Vec<LighterOrder>),
     PositionSnapshot {
         reports: Vec<PositionStatusReport>,
         skipped_market_ids: Vec<i64>,
@@ -91,8 +90,19 @@ pub enum NautilusWsMessage {
         closed_market_ids: Vec<i64>,
         skipped_market_ids: Vec<i64>,
     },
-    BinaryOptionPositions {
-        positions: Option<Vec<LighterBinaryOptionPosition>>,
+    BinaryOptionPositionSnapshot {
+        reports: Vec<PositionStatusReport>,
+        positions: Vec<LighterBinaryOptionPosition>,
+        closed_market_ids: Vec<i64>,
+        skipped_market_ids: Vec<i64>,
+    },
+    BinaryOptionPositionUpdate {
+        reports: Vec<PositionStatusReport>,
+        positions: Vec<LighterBinaryOptionPosition>,
+        closed_market_ids: Vec<i64>,
+        skipped_market_ids: Vec<i64>,
+    },
+    BinaryOptionPositionMalformed {
         is_snapshot: bool,
     },
     AccountState(Box<AccountState>),
@@ -221,6 +231,7 @@ pub enum SendTxRejectionSource {
 pub enum ExecutionReport {
     Order(LighterOrder),
     Fill(LighterTrade),
+    Settlement(LighterTrade),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -689,10 +700,12 @@ pub enum LighterWsFrame {
         nonce: i64,
         orders: AHashMap<Ustr, Vec<LighterOrder>>,
     },
-    #[serde(
-        rename = "update/account_all_orders",
-        alias = "subscribed/account_all_orders"
-    )]
+    #[serde(rename = "subscribed/account_all_orders")]
+    AccountAllOrdersSnapshot {
+        channel: Ustr,
+        orders: AHashMap<Ustr, Vec<LighterOrder>>,
+    },
+    #[serde(rename = "update/account_all_orders")]
     AccountAllOrders {
         channel: Ustr,
         orders: AHashMap<Ustr, Vec<LighterOrder>>,
@@ -1212,6 +1225,7 @@ where
 mod tests {
     use std::str::FromStr;
 
+    use nautilus_core::string::secret::REDACTED;
     use rstest::rstest;
     use rust_decimal_macros::dec;
     use serde_json::Value;
@@ -2010,12 +2024,12 @@ mod tests {
         .unwrap();
 
         match frame {
-            LighterWsFrame::AccountAllOrders { orders, .. } => {
+            LighterWsFrame::AccountAllOrdersSnapshot { orders, .. } => {
                 let order = &orders.get(&Ustr::from("3")).unwrap()[0];
                 assert_eq!(order.side, None);
                 assert!(!order.is_ask);
             }
-            _ => panic!("expected account all orders frame"),
+            _ => panic!("expected account all orders snapshot frame, was {frame:?}"),
         }
     }
 

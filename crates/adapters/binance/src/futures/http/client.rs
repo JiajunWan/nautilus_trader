@@ -37,7 +37,7 @@ use nautilus_model::{
     data::{Bar, BarType, BookOrder, FundingRateUpdate, TradeTick},
     enums::{
         AggregationSource, AggressorSide, BarAggregation, BookType, MarketStatusAction, OrderSide,
-        OrderType, TimeInForce,
+        OrderType, PriceType, TimeInForce,
     },
     events::{AccountState, OrderDeniedReason},
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
@@ -3103,6 +3103,31 @@ impl BinanceFuturesHttpClient {
         quantity: Quantity,
         price: Price,
     ) -> anyhow::Result<OrderStatusReport> {
+        self.modify_order_with_reduce_only(
+            account_id,
+            instrument_id,
+            venue_order_id,
+            client_order_id,
+            order_side,
+            quantity,
+            price,
+            false,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn modify_order_with_reduce_only(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        venue_order_id: Option<VenueOrderId>,
+        client_order_id: Option<ClientOrderId>,
+        order_side: OrderSide,
+        quantity: Quantity,
+        price: Price,
+        reduce_only: bool,
+    ) -> anyhow::Result<OrderStatusReport> {
         anyhow::ensure!(
             venue_order_id.is_some() || client_order_id.is_some(),
             "Either venue_order_id or client_order_id must be provided"
@@ -3126,6 +3151,8 @@ impl BinanceFuturesHttpClient {
             side: binance_side,
             quantity: quantity.to_string(),
             price: price.to_string(),
+            reduce_only: (reduce_only && self.product_type == BinanceProductType::UsdM)
+                .then(|| "true".to_string()),
             recv_window: None,
         };
 
@@ -3774,6 +3801,12 @@ impl BinanceFuturesHttpClient {
         );
 
         let spec = bar_type.spec();
+        anyhow::ensure!(
+            !matches!(spec.price_type, PriceType::Mark | PriceType::Index),
+            "Binance Futures trade klines do not support {} bars",
+            spec.price_type
+        );
+
         let step = spec.step.get();
         let interval = match spec.aggregation {
             BarAggregation::Second => {
@@ -4276,6 +4309,29 @@ mod tests {
     use tokio_util::bytes::Bytes;
 
     use super::*;
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    #[tokio::test]
+    async fn test_request_bars_rejects_reference_candles(#[case] price_type: &str) {
+        let error = create_test_client()
+            .request_bars(
+                BarType::from(
+                    format!("BTCUSDT-PERP.BINANCE-1-MINUTE-{price_type}-EXTERNAL").as_str(),
+                ),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Binance Futures trade klines do not support {price_type} bars")
+        );
+    }
     use crate::common::{enums::BinanceTradingStatus, failure::classify_futures_http_failure};
 
     #[rstest]

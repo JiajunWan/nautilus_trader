@@ -73,7 +73,7 @@ use crate::{
             bar_type_to_interval, derive_trigger_limit_price, determine_order_list_grouping,
             extract_error_message, extract_inner_error, extract_inner_errors,
             normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
-            time_in_force_to_hyperliquid_tif,
+            time_in_force_to_hyperliquid_tif, validate_market_order_time_in_force,
         },
     },
     config::HyperliquidBookFeed,
@@ -116,8 +116,14 @@ static NEXT_WEBSOCKET_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 /// evictions self-recover (see GH-3972 cancel-replace drain path).
 pub(super) const CLOID_CACHE_CAPACITY: usize = 10_000;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CloidMapping {
+    pub(super) client_order_id: ClientOrderId,
+    pub(super) reduce_only: Option<bool>,
+}
+
 /// Shared cloid -> `ClientOrderId` cache used by the WS handler.
-pub(super) type CloidCache = Arc<Mutex<FifoCacheMap<Ustr, ClientOrderId, CLOID_CACHE_CAPACITY>>>;
+pub(super) type CloidCache = Arc<Mutex<FifoCacheMap<Ustr, CloidMapping, CLOID_CACHE_CAPACITY>>>;
 
 /// Represents the different data types available from asset context subscriptions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -774,6 +780,11 @@ impl HyperliquidWebSocketClient {
     /// order), or `None` when the venue deferred the order without an oid (for
     /// example a `waitingForFill` trigger child): the order stays `SUBMITTED`
     /// until the user-events stream delivers the first `OrderAccepted`.
+    /// A `Market`, `StopMarket`, or `MarketIfTouched` order with `Fok` fails before posting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the order is invalid, the request fails, or the venue rejects the order.
     #[allow(
         clippy::too_many_arguments,
         reason = "matches the Python and HTTP order submit surface"
@@ -853,7 +864,11 @@ impl HyperliquidWebSocketClient {
         };
 
         if let Some(cloid) = order.cloid {
-            self.cache_cloid_mapping(Ustr::from(&cloid.to_hex()), client_order_id);
+            self.cache_order_cloid_mapping(
+                Ustr::from(&cloid.to_hex()),
+                client_order_id,
+                Some(reduce_only),
+            );
         }
         let action = HyperliquidExchangeAction::Order {
             orders: vec![order],
@@ -888,6 +903,7 @@ impl HyperliquidWebSocketClient {
     /// order. Deferred trigger children of a `normalTpsl` bracket are absent
     /// from the result; they stay `SUBMITTED` until the user-events stream
     /// delivers an `OrderAccepted` with the real oid.
+    /// A `Market`, `StopMarket`, or `MarketIfTouched` order with `Fok` prevents posting the batch.
     ///
     /// # Errors
     ///
@@ -911,6 +927,8 @@ impl HyperliquidWebSocketClient {
                 )));
             }
 
+            validate_market_order_time_in_force(order.order_type(), order.time_in_force())
+                .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
             let instrument_id = order.instrument_id();
             let symbol = instrument_id.symbol.inner();
             let asset = signer.get_asset_index_for_symbol(symbol).ok_or_else(|| {
@@ -935,7 +953,11 @@ impl HyperliquidWebSocketClient {
         for (request, client_order_id) in hyperliquid_orders.iter_mut().zip(client_order_ids) {
             let cloid = signer.get_or_generate_client_order_id_cloid(client_order_id);
             request.cloid = Some(cloid);
-            self.cache_cloid_mapping(Ustr::from(&cloid.to_hex()), client_order_id);
+            self.cache_order_cloid_mapping(
+                Ustr::from(&cloid.to_hex()),
+                client_order_id,
+                Some(request.reduce_only),
+            );
         }
 
         let grouping =
@@ -1224,6 +1246,10 @@ impl HyperliquidWebSocketClient {
     }
 
     /// Modify an order through the Hyperliquid WebSocket post API.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a `Market`, `StopMarket`, or `MarketIfTouched` replacement uses `Fok`.
     #[allow(
         clippy::too_many_arguments,
         reason = "matches the Python and HTTP order modify surface"
@@ -1294,7 +1320,11 @@ impl HyperliquidWebSocketClient {
         };
 
         if let Some((client_order_id, cloid)) = cloid {
-            self.cache_cloid_mapping(Ustr::from(&cloid.to_hex()), client_order_id);
+            self.cache_order_cloid_mapping(
+                Ustr::from(&cloid.to_hex()),
+                client_order_id,
+                Some(reduce_only),
+            );
         }
         let action = HyperliquidExchangeAction::Modify {
             modify: HyperliquidExchangeModifyOrderRequest { oid, order },
@@ -1485,8 +1515,31 @@ impl HyperliquidWebSocketClient {
     /// This writes directly to a shared cache that the handler reads from, avoiding any
     /// race conditions between caching and WebSocket message processing.
     pub fn cache_cloid_mapping(&self, cloid: Ustr, client_order_id: ClientOrderId) {
+        self.cache_order_cloid_mapping(cloid, client_order_id, None);
+    }
+
+    pub(crate) fn cache_order_cloid_mapping(
+        &self,
+        cloid: Ustr,
+        client_order_id: ClientOrderId,
+        reduce_only: Option<bool>,
+    ) {
         log::debug!("Caching cloid mapping: {cloid} -> {client_order_id}");
-        self.cloid_cache.lock().insert(cloid, client_order_id);
+        let mut cache = self.cloid_cache.lock();
+        let reduce_only = reduce_only.or_else(|| {
+            cache
+                .get(&cloid)
+                .filter(|entry| entry.client_order_id == client_order_id)
+                .and_then(|entry| entry.reduce_only)
+        });
+
+        cache.insert(
+            cloid,
+            CloidMapping {
+                client_order_id,
+                reduce_only,
+            },
+        );
     }
 
     /// Removes a cloid mapping from the cache.
@@ -1523,7 +1576,10 @@ impl HyperliquidWebSocketClient {
     /// Returns `Some(ClientOrderId)` if the mapping exists, `None` otherwise.
     #[must_use]
     pub fn get_cloid_mapping(&self, cloid: &Ustr) -> Option<ClientOrderId> {
-        self.cloid_cache.lock().get(cloid).copied()
+        self.cloid_cache
+            .lock()
+            .get(cloid)
+            .map(|entry| entry.client_order_id)
     }
 
     /// Gets an instrument from the cache by ID.
@@ -2802,6 +2858,9 @@ fn hyperliquid_order_kind(
     normalize_prices_enabled: bool,
     price_precision: Option<u8>,
 ) -> HyperliquidResult<HyperliquidExchangeOrderKind> {
+    validate_market_order_time_in_force(order_type, time_in_force)
+        .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
+
     match order_type {
         OrderType::Market => Ok(HyperliquidExchangeOrderKind::Limit {
             limit: HyperliquidExchangeLimitParams {

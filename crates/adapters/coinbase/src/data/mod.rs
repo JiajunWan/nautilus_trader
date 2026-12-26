@@ -48,7 +48,7 @@ use nautilus_common::{
 };
 use nautilus_core::{
     AtomicMap,
-    datetime::datetime_to_unix_nanos,
+    datetime::{datetime_to_unix_nanos, try_datetime_to_unix_nanos},
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::{
@@ -57,7 +57,7 @@ use nautilus_live::{
     task::{TaskGroup, TaskGroupGuard, TaskSpawner},
 };
 use nautilus_model::{
-    data::{Data, InstrumentStatus, OrderBookDeltas},
+    data::{Data, InstrumentStatus, OrderBookDeltas, bar::BAR_SPEC_5_MINUTE_LAST},
     enums::{BarAggregation, BookAction, BookType},
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -973,8 +973,14 @@ impl DataClient for CoinbaseDataClient {
 
     fn subscribe_bars(&mut self, subscription: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&subscription.bar_types, |bar_type| {
-            let instrument_id = bar_type.instrument_id();
+            anyhow::ensure!(
+                bar_type.is_standard()
+                    && bar_type.is_externally_aggregated()
+                    && bar_type.spec() == BAR_SPEC_5_MINUTE_LAST,
+                "Coinbase live bars require {BAR_SPEC_5_MINUTE_LAST}-EXTERNAL, received {bar_type}",
+            );
 
+            let instrument_id = bar_type.instrument_id();
             if !self.instruments.contains_key(&instrument_id) {
                 anyhow::bail!(InstrumentLookupError::not_found(instrument_id));
             }
@@ -1407,13 +1413,16 @@ impl DataClient for CoinbaseDataClient {
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let limit = request.limit.map_or(100, |n| n.get() as u32);
-        let start_nanos = datetime_to_unix_nanos(request.start);
-        let end_nanos = datetime_to_unix_nanos(request.end);
+        let start_nanos = request.start.map(try_datetime_to_unix_nanos).transpose()?;
+        let end_nanos = request.end.map(try_datetime_to_unix_nanos).transpose()?;
         let params = request.params;
         let clock = self.clock;
 
         self.spawn_command(async move {
-            match http.get_market_trades(&product_id, limit).await {
+            match http
+                .get_market_trades_in_range(&product_id, limit, start_nanos, end_nanos)
+                .await
+            {
                 Ok(json) => {
                     let ticker: TickerResponse = match serde_json::from_value(json) {
                         Ok(r) => r,
@@ -1424,6 +1433,8 @@ impl DataClient for CoinbaseDataClient {
                     };
 
                     let ts_init = clock.get_time_ns();
+                    let is_bounded = start_nanos.is_some() || end_nanos.is_some();
+
                     let mut trades: Vec<_> = ticker
                         .trades
                         .iter()
@@ -1437,6 +1448,18 @@ impl DataClient for CoinbaseDataClient {
                             )
                             .map_err(|e| log::warn!("Failed to parse trade: {e}"))
                             .ok()
+                        })
+                        .filter(|trade| {
+                            start_nanos.is_none_or(|start| trade.ts_event >= start)
+                                && end_nanos.is_none_or(|end| trade.ts_event <= end)
+                        })
+                        .map(|mut trade| {
+                            // The data engine trims bounded responses on ts_init
+                            if is_bounded {
+                                trade.ts_init = trade.ts_event;
+                            }
+
+                            trade
                         })
                         .collect();
 
@@ -1570,15 +1593,74 @@ impl DataClient for CoinbaseDataClient {
 #[cfg(test)]
 mod tests {
     use nautilus_common::{
-        live::runner::set_data_event_sender, messages::data::SubscribeMarkPrices,
+        live::runner::set_data_event_sender,
+        messages::data::{SubscribeMarkPrices, SubscriptionError},
     };
     use nautilus_core::{UUID4, UnixNanos};
-    use nautilus_model::identifiers::InstrumentId;
+    use nautilus_model::{data::BarType, identifiers::InstrumentId};
     use nautilus_network::websocket::TransportBackend;
     use rstest::rstest;
 
     use super::*;
-    use crate::common::consts::COINBASE_CLIENT_ID;
+    use crate::{
+        common::{consts::COINBASE_CLIENT_ID, testing::load_test_fixture},
+        http::{models::ProductsResponse, parse::parse_instrument},
+    };
+
+    #[rstest]
+    #[case::step("BTC-USDC.COINBASE-1-MINUTE-LAST-EXTERNAL")]
+    #[case::aggregation("BTC-USDC.COINBASE-5-SECOND-LAST-EXTERNAL")]
+    #[case::price_type("BTC-USDC.COINBASE-5-MINUTE-BID-EXTERNAL")]
+    #[case::source("BTC-USDC.COINBASE-5-MINUTE-LAST-INTERNAL")]
+    #[case::composite("BTC-USDC.COINBASE-5-MINUTE-LAST-EXTERNAL@1-MINUTE-EXTERNAL")]
+    #[tokio::test]
+    async fn test_subscribe_bars_rejects_unsupported_type_without_state(#[case] bar_type: &str) {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+        let mut client =
+            CoinbaseDataClient::new(*COINBASE_CLIENT_ID, CoinbaseDataClientConfig::default())
+                .unwrap();
+        let bar_type = BarType::from(bar_type);
+        let response: ProductsResponse =
+            serde_json::from_str(&load_test_fixture("http_products.json")).unwrap();
+        let product = response
+            .products
+            .into_iter()
+            .find(|p| p.product_id == bar_type.instrument_id().symbol.inner())
+            .unwrap();
+        let instrument = parse_instrument(&product, UnixNanos::default()).unwrap();
+        apply_instrument_definitions(
+            &client.instruments,
+            &client.http_client,
+            &client.ws_client,
+            &client.data_sender,
+            &[instrument],
+            &[product],
+            true,
+        );
+
+        let cmd = SubscribeBars::new(
+            bar_type,
+            Some(*COINBASE_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let result = client.subscribe_bars(cmd);
+
+        let e = result.unwrap_err().downcast::<SubscriptionError>().unwrap();
+        assert_eq!(e.bar_types_accepted, []);
+        assert_eq!(
+            e.source.to_string(),
+            format!("Coinbase live bars require 5-MINUTE-LAST-EXTERNAL, received {bar_type}"),
+        );
+        assert_eq!(client.ws_client.subscription_aliases().len(), 0);
+        assert!(client.command_tasks.is_empty());
+        assert!(client.ws_client.subscriptions().is_empty());
+    }
 
     // Coinbase Advanced Trade does not publish live mark prices for its
     // perpetuals, so `subscribe_mark_prices` must return an explicit error
