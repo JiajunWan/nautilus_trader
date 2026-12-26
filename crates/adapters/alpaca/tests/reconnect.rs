@@ -43,7 +43,8 @@ use nautilus_common::{
     messages::{
         DataEvent, ExecutionEvent, ExecutionReport,
         execution::{
-            GenerateOrderStatusReports, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
+            GenerateFillReports, GenerateOrderStatusReports, QueryAccount, QueryOrder, SubmitOrder,
+            SubmitOrderList,
         },
     },
 };
@@ -325,6 +326,19 @@ fn order(id: &str, filled: bool) -> Value {
     })
 }
 
+fn instrument_fill_query(instrument: InstrumentId) -> GenerateFillReports {
+    GenerateFillReports::new(
+        UUID4::new(),
+        0.into(),
+        Some(instrument),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
 fn bracket_row(venue: &str, client: &str, kind: &str, side: &str, filled: bool) -> Value {
     let mut row = order(venue, filled);
     row["client_order_id"] = json!(client);
@@ -414,6 +428,7 @@ async fn exercise_group_recovery() {
     let stop = bracket_row("STOP-UUID", "BROKER-STOP", "stop", "sell", false);
     let mut root = bracket_row("ROOT-UUID", "ROOT", "limit", "buy", false);
     root["legs"] = json!([stop, profit]);
+    let detail = profit.clone();
     let (submissions, mut submitted) = mpsc::unbounded_channel();
     let (lookups, mut queried) = mpsc::unbounded_channel();
     let first_lookup = Arc::new(OnceLock::new());
@@ -432,6 +447,19 @@ async fn exercise_group_recovery() {
                 submissions.send(finish).unwrap();
                 wait.await.unwrap();
                 StatusCode::SERVICE_UNAVAILABLE
+            }),
+        )
+        .route(
+            "/v2/orders/PROFIT-UUID",
+            get(async move || Json(detail.clone())),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(|| async {
+                Json(json!([{
+                    "id":"activity", "order_id":"PROFIT-UUID", "symbol":"SPY", "side":"sell",
+                    "qty":"1", "cum_qty":"1", "price":"120", "transaction_time":TS
+                }]))
             }),
         )
         .route(
@@ -504,6 +532,14 @@ async fn exercise_group_recovery() {
         );
     }
 
+    // A position sweep cannot attribute the child until the parent binds the group.
+    let query = instrument_fill_query(instrument);
+    let task = client.generate_fill_reports_task(&query).unwrap();
+    tokio::spawn(task.collection).await.unwrap();
+    let error = (task.finish)().unwrap_err().to_string();
+    assert!(error.contains("Cannot identify the local Alpaca group member"));
+    assert!(events.try_recv().is_err());
+
     let frame = json!({"stream":"trade_updates","data":{
         "event":"fill","timestamp":TS,"qty":"1","price":"120","order":profit
     }});
@@ -539,6 +575,11 @@ async fn exercise_group_recovery() {
     assert!(
         matches!(events.recv().await, Some(ExecutionEvent::Report(ExecutionReport::Order(report))) if report.client_order_id == Some(profit_id) && report.venue_order_id.as_str()=="PROFIT-UUID")
     );
+    let task = client.generate_fill_reports_task(&query).unwrap();
+    tokio::spawn(task.collection).await.unwrap();
+    let reports = (task.finish)().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].client_order_id, Some(profit_id));
     assert!(submitted.try_recv().is_err());
     client.disconnect().await.unwrap();
     server.abort();

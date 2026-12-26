@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! End-to-end coverage for periodic order reconciliation on an active private stream.
+//! End-to-end coverage for periodic reconciliation on an active private stream.
 
 use std::sync::atomic::AtomicUsize;
 
@@ -67,7 +67,7 @@ struct OrderEvents {
     cancels: mpsc::UnboundedReceiver<OrderCanceled>,
 }
 
-fn periodic_broker(positions: Value) -> Router {
+fn account_routes() -> Router {
     Router::new()
         .route(
             "/v2/account",
@@ -75,7 +75,6 @@ fn periodic_broker(positions: Value) -> Router {
                 Json(json!({"account_number":"TEST","currency":"USD","cash":"10000"}))
             }),
         )
-        .route("/v2/positions", get(async move || Json(positions.clone())))
         .route("/v2/account/activities", get(|| async { Json(json!([])) }))
         .route(
             "/v2/assets/SPY",
@@ -86,11 +85,26 @@ fn periodic_broker(positions: Value) -> Router {
         )
 }
 
+fn periodic_broker(positions: Value) -> Router {
+    account_routes().route("/v2/positions", get(async move || Json(positions.clone())))
+}
+
+fn open_order_checks(open_check_threshold_ms: u32) -> LiveExecutionEngineConfig {
+    LiveExecutionEngineConfig {
+        reconciliation_startup_delay_secs: 0.0,
+        open_check_interval_secs: Some(0.1),
+        open_check_threshold_ms,
+        open_check_missing_retries: 1,
+        single_order_query_delay_ms: 0,
+        ..LiveExecutionEngineConfig::default()
+    }
+}
+
 fn periodic_node(
     http: &TcpListener,
     ws: &TcpListener,
     strategy_id: StrategyId,
-    open_check_threshold_ms: u32,
+    checks: LiveExecutionEngineConfig,
 ) -> (LiveNode, AccountId, OrderEvents) {
     let config = AlpacaExecutionClientConfig::builder()
         .api_key("fixture-key".into())
@@ -105,14 +119,7 @@ fn periodic_node(
     };
     let mut node = LiveNodeBuilder::from_config(node_config)
         .unwrap()
-        .with_exec_engine_config(LiveExecutionEngineConfig {
-            reconciliation_startup_delay_secs: 0.0,
-            open_check_interval_secs: Some(0.1),
-            open_check_threshold_ms,
-            open_check_missing_retries: 1,
-            single_order_query_delay_ms: 0,
-            ..LiveExecutionEngineConfig::default()
-        })
+        .with_exec_engine_config(checks)
         .add_exec_client(
             Some("ALPACA".into()),
             Box::new(AlpacaExecutionClientFactory),
@@ -346,7 +353,7 @@ async fn periodic_reconciliation_recovers_missing_oco_cancel(#[case] cancel_prof
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let strategy = StrategyId::from("PERIODIC-001");
-    let (mut node, account, mut events) = periodic_node(&http, &ws, strategy, 0);
+    let (mut node, account, mut events) = periodic_node(&http, &ws, strategy, open_order_checks(0));
     let now = get_atomic_clock_realtime().get_time_ns();
     let [profit, stop] =
         cache_oco_exits(&node, account, strategy, now - DurationNanos::from_secs(10));
@@ -579,18 +586,136 @@ async fn targeted_lookup_preserves_newer_stream_evidence(
 }
 
 #[rstest]
-#[case::empty_fill_page(true, Some(StatusCode::OK), false, false)]
-#[case::fill_read_503(true, Some(StatusCode::SERVICE_UNAVAILABLE), false, false)]
-#[case::ws_first(false, None, true, true)]
-#[case::managed_bulk(false, None, false, true)]
-#[case::managed_detail(true, None, false, true)]
+#[case::abort(true, false)]
+#[case::discard(false, false)]
+#[case::accept(false, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instrument_fill_collection_preserves_stream_delivery(
+    #[case] abort: bool,
+    #[case] accept: bool,
+) {
+    let (held, mut pending) = mpsc::unbounded_channel();
+    let app = periodic_broker(json!([]))
+        .route("/v2/orders", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/account/activities/FILL",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                assert!(!q.contains_key("order_id"));
+                hold_response(&held, ()).await;
+                Json(json!([{
+                    "id":"activity", "order_id":"TARGET", "symbol":"SPY", "side":"buy",
+                    "qty":"1", "cum_qty":"1", "price":"500", "transaction_time":TS,
+                }]))
+            }),
+        );
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let instrument = cache_spy(&cache);
+    let local = ClientOrderId::from("TARGET");
+    let cached = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument)
+        .client_order_id(local)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .build();
+    cache_accepted_order(
+        &cache,
+        cached,
+        "ALPACA-001".into(),
+        "TARGET".into(),
+        TS.parse().unwrap(),
+    );
+    let (mut client, mut socket, mut events, server) =
+        connect(app, cache, CancellationToken::new()).await;
+
+    let cmd = instrument_fill_query(instrument);
+    let task = client.generate_fill_reports_task(&cmd).unwrap();
+    let caller = std::thread::current().id();
+    let deadline = Duration::from_secs(3);
+
+    let worker = tokio::spawn(async move {
+        assert_ne!(std::thread::current().id(), caller);
+        task.collection.await;
+    });
+    let ((), release) = tokio::time::timeout(deadline, pending.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let report = if abort {
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        let _ = release.send(());
+        assert!((task.finish)().is_err());
+        None
+    } else {
+        release.send(()).unwrap();
+        tokio::time::timeout(deadline, worker)
+            .await
+            .unwrap()
+            .unwrap();
+
+        if accept {
+            let reports = (task.finish)().unwrap();
+            assert_eq!(reports.len(), 1);
+            Some(reports[0].trade_id)
+        } else {
+            drop(task.finish);
+            None
+        }
+    };
+
+    assert!(events.try_recv().is_err());
+    let row = order("TARGET", true);
+    cancels::update(&mut socket, "fill", &row).await;
+    cancels::update(&mut socket, "fill", &row).await;
+    stream_update(&mut socket, "BARRIER", false).await;
+    let mut next = async || {
+        tokio::time::timeout(deadline, events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = next().await else {
+        panic!("Expected private-stream fill");
+    };
+    assert_eq!(fill.client_order_id, local);
+    assert_eq!(fill.last_qty, Quantity::from(1));
+    if let Some(trade_id) = report {
+        assert_eq!(trade_id, fill.trade_id);
+    }
+    assert!(
+        matches!(next().await, ExecutionEvent::Report(ExecutionReport::Order(report))
+        if report.venue_order_id.as_str() == "BARRIER")
+    );
+
+    client.disconnect().await.unwrap();
+    server.abort();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FillCheck {
+    Bulk,
+    Detail,
+    Position,
+}
+
+#[rstest]
+#[case::empty_fill_page(FillCheck::Detail, Some(StatusCode::OK), false, false)]
+#[case::fill_read_503(FillCheck::Detail, Some(StatusCode::SERVICE_UNAVAILABLE), false, false)]
+#[case::ws_first(FillCheck::Bulk, None, true, true)]
+#[case::managed_bulk(FillCheck::Bulk, None, false, true)]
+#[case::managed_detail(FillCheck::Detail, None, false, true)]
+#[case::position_discrepancy(FillCheck::Position, None, false, true)]
+#[case::position_ws_first(FillCheck::Position, None, true, true)]
 #[tokio::test]
 async fn periodic_reconciliation_recovers_fills_once(
-    #[case] detail: bool,
+    #[case] check: FillCheck,
     #[case] first_empty_response: Option<StatusCode>,
     #[case] ws_first: bool,
     #[case] managed: bool,
 ) {
+    let detail = check == FillCheck::Detail;
+    let position = check == FillCheck::Position;
     let now = get_atomic_clock_realtime().get_time_ns();
     let submitted = now
         .saturating_sub(DurationNanos::from_secs(10))
@@ -622,8 +747,11 @@ async fn periodic_reconciliation_recovers_fills_once(
         "side":"buy","cum_qty":"1","price":"500","transaction_time": now.to_rfc3339()});
     let phase = Arc::new(AtomicBool::new(false));
     let listing_phase = phase.clone();
-    let listings = Arc::new(AtomicUsize::new(0));
-    let listing_count = Arc::clone(&listings);
+    let sweeps = Arc::new(AtomicUsize::new(0));
+    let listing_count = Arc::clone(&sweeps);
+    let position_count = Arc::clone(&sweeps);
+    let position_phase = phase.clone();
+    let fill_phase = phase.clone();
     let queries = Arc::new(AtomicUsize::new(0));
     let fill_queries = queries.clone();
     let details = Arc::new(AtomicUsize::new(0));
@@ -631,7 +759,21 @@ async fn periodic_reconciliation_recovers_fills_once(
     let (held, mut holding) = mpsc::unbounded_channel();
     let (del, mut deleted) = mpsc::unbounded_channel();
     let status_held = held.clone();
-    let app = periodic_broker(json!([]))
+    let app = account_routes()
+        .route(
+            "/v2/positions",
+            get(async move || {
+                if position && position_phase.load(Ordering::SeqCst) {
+                    position_count.fetch_add(1, Ordering::SeqCst);
+                    Json(json!([{
+                        "symbol":"SPY", "asset_class":"us_equity", "side":"long",
+                        "qty":"1", "avg_entry_price":"500"
+                    }]))
+                } else {
+                    Json(json!([]))
+                }
+            }),
+        )
         .route(
             "/v2/orders",
             get(move || {
@@ -676,29 +818,42 @@ async fn periodic_reconciliation_recovers_fills_once(
                 let held = held.clone();
                 let queries = fill_queries.clone();
                 async move {
-                    if let Some(id) = q.get("order_id") {
+                    if position && fill_phase.load(Ordering::SeqCst) {
+                        assert!(!q.contains_key("order_id"));
+                        assert!(q.contains_key("after") && q.contains_key("until"));
+                    } else if let Some(id) = q.get("order_id") {
                         assert_eq!(id, "TARGET");
                         assert!(!q.contains_key("after"));
-                        let attempt = queries.fetch_add(1, Ordering::SeqCst);
-                        if attempt == 0 || (attempt == 1 && first_empty_response.is_some()) {
-                            hold_response(&held, "FILL").await;
-                        }
-                        if attempt == 0
-                            && let Some(status) = first_empty_response
-                        {
-                            return (status, Json(vec![]));
-                        }
-                        (StatusCode::OK, Json(vec![fill]))
                     } else {
-                        (StatusCode::OK, Json(vec![]))
+                        return (StatusCode::OK, Json(vec![]));
                     }
+                    let attempt = queries.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 || (attempt == 1 && first_empty_response.is_some()) {
+                        hold_response(&held, "FILL").await;
+                    }
+                    if attempt == 0
+                        && let Some(status) = first_empty_response
+                    {
+                        return (status, Json(vec![]));
+                    }
+                    (StatusCode::OK, Json(vec![fill]))
                 }
             }),
         );
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let strategy_id = StrategyId::from("PERIODIC-001");
-    let (mut node, account, events) = periodic_node(&http, &ws, strategy_id, 0);
+    let checks = if position {
+        LiveExecutionEngineConfig {
+            reconciliation_startup_delay_secs: 0.0,
+            position_check_interval_secs: Some(0.1),
+            position_check_threshold_ms: 0,
+            ..LiveExecutionEngineConfig::default()
+        }
+    } else {
+        open_order_checks(0)
+    };
+    let (mut node, account, events) = periodic_node(&http, &ws, strategy_id, checks);
     let mut recv = events.fills;
     let server = tokio::spawn(axum::serve(http, app).into_future());
     let handle = node.handle();
@@ -754,7 +909,7 @@ async fn periodic_reconciliation_recovers_fills_once(
           "data": {"event": event, "order": row, "timestamp": now.to_rfc3339(), "qty": "1", "price": "500"}
       }).to_string())
         };
-        let listing_before_release = listings.load(Ordering::SeqCst);
+        let sweeps_before_release = sweeps.load(Ordering::SeqCst);
         let stream_fill = if ws_first {
             socket
                 .send(stream_message("partial_fill", &replay))
@@ -790,11 +945,12 @@ async fn periodic_reconciliation_recovers_fills_once(
         };
         assert_eq!(first.reconciliation, !ws_first);
         assert_eq!(first.last_qty, Quantity::from(1));
+        assert_eq!(first.last_px, Price::from("500"));
         assert_eq!(first.venue_order_id, VenueOrderId::from("TARGET"));
 
         // The next sweep starts after the slow report has been applied.
         if ws_first {
-            while listings.load(Ordering::SeqCst) == listing_before_release {
+            while sweeps.load(Ordering::SeqCst) == sweeps_before_release {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
@@ -895,7 +1051,8 @@ async fn periodic_reconciliation_recovers_predecessor_fill(
     } else {
         0
     };
-    let (mut node, account, events) = periodic_node(&http, &ws, strategy, threshold);
+    let (mut node, account, events) =
+        periodic_node(&http, &ws, strategy, open_order_checks(threshold));
     let mut fills = events.fills;
     let cache = node.kernel().cache();
     let local = ClientOrderId::from("A");

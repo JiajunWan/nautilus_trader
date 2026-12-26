@@ -65,7 +65,7 @@ use nautilus_model::{
     instruments::{InstrumentAny, stubs::equity_aapl},
     orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
     position::Position,
-    reports::OrderStatusReport,
+    reports::{FillReport, OrderStatusReport},
     types::{Price, Quantity},
 };
 use rstest::rstest;
@@ -97,6 +97,31 @@ fn status_query(
         None,
         None,
     )
+}
+
+fn fill_query(
+    instrument: Option<InstrumentId>,
+    venue: Option<VenueOrderId>,
+) -> GenerateFillReports {
+    GenerateFillReports::new(
+        UUID4::new(),
+        0.into(),
+        instrument,
+        venue,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+fn assert_same_fills(mut actual: Vec<FillReport>, expected: &[FillReport]) {
+    // Each query generates fresh report metadata for the same executions.
+    for (report, reference) in actual.iter_mut().zip(expected) {
+        report.report_id = reference.report_id;
+        report.ts_init = reference.ts_init;
+    }
+    assert_eq!(actual, expected);
 }
 
 async fn targeted_report(
@@ -1180,7 +1205,7 @@ fn order_row(id: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn bound_spread_status_stays_inline() {
+async fn spread_and_unscoped_fill_queries_stay_inline() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (client, cache) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
     let server = tokio::spawn(axum::serve(listener, Router::new()).into_future());
@@ -1194,6 +1219,14 @@ async fn bound_spread_status_stays_inline() {
     bind_order(&client, &cache, spread, venue, local);
     let query = status_query(spread, local, Some(venue));
     assert!(client.generate_order_status_report_task(&query).is_none());
+
+    for instrument in [None, Some(spread)] {
+        for target in [None, Some(venue)] {
+            let cmd = fill_query(instrument, target);
+            assert!(client.generate_fill_reports_task(&cmd).is_none());
+        }
+    }
+
     server.abort();
 }
 
@@ -1403,6 +1436,94 @@ async fn independent_fill_reports_keep_replacement_uuid_and_window(
         assert!(events.try_recv().is_err());
     }
     server.abort();
+}
+
+#[rstest]
+#[case::complete(StatusCode::OK)]
+#[case::missing_order(StatusCode::NOT_FOUND)]
+#[case::failed_page(StatusCode::SERVICE_UNAVAILABLE)]
+#[tokio::test]
+async fn instrument_fill_reports_filter_pages_before_order_lookups(#[case] status: StatusCode) {
+    const SYMBOL: &str = "SPY270115C00600000";
+    const TIME: &str = "2026-11-27T15:30:00Z";
+    let (lookups, mut requests) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v2/account/activities/FILL",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                assert!(!q.contains_key("order_id"));
+                let ids = match q.get("page_token").map(String::as_str) {
+                    None => 0..100,
+                    Some("99") if status == StatusCode::SERVICE_UNAVAILABLE => return Err(status),
+                    Some("99") => 100..102,
+                    cursor => panic!("Unexpected fill cursor {cursor:?}"),
+                };
+                let rows = ids.map(|id| {
+                    let (order, symbol, cumulative) = match id {
+                        99 => ("option", SYMBOL, 1),
+                        100 => ("option", SYMBOL, 2),
+                        101 => ("leg", SYMBOL, 1),
+                        _ => ("stock", "SPY", id + 1),
+                    };
+                    json!({
+                        "id":id.to_string(), "order_id":order, "symbol":symbol, "side":"buy",
+                        "qty":"1", "cum_qty":cumulative.to_string(), "price":"2.405",
+                        "transaction_time":TIME,
+                    })
+                });
+                Ok(Json(rows.collect::<Vec<_>>()))
+            }),
+        )
+        .route(
+            "/v2/orders/{id}",
+            get(async move |Path(id): Path<String>| {
+                lookups.send(id.clone()).unwrap();
+                if status == StatusCode::NOT_FOUND {
+                    return Err(status);
+                }
+                let mut order = order_row(&id);
+                order["symbol"] = json!(SYMBOL);
+                order["asset_class"] = json!("us_option");
+                order["order_class"] = json!(if id == "leg" { "mleg" } else { "simple" });
+                order["status"] = json!("filled");
+                order["qty"] = json!(if id == "leg" { "1" } else { "2" });
+                order["filled_qty"] = order["qty"].clone();
+                Ok(Json(order))
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let instrument = InstrumentId::from("SPY270115C00600000.ALPACA");
+    let mut cmd = fill_query(Some(instrument), None);
+    cmd.start = Some(TIME.parse().unwrap());
+    cmd.end = cmd.start;
+
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let inline = client.generate_fill_reports(cmd.clone()).await;
+    let worker = collect(client.generate_fill_reports_task(&cmd).unwrap()).await;
+    let ids: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+    server.abort();
+
+    if status != StatusCode::OK {
+        let error = inline.unwrap_err().to_string();
+        assert!(error.contains(&status.as_u16().to_string()));
+        assert_eq!(worker.unwrap_err().to_string(), error);
+        return;
+    }
+
+    assert_eq!(ids, ["option", "leg", "option", "leg"]);
+    let inline = inline.unwrap();
+    assert_same_fills(worker.unwrap(), &inline);
+    assert_eq!(inline.len(), 2);
+    assert_ne!(inline[0].trade_id, inline[1].trade_id);
+
+    for report in inline {
+        assert_eq!(report.venue_order_id, VenueOrderId::from("option"));
+        assert_eq!(report.instrument_id, instrument);
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(report.last_px, Price::from("2.405"));
+        assert_eq!(report.last_qty, Quantity::from(1));
+    }
 }
 
 #[rstest]
@@ -1638,8 +1759,11 @@ fn notional_row(id: &str, status: &str, filled_qty: &str, created_at: &str) -> s
     })
 }
 
+#[rstest]
 #[tokio::test]
-async fn notional_query_recovers_executions_by_uuid_before_emitting_the_order() {
+async fn notional_query_recovers_executions_by_uuid_before_emitting_the_order(
+    #[values(false, true)] worker: bool,
+) {
     const TIME: &str = "2026-11-27T15:30:00Z";
     let reads = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&reads);
@@ -1671,23 +1795,13 @@ async fn notional_query_recovers_executions_by_uuid_before_emitting_the_order() 
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let instrument = InstrumentId::from("SPY.ALPACA");
     let venue = VenueOrderId::from("cash");
-    let sweep = GenerateFillReports::new(
-        UUID4::new(),
-        0.into(),
-        Some(instrument),
-        None,
-        None,
-        None,
-        None,
-        None,
-    );
-    assert!(
-        client
-            .generate_fill_reports(sweep)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let sweep = fill_query(Some(instrument), None);
+    let fills = if worker {
+        collect(client.generate_fill_reports_task(&sweep).unwrap()).await
+    } else {
+        client.generate_fill_reports(sweep).await
+    };
+    assert!(fills.unwrap().is_empty());
     client
         .query_order(QueryOrder::new(
             TraderId::from("TEST-001"),
@@ -2019,7 +2133,12 @@ async fn replaced_order_without_current_status_is_inconclusive(
 
 #[tokio::test]
 async fn bound_fills_and_position_errors_match_inline_reports() {
+    let (lookups, mut requests) = mpsc::unbounded_channel();
     let app = Router::new()
+        .route("/v2/orders/venue", get(async move || {
+            lookups.send(()).unwrap();
+            Json(order_row("venue"))
+        }))
         .route("/v2/account/activities/FILL", get(|Query(query): Query<HashMap<String, String>>| async move {
             assert_eq!(query["order_id"], "venue");
             Json(vec![json!({"id":"fill","order_id":"venue","symbol":"SPY","qty":"1",
@@ -2035,42 +2154,24 @@ async fn bound_fills_and_position_errors_match_inline_reports() {
     let instrument = InstrumentId::from("SPY.ALPACA");
     let venue = VenueOrderId::from("venue");
     let local = ClientOrderId::from("LOCAL");
-    let cmd = GenerateFillReports::new(
-        UUID4::new(),
-        0.into(),
-        Some(instrument),
-        Some(venue),
-        None,
-        None,
-        None,
-        None,
-    );
-    assert!(client.generate_fill_reports_task(&cmd).is_none());
+    let cmd = fill_query(Some(instrument), Some(venue));
+    let unbound = client.generate_fill_reports_task(&cmd).unwrap();
+
+    tokio::spawn(unbound.collection).await.unwrap();
+    requests.try_recv().unwrap();
     bind_order(&client, &cache, instrument, venue, local);
+    let late_binding = (unbound.finish)().unwrap();
     let worker = collect(client.generate_fill_reports_task(&cmd).unwrap())
         .await
         .unwrap();
-    let mut account_query = cmd.clone();
-    account_query.venue_order_id = None;
-    assert!(client.generate_fill_reports_task(&account_query).is_none());
     let inline = client.generate_fill_reports(cmd).await.unwrap();
+    assert!(requests.try_recv().is_err());
     assert_eq!(inline.len(), 1);
-    assert_eq!(worker.len(), 1);
-    assert_eq!(worker[0].client_order_id, Some(local));
-    assert_eq!(
-        (
-            worker[0].trade_id,
-            worker[0].last_px,
-            worker[0].last_qty,
-            worker[0].ts_event
-        ),
-        (
-            inline[0].trade_id,
-            inline[0].last_px,
-            inline[0].last_qty,
-            inline[0].ts_event
-        )
-    );
+    assert_eq!(inline[0].client_order_id, Some(local));
+
+    assert_same_fills(late_binding, &inline);
+    assert_same_fills(worker, &inline);
+
     let cmd = GeneratePositionStatusReports::new(
         UUID4::new(),
         0.into(),

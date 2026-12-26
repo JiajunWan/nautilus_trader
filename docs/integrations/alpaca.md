@@ -1016,14 +1016,20 @@ in-flight order query finds a fill gap on a tracked order, it uses the same
 quantity check as reconnect recovery. It publishes available fills and leaves
 an incomplete status for a subsequent update or query.
 
-During runtime reconciliation, the live node collects positions, bulk orders with
-resolved group bindings, and fills for a specific bound single-leg order on a
-worker. It also uses a worker to check the status of a bound equity or single-leg
-option order, including a resolved group member. The node checks the current
-order identity before confirming replacements or publishing recovered fills.
-Discarded worker results leave order state unchanged. Single-order checks for
-unbound orders, pending replacements, unresolved groups and option spreads run
-on the node thread.
+During runtime reconciliation, a worker collects fill reports for a specific
+equity or single-leg option, with or without a broker order ID. For a position
+discrepancy, the worker filters account activities by instrument before looking
+up each unbound broker order at most once per query. When the node accepts the
+reports, it uses the latest order bindings to assign client order IDs. Canceling
+the query or discarding its result leaves order state and private-stream fill
+delivery unchanged. Fill queries for option spreads or without an instrument
+filter run on the node thread.
+
+The node also uses a worker for positions, bulk orders with resolved group
+bindings, and status checks for bound equity and single-leg option orders.
+It checks the current order identity before confirming replacements or
+publishing recovered fills. Single-order status checks for unbound orders,
+pending replacements, unresolved groups and option spreads run on the node thread.
 
 ### Private stream recovery
 

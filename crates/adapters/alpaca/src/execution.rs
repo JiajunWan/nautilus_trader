@@ -35,7 +35,7 @@ mod updates;
 mod combo_tests;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     fmt,
     future::Future,
     sync::{Arc, Mutex, MutexGuard},
@@ -100,7 +100,7 @@ use self::{
         replacement_request,
     },
     reconciliation::{FillScope, StartupScope},
-    reports::{BrokerOrder, FillActivity, FillProgress},
+    reports::{BrokerOrder, FillProgress},
     updates::{CancelRoute, OrderState, TradeUpdate},
 };
 use crate::{
@@ -1224,23 +1224,16 @@ impl ExecutionClient for AlpacaExecutionClient {
         if option_spread::is_spread(cmd.instrument_id?) {
             return None;
         }
-        self.order_state().ok()?.client_for(cmd.venue_order_id?)?;
+
         let http = self.http.clone();
         let command = cmd.clone();
-        let state = Arc::clone(&self.orders);
         let account_id = self.core.account_id;
+        let state = Arc::clone(&self.orders);
+        let worker_state = Arc::clone(&state);
+
         Some(ExecutionReportTask::new(
-            async move {
-                matching_fills(
-                    &http,
-                    command.instrument_id,
-                    command.venue_order_id,
-                    command.start,
-                    command.end,
-                )
-                .await
-            },
-            move |fills| finish_fill_reports(&state, account_id, fills),
+            async move { collect_fill_reports(&http, &worker_state, account_id, &command).await },
+            move |reports| finish_fill_reports(&state, reports),
         ))
     }
 
@@ -1248,11 +1241,14 @@ impl ExecutionClient for AlpacaExecutionClient {
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
-        let mut result = Vec::new();
-        if !cmd.instrument_id.is_some_and(option_spread::is_spread) {
-            let fills = supported_fills(&self.http, &self.orders, &cmd).await?;
-            result = finish_fill_reports(&self.orders, self.core.account_id, fills)?;
-        }
+        let mut result = if cmd.instrument_id.is_some_and(option_spread::is_spread) {
+            Vec::new()
+        } else {
+            let reports =
+                collect_fill_reports(&self.http, &self.orders, self.core.account_id, &cmd).await?;
+            finish_fill_reports(&self.orders, reports)?
+        };
+
         let combos =
             self.order_state()?
                 .combo_orders(cmd.instrument_id, cmd.venue_order_id, cmd.start);
@@ -1987,75 +1983,73 @@ async fn order_fills(
     Ok((fills, latest))
 }
 
-async fn matching_fills(
+async fn collect_fill_reports(
     http: &AlpacaHttpClient,
-    instrument_id: Option<InstrumentId>,
-    venue_order_id: Option<VenueOrderId>,
-    start: Option<UnixNanos>,
-    end: Option<UnixNanos>,
-) -> anyhow::Result<Vec<FillActivity>> {
-    let mut fills = reports::fills(http, venue_order_id, start, end).await?;
+    state: &Mutex<OrderState>,
+    account_id: AccountId,
+    cmd: &GenerateFillReports,
+) -> anyhow::Result<Vec<FillReport>> {
+    let mut fills = reports::fills(http, cmd.venue_order_id, cmd.start, cmd.end).await?;
     fills.retain(|fill| {
-        instrument_id.is_none_or(|id| id.symbol.as_str() == fill.symbol)
-            && venue_order_id.is_none_or(|id| id.as_str() == fill.order_id)
+        cmd.instrument_id
+            .is_none_or(|id| id.symbol.as_str() == fill.symbol)
+            && cmd
+                .venue_order_id
+                .is_none_or(|id| id.as_str() == fill.order_id)
     });
-    Ok(fills)
+
+    let targeted = cmd.venue_order_id.is_some();
+    let mut supported_by_order = HashMap::new();
+    let mut result = Vec::with_capacity(fills.len());
+
+    for fill in fills {
+        let venue_id = VenueOrderId::new_checked(&fill.order_id)?;
+        let supported = match supported_by_order.entry(venue_id) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let supported = supports_order_fills(http, state, venue_id, targeted).await?;
+                *entry.insert(supported)
+            }
+        };
+
+        if supported {
+            result.push(fill.to_report(account_id, None, now())?);
+        }
+    }
+    Ok(result)
+}
+
+async fn supports_order_fills(
+    http: &AlpacaHttpClient,
+    state: &Mutex<OrderState>,
+    venue_id: VenueOrderId,
+    targeted: bool,
+) -> anyhow::Result<bool> {
+    if lock_state(state)?.client_for(venue_id).is_some() {
+        return Ok(true);
+    }
+
+    let order = reports::exact_order(http, venue_id).await?;
+    let state = lock_state(state)?;
+    state.ensure_group_resolved(&order)?;
+    state.resolve_order(&order, None)?;
+
+    // A position sweep dispatches each execution in isolation. Import a new
+    // notional order with its fills first so no synthetic order is created.
+    Ok(order.supported() && (targeted || !order.is_notional()))
 }
 
 fn finish_fill_reports(
     state: &Mutex<OrderState>,
-    account_id: AccountId,
-    fills: Vec<FillActivity>,
+    mut reports: Vec<FillReport>,
 ) -> anyhow::Result<Vec<FillReport>> {
+    // The private stream can bind an order after collection and before the node accepts the reports
     let state = lock_state(state)?;
-    fills
-        .into_iter()
-        .map(|fill| {
-            let client_id = state.client_for(VenueOrderId::new_checked(&fill.order_id)?);
-            fill.to_report(account_id, client_id, now())
-        })
-        .collect()
-}
 
-async fn supported_fills(
-    http: &AlpacaHttpClient,
-    state: &Mutex<OrderState>,
-    cmd: &GenerateFillReports,
-) -> anyhow::Result<Vec<FillActivity>> {
-    let fills = matching_fills(
-        http,
-        cmd.instrument_id,
-        cmd.venue_order_id,
-        cmd.start,
-        cmd.end,
-    )
-    .await?;
-    let mut supported_by_order = HashMap::new();
-    let mut result = Vec::new();
-    for fill in fills {
-        let venue_id = VenueOrderId::new_checked(&fill.order_id)?;
-        let owned = lock_state(state)?.client_for(venue_id).is_some();
-        let supported = if owned {
-            true
-        } else if let Some(supported) = supported_by_order.get(&venue_id) {
-            *supported
-        } else {
-            let order = reports::exact_order(http, venue_id).await?;
-            let state = lock_state(state)?;
-            state.ensure_group_resolved(&order)?;
-            state.resolve_order(&order, None)?;
-            // A position sweep dispatches each execution in isolation. Import a new
-            // notional order with its fills first so no synthetic order is created.
-            let supported =
-                order.supported() && (cmd.venue_order_id.is_some() || !order.is_notional());
-            supported_by_order.insert(venue_id, supported);
-            supported
-        };
-        if supported {
-            result.push(fill);
-        }
+    for report in &mut reports {
+        report.client_order_id = state.client_for(report.venue_order_id);
     }
-    Ok(result)
+    Ok(reports)
 }
 
 #[cfg(test)]
