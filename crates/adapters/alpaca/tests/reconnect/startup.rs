@@ -1499,14 +1499,98 @@ async fn configured_fee_sync_publishes_upserts_and_empty_polls_on_the_node_bus()
     );
 }
 
+#[tokio::test]
+async fn startup_stream_confirmation_completes_queued_replacement() {
+    let mut original = order("A", false);
+    original["status"] = json!("replaced");
+    original["replaced_by"] = json!("B");
+    let mut current = order("B", false);
+    current["replaces"] = json!("A");
+    let mut queued = current.clone();
+    queued["status"] = json!("pending_new");
+    let (requests, mut reads) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v2/account",
+            get(async || Json(json!({"currency":"USD","cash":"10000"}))),
+        )
+        .route(
+            "/v2/orders",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                if q["status"] == "open" {
+                    return Json(vec![queued]);
+                }
+                let (release, wait) = oneshot::channel();
+                requests.send(release).unwrap();
+                wait.await.unwrap();
+                Json(vec![original, queued])
+            }),
+        )
+        .fallback(|| async { Json(json!([])) });
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut spy = equity_aapl();
+    spy.id = "SPY.ALPACA".into();
+    cache.borrow_mut().add_instrument(spy.into()).unwrap();
+    let (mut client, mut socket, mut events, server) =
+        super::connect(app, cache, super::CancellationToken::new()).await;
+    client.start().unwrap();
+    let confirm = async {
+        let release = reads.recv().await.unwrap();
+        super::cancels::update(&mut socket, "new", &current).await;
+        let Some(ExecutionEvent::Report(ExecutionReport::Order(report))) = events.recv().await
+        else {
+            panic!("Expected the replacement confirmation");
+        };
+        assert_eq!(report.venue_order_id, VenueOrderId::from("B"));
+        release.send(()).unwrap();
+    };
+    let (mass, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(client.generate_startup_mass_status(Some(5), &[]), confirm)
+    })
+    .await
+    .unwrap();
+    let mass = mass.unwrap().unwrap();
+    assert_eq!(
+        mass.order_reports()[&VenueOrderId::from("B")].order_status,
+        OrderStatus::Accepted
+    );
+    assert!(mass.reports_complete());
+    client.disconnect().await.unwrap();
+    server.abort();
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkingOrderImport {
     Startup,
+    ConfirmedReplacement,
+    Replacing,
+    ReplacingWithFill,
     PendingCancel,
     PendingCancelWithFill,
 }
 
 #[rstest]
+#[case::accepted_current_replacement(
+    "AAPL",
+    "us_equity",
+    StrategyId::from("CLAIM-001"),
+    OrderStatus::Accepted,
+    &[],
+    true,
+    WorkingOrderImport::ConfirmedReplacement
+)]
+#[case::rejected_current_replacement(
+    "AAPL",
+    "us_equity",
+    StrategyId::from("CLAIM-001"),
+    OrderStatus::Rejected,
+    &[],
+    true,
+    WorkingOrderImport::ConfirmedReplacement
+)]
+#[case::replacing_option("SPY261218C00650000", "us_option", StrategyId::from("CLAIM-001"), OrderStatus::Expired, &[], true, WorkingOrderImport::Replacing)]
+#[case::replacing_partial("AAPL", "us_equity", StrategyId::from("CLAIM-001"), OrderStatus::Canceled, &[], true, WorkingOrderImport::ReplacingWithFill)]
+#[case::replacing_stock("AAPL", "us_equity", StrategyId::from("CLAIM-001"), OrderStatus::Canceled, &[], true, WorkingOrderImport::Replacing)]
 #[case::external_stock("AAPL", "us_equity", StrategyId::external(), OrderStatus::Canceled, &[], true, WorkingOrderImport::Startup)]
 #[case::claimed_option(
     "SPY261218C00650000",
@@ -1576,7 +1660,7 @@ async fn reconnect_recovers_imported_working_order(
     #[case] symbol: &'static str,
     #[case] asset_class: &'static str,
     #[case] owner: StrategyId,
-    #[case] terminal: OrderStatus,
+    #[case] expected_status: OrderStatus,
     #[case] definition_failures: &'static [StatusCode],
     #[case] should_recover: bool,
     #[case] import: WorkingOrderImport,
@@ -1601,25 +1685,45 @@ async fn reconnect_recovers_imported_working_order(
     let submitted = get_atomic_clock_realtime()
         .get_time_ns()
         .saturating_sub(DurationNanos::from_secs(600));
-    let from_stream = import != WorkingOrderImport::Startup;
-    let with_fill = import == WorkingOrderImport::PendingCancelWithFill;
+    let from_stream = matches!(
+        import,
+        WorkingOrderImport::PendingCancel | WorkingOrderImport::PendingCancelWithFill
+    );
+    let startup_fill = import == WorkingOrderImport::ReplacingWithFill;
+    let with_fill = startup_fill || import == WorkingOrderImport::PendingCancelWithFill;
     let filled_qty = Quantity::from(u32::from(with_fill));
     let row = json!({
         "id":uuid.as_str(), "client_order_id":id.as_str(), "symbol":symbol,
         "asset_class":asset_class, "type":"limit",
+        "replaces": (import == WorkingOrderImport::ConfirmedReplacement).then_some("previous"),
         "side":"buy", "time_in_force":"gtc", "qty":if with_fill { "2" } else { "1" }, "limit_price":"1.00",
         "status":"new", "filled_qty":"0", "created_at":submitted.to_rfc3339()
     });
-    let working = row.clone();
+    let mut working = row.clone();
+    if import == WorkingOrderImport::Replacing || startup_fill {
+        working["status"] = json!("pending_replace");
+        working["replaced_by"] = json!("candidate");
+        if startup_fill {
+            working["filled_qty"] = json!("1");
+            working["filled_avg_price"] = json!("1.00");
+        }
+    }
     let stream_order = row.clone();
     let app = Router::new()
         .route("/v2/account", get(move || {
             let cash = 10_000 + account_generation.load(Ordering::SeqCst);
             async move { Json(json!({"account_number":"001","currency":"USD","cash":cash.to_string()})) }
         }))
-        .route("/v2/positions", get(|| async { Json(json!([])) }))
+        .route("/v2/positions", get(async move || Json(if startup_fill {
+            json!([{"symbol":symbol,"asset_class":asset_class,"side":"long","qty":"1","avg_entry_price":"1.00"}])
+        } else {json!([])})))
         .route("/v2/account/activities", get(|| async { Json(json!([])) }))
-        .route("/v2/account/activities/FILL", get(|Query(q): Query<HashMap<String, String>>| async move {
+        .route("/v2/account/activities/FILL", get(move |Query(q): Query<HashMap<String, String>>| async move {
+            if startup_fill && q.contains_key("order_id") {
+                assert_eq!(q["order_id"], uuid.as_str());
+                return Json(json!([{"id":"early","order_id":uuid.as_str(),"symbol":symbol,"side":"buy",
+                    "qty":"1","cum_qty":"1","price":"1.00","transaction_time":submitted.to_rfc3339()}]));
+            }
             assert!(q.contains_key("after"));
             Json(json!([]))
         }))
@@ -1649,16 +1753,27 @@ async fn reconnect_recovers_imported_working_order(
             };
             async move { Json(rows) }
         }))
-        .route("/v2/orders/{uuid}", get(move |axum::extract::Path(target): axum::extract::Path<String>| {
+        .route("/v2/orders/{uuid}", get(async move |Path(target): Path<String>| {
+            let mut row = row;
+            if target == "previous" {
+                row["id"] = json!(target);
+                row["client_order_id"] = json!("original");
+                row["limit_price"] = json!("0.99");
+                row["created_at"] = json!((submitted - DurationNanos::from_secs(60)).to_rfc3339());
+                row["status"] = json!("replaced");
+                row["replaces"] = Value::Null;
+                row["replaced_by"] = json!(uuid.as_str());
+                return Json(row);
+            }
+
             probes.send(target).unwrap();
-            let mut row = row.clone();
-            row["status"] = json!(terminal.to_string().to_lowercase());
+            row["status"] = json!(expected_status.to_string().to_lowercase());
             row["updated_at"] = json!(get_atomic_clock_realtime().get_time_ns().to_rfc3339());
             if with_fill {
                 row["filled_qty"] = json!("1");
                 row["filled_avg_price"] = json!("1.00");
             }
-            async move { Json(row) }
+            Json(row)
         }));
     let server = tokio::spawn(axum::serve(http, app).into_future());
     let mut node = LiveNodeBuilder::from_config(LiveNodeConfig {
@@ -1751,6 +1866,12 @@ async fn reconnect_recovers_imported_working_order(
             assert_eq!(order.account_id(), Some(account));
             assert_eq!(order.strategy_id(), owner);
             assert_eq!(order.venue_order_id(), Some(uuid));
+            if import == WorkingOrderImport::ConfirmedReplacement {
+                assert_eq!(
+                    order.venue_order_ids(),
+                    vec![&VenueOrderId::from("previous"), &uuid]
+                );
+            }
             assert_eq!(order.filled_qty(), filled_qty);
             assert_eq!(
                 order
@@ -1778,12 +1899,12 @@ async fn reconnect_recovers_imported_working_order(
             }
             let cache = cache.borrow();
             let order = cache.order(&id).unwrap();
-            assert_eq!(order.status(), terminal);
+            assert_eq!(order.status(), expected_status);
             assert_eq!(order.venue_order_id(), Some(uuid));
             assert_eq!(order.strategy_id(), owner);
             assert_eq!(order.trade_ids().len(), usize::from(with_fill));
             assert_eq!(order.filled_qty(), filled_qty);
-            if round == 1 {
+            if round == 1 || !expected_status.is_closed() {
                 assert_eq!(probed.try_recv().unwrap(), uuid.as_str());
             }
             assert!(probed.try_recv().is_err());

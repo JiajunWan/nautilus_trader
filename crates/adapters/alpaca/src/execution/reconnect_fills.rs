@@ -233,10 +233,12 @@ impl PendingFills {
         }
 
         if self.query_client.is_none() {
+            state.prepare_external_import(&order, &mut report);
             state.apply_snapshot(&order, &report)?;
         }
         state.remember_report_acceptance(&report);
         if self.query_client.is_some() {
+            state.observe_external_replacement(&report);
             state.remember_advanced_instructions(&order)?;
             state.observe_cancel(&order)?;
         }

@@ -461,7 +461,7 @@ impl StreamTask {
             return Ok(false);
         }
         snapshot.resolve_groups(&mut state, &self.emitter)?;
-        if !snapshot.complete {
+        if !snapshot.complete || !snapshot.replacements_complete(&state)? {
             return Ok(false);
         }
         replacements::bind_snapshot(&snapshot.orders, &mut state, &self.emitter)?;
@@ -490,12 +490,14 @@ impl StreamTask {
         }
 
         let mut predecessors = BTreeMap::new();
+        let hidden =
+            replacements::hidden_orders(snapshot.orders.values(), |id| state.is_current_venue(id))?;
         for (id, order) in snapshot.orders {
             if !order.supported() {
                 order.warn_unknown_quantity();
                 continue;
             }
-            if order.replaced_by.is_some() {
+            if hidden.contains(&id) {
                 predecessors.insert(id, order);
             } else {
                 let venue = order.venue_id()?;

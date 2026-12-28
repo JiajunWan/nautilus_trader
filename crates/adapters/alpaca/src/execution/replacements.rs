@@ -16,7 +16,7 @@
 //! Verified Alpaca replacement links, oldest order first.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Mutex,
 };
 
@@ -38,6 +38,40 @@ use crate::{
     provider::instrument_id,
 };
 
+/// Resolves pending replacements after all pages have arrived, independent of row order.
+pub(super) fn hidden_orders<'a>(
+    rows: impl IntoIterator<Item = &'a BrokerOrder> + Clone,
+    is_current: impl Fn(VenueOrderId) -> bool,
+) -> anyhow::Result<HashSet<String>> {
+    let pending: HashMap<_, _> = rows
+        .clone()
+        .into_iter()
+        .filter(|row| row.awaiting_replacement())
+        .map(|row| (row.id.as_str(), row))
+        .collect();
+    let mut hidden = HashSet::new();
+    for row in rows {
+        if row.is_replacement_proposal() {
+            if !is_current(row.venue_id()?) {
+                hidden.insert(row.id.clone());
+            }
+            continue;
+        }
+        if row.replaced_by.is_some() && !row.awaiting_replacement() && row.status != "filled" {
+            hidden.insert(row.id.clone());
+        }
+        if let Some(parent) = row.replaces.as_deref().and_then(|id| pending.get(id))
+            && (row.confirmed_predecessor().is_some() || row.status == "replaced")
+        {
+            if parent.replaced_by.is_some() {
+                check_link(parent, row)?;
+            }
+            hidden.insert(parent.id.clone());
+        }
+    }
+    Ok(hidden)
+}
+
 pub(super) struct Chain {
     pub(super) previous: Vec<BrokerOrder>,
     pub(super) current: BrokerOrder,
@@ -48,10 +82,10 @@ pub(super) async fn lookup(
     http: &AlpacaHttpClient,
     client: Option<ClientOrderId>,
     venue: Option<VenueOrderId>,
-    rows: &BTreeMap<String, BrokerOrder>,
+    snapshot: Option<&BTreeMap<String, BrokerOrder>>,
 ) -> anyhow::Result<Option<Chain>> {
     // Group parents need a nested lookup even when their replacement appears in the flat list
-    let simple_row = |id: &str| rows.get(id).filter(|row| row.is_simple());
+    let simple_row = |id: &str| snapshot?.get(id).filter(|row| row.is_simple());
 
     let mut current = match venue
         .and_then(|id| simple_row(id.as_str()))
@@ -87,11 +121,26 @@ pub(super) async fn lookup(
             "Cycle in Alpaca order replacements for {}",
             current.id
         );
+        if current.status == "filled" {
+            break;
+        }
         let next = match simple_row(id) {
             Some(row) => row.clone(),
+            // A targeted read can report the original. Reconnect needs a resolved
+            // chain before enabling commands on a locally tracked order.
+            None if snapshot.is_none() && current.awaiting_replacement() => {
+                let venue = VenueOrderId::new_checked(id)?;
+                let Some(next) = reports::find_order(http, None, Some(venue)).await? else {
+                    break;
+                };
+                next
+            }
             None => reports::exact_order(http, VenueOrderId::new_checked(id)?).await?,
         };
         check_link(&current, &next)?;
+        if snapshot.is_none() && current.awaiting_replacement() && next.is_replacement_proposal() {
+            break;
+        }
         previous.push(current);
         current = next;
     }

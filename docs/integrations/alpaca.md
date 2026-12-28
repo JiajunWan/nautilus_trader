@@ -869,6 +869,28 @@ Queries and reconciliation return an error on conflicting ownership.
 New fills on a confirmed UUID after closure retain the local client order ID
 and are delivered once through `FillReport`.
 
+During a replacement, Alpaca can name a successor before it starts working.
+Order queries keep the `pending_replace` original visible while the successor
+is absent, `accepted`, or `pending_new`. A confirmed successor takes over even
+if the original appears later in the response. Fills retain their execution UUID.
+If the original is already `replaced` and the successor remains unconfirmed
+after applying private updates, the snapshot is incomplete and reconnect
+retries before resuming trading. A previously confirmed UUID can return to
+`pending_new` during a session change without blocking reconnect.
+
+At startup, the adapter combines the REST snapshot with replacement outcomes
+from the private stream before importing external orders. A confirmation makes
+the successor the only working order. A rejection leaves the original available
+for cancellation or modification. While the outcome is pending, the adapter
+imports the original terms as accepted or partially filled, with the actual
+executions. If B already replaced A and is awaiting C, the adapter
+restores A's fills under B and keeps their original execution UUIDs. A single
+or bulk status query can confirm C as the new command target even when no
+fills are missing. Until the replacement resolves, a strategy attempting
+to modify or cancel that imported order receives `OrderModifyDenied` or
+`OrderCancelDenied` without a broker request. Locally initiated replacements
+keep the [existing cancel behavior](#cancel-during-submission-or-replacement).
+
 Startup follows confirmed `replaces` and `replaced_by` links for standalone
 equities, single-leg options, and Bracket and OCO members. Each member
 retains its own execution history. For working orders, the client also
@@ -1075,7 +1097,7 @@ pending replacements, unresolved groups and option spreads run on the node threa
 
 The execution client reauthenticates the private stream and catches up on order
 updates and fills after a reconnect. It follows confirmed replacements in order
-for standalone orders and bound group members. If a successor is still
+for standalone orders and bound group members. If an unconfirmed successor is still
 `accepted`, `pending_new`, or `pending_replace`, the client keeps processing
 private updates and retries the snapshot before resuming trading.
 

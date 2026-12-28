@@ -1018,6 +1018,123 @@ async fn periodic_reconciliation_recovers_fills_once(
     server.abort();
 }
 
+#[rstest]
+#[tokio::test]
+async fn imported_replace_advances_on_bulk_confirmation(#[values(false, true)] prior_fill: bool) {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut node, _, _events) =
+        periodic_node(&http, &ws, "PERIODIC-001".into(), open_order_checks(0));
+    let cache = node.kernel().cache();
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let time = move |secs| (now - DurationNanos::from_secs(secs)).to_rfc3339();
+    let (confirm, confirmed) = tokio::sync::watch::channel(false);
+    let (cancel, mut canceled) = mpsc::unbounded_channel();
+    let row = |id: &str, status: &str, price: &str, age| {
+        json!({
+            "id":id, "client_order_id":id, "symbol":"SPY", "asset_class":"us_equity",
+            "type":"limit", "side":"buy", "time_in_force":"day", "qty":"2", "limit_price":price,
+            "status":status, "created_at":time(age), "filled_qty":if prior_fill {"1"} else {"0"},
+        })
+    };
+    let mut b = row("B", "pending_replace", "501", 2);
+    b["replaced_by"] = json!("C");
+    let mut c = row(
+        "C",
+        if prior_fill {
+            "partially_filled"
+        } else {
+            "new"
+        },
+        "502",
+        0,
+    );
+    c["replaces"] = json!("B");
+    let mut positions = Vec::new();
+    let mut fills = Vec::new();
+    let mut history = Vec::new();
+    if prior_fill {
+        let mut a = row("A", "replaced", "500", 5);
+        a["replaced_by"] = json!("B");
+        b["replaces"] = json!("A");
+        history.push(a);
+        fills.push(
+            json!({"id":"early","order_id":"A","symbol":"SPY","side":"buy",
+            "qty":"1","cum_qty":"1","price":"500","transaction_time":time(4)}),
+        );
+        positions.push(
+            json!({"symbol":"SPY","asset_class":"us_equity","side":"long",
+            "qty":"1","avg_entry_price":"500"}),
+        );
+    }
+    let app = periodic_broker(json!(positions))
+        .route(
+            "/v2/orders",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                if *confirmed.borrow() {
+                    return Json(vec![c]);
+                }
+                let mut rows = if q["status"] == "all" {
+                    history
+                } else {
+                    Vec::new()
+                };
+                rows.push(b);
+                Json(rows)
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(async move || Json(fills)),
+        )
+        .route(
+            "/v2/orders/{id}",
+            axum::routing::delete(async move |Path(id): Path<String>| {
+                cancel.send(id).unwrap();
+                StatusCode::NO_CONTENT
+            }),
+        );
+    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let handle = node.handle();
+    let broker = async {
+        let socket = accept_private(&ws).await;
+        wait_until_async(|| async { handle.is_running() }, Duration::from_secs(5)).await;
+        let local = ClientOrderId::from("B");
+        if prior_fill {
+            let cache = cache.borrow();
+            let order = cache.order_ref(&local).unwrap();
+            assert_eq!(
+                order.venue_order_ids(),
+                vec![&VenueOrderId::from("A"), &VenueOrderId::from("B")]
+            );
+            assert_eq!(order.filled_qty(), Quantity::from(1));
+            assert!(order.events_ref().iter().any(|event| matches!(
+                event, OrderEventAny::Filled(fill) if fill.venue_order_id == VenueOrderId::from("A")
+            )));
+        }
+        confirm.send(true).unwrap();
+        wait_until_async(
+            || async {
+                cache.borrow().order_ref(&local).unwrap().venue_order_id() == Some("C".into())
+            },
+            Duration::from_secs(3),
+        )
+        .await;
+        cancel_order(&cache, local, now);
+        assert_eq!(canceled.recv().await.unwrap(), "C");
+        handle.stop();
+        socket
+    };
+    let (result, _socket) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(node.run(), broker)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    node.dispose();
+    server.abort();
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PredecessorRead {
     Complete,

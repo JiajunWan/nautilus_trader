@@ -757,6 +757,7 @@ async fn startup_limits_old_order_history_to_missing_executions(
 #[tokio::test]
 async fn startup_backfill_advances_the_freshest_order_row(
     #[values("open", "all")] advanced: &'static str,
+    #[values("partially_filled", "pending_replace")] status: &'static str,
 ) {
     const LATEST: &str = "2026-11-27T15:32:00Z";
     let (requests, mut queries) = mpsc::unbounded_channel();
@@ -766,7 +767,10 @@ async fn startup_backfill_advances_the_freshest_order_row(
             row["qty"] = json!("2");
 
             if q["status"] == advanced {
-                row["status"] = json!("partially_filled");
+                row["status"] = json!(status);
+                if status == "pending_replace" {
+                    row["replaced_by"] = json!("candidate");
+                }
                 row["filled_qty"] = json!("1");
                 row["filled_avg_price"] = json!("590");
             }
@@ -1167,6 +1171,164 @@ async fn independent_query_finishes_while_second_order_page_is_pending(#[case] c
     server.abort();
 }
 
+#[rstest]
+#[case::missing(None, "A", OrderStatus::PendingUpdate)]
+#[case::queued(Some("pending_new"), "A", OrderStatus::PendingUpdate)]
+#[case::accepted(Some("accepted"), "A", OrderStatus::PendingUpdate)]
+#[case::confirmed(Some("new"), "B", OrderStatus::Accepted)]
+#[tokio::test]
+async fn replacement_bulk_selects_current_order_across_pages(
+    #[case] successor: Option<&'static str>,
+    #[case] expected: &str,
+    #[case] status: OrderStatus,
+    #[values(false, true)] reverse: bool,
+) {
+    let mut a = order_row("A");
+    a["status"] = json!("pending_replace");
+    a["replaced_by"] = json!("B");
+    let mut b = order_row("B");
+    b["replaces"] = json!("A");
+    b["status"] = json!(successor);
+    let mut rows = vec![a];
+    if successor.is_some() {
+        rows.push(b);
+    }
+    if reverse {
+        rows.reverse();
+    }
+    let app = Router::new().route(
+        "/v2/orders",
+        get(move |Query(q): Query<HashMap<String, String>>| async move {
+            if q.contains_key("after_order_id") {
+                return Json(rows[1..].to_vec());
+            }
+            let mut page = vec![rows[0].clone()];
+            for i in 1..500 {
+                let mut other = order_row(&format!("other-{i}"));
+                other["symbol"] = json!("QQQ");
+                page.push(other);
+            }
+            Json(page)
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    for open_only in [true, false] {
+        let cmd = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            0.into(),
+            open_only,
+            Some("SPY.ALPACA".into()),
+            None,
+            None,
+            None,
+            None,
+        );
+        let reports = if open_only {
+            collect(client.generate_order_status_reports_task(&cmd).unwrap()).await
+        } else {
+            client.generate_order_status_reports(&cmd).await
+        }
+        .unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].venue_order_id.as_str(), expected);
+        assert_eq!(reports[0].order_status, status);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn original_fill_wins_over_pending_replacement() {
+    let mut a = order_row("A");
+    a["status"] = json!("filled");
+    a["filled_qty"] = json!("1");
+    a["filled_avg_price"] = json!("600");
+    a["replaced_by"] = json!("B");
+    let mut b = order_row("B");
+    b["replaces"] = json!("A");
+    b["status"] = json!("pending_new");
+    let app = Router::new().route("/v2/orders", get(async move || Json(vec![b, a])));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let cmd = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        0.into(),
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let reports = client.generate_order_status_reports(&cmd).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].venue_order_id.as_str(), "A");
+    assert_eq!(reports[0].order_status, OrderStatus::Filled);
+    server.abort();
+}
+
+#[rstest]
+#[case::candidate("pending_replace", "pending_new", Some("A"))]
+#[case::rejected("pending_replace", "rejected", Some("A"))]
+#[case::confirmed("pending_replace", "new", Some("B"))]
+#[case::unresolved("replaced", "pending_new", None)]
+#[tokio::test]
+async fn startup_selects_the_working_order_during_replacement(
+    #[case] original: &str,
+    #[case] status: &str,
+    #[case] current: Option<&str>,
+) {
+    let mut a = order_row("A");
+    a["status"] = json!(original);
+    a["replaced_by"] = json!("B");
+    let mut b = order_row("B");
+    b["replaces"] = json!("A");
+    b["status"] = json!(status);
+    let app = Router::new()
+        .route(
+            "/v2/orders",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                Json(if q["status"] == "open" {
+                    vec![a]
+                } else {
+                    vec![b]
+                })
+            }),
+        )
+        .fallback(|| async { Json(json!([])) });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut client, cache) =
+        execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let mut equity = equity_aapl();
+    equity.id = "SPY.ALPACA".into();
+    cache.borrow_mut().add_instrument(equity.into()).unwrap();
+    let (tx, _events) = mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    client.start().unwrap();
+    let mass = client
+        .generate_startup_mass_status(Some(5), &[])
+        .await
+        .unwrap()
+        .unwrap();
+    let reports = mass.order_reports();
+    let working: Vec<_> = reports
+        .values()
+        .filter(|row| !row.order_status.is_closed())
+        .collect();
+    assert_eq!(mass.reports_complete(), current.is_some());
+    if let Some(current) = current {
+        assert_eq!(working.len(), 1);
+        assert_eq!(working[0].venue_order_id.as_str(), current);
+        assert_eq!(working[0].order_status, OrderStatus::Accepted);
+    } else {
+        assert!(working.is_empty());
+    }
+    server.abort();
+}
+
 fn bind_order(
     client: &AlpacaExecutionClient,
     cache: &RefCell<Cache>,
@@ -1378,6 +1540,50 @@ fn bind_replacement_chain(client: &AlpacaExecutionClient, cache: &RefCell<Cache>
         .add_order(order, None, Some(client.client_id()), false)
         .unwrap();
     client.register_external_order(local, "C".into(), instrument, strategy, 0.into());
+}
+
+#[rstest]
+#[case::rerouted_open(true, "pending_new", OrderStatus::Submitted)]
+#[case::rerouted_all(false, "pending_new", OrderStatus::Submitted)]
+#[case::rejected(false, "rejected", OrderStatus::Rejected)]
+#[tokio::test]
+async fn bulk_reports_keep_current_replacement(
+    #[case] open_only: bool,
+    #[case] status: &str,
+    #[case] expected: OrderStatus,
+) {
+    let mut current = order_row("C");
+    current["replaces"] = json!("B");
+    current["qty"] = json!("4");
+    current["status"] = json!(status);
+    let app = Router::new().route("/v2/orders", get(async move || Json(vec![current])));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, cache) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    bind_replacement_chain(&client, &cache, false);
+
+    let cmd = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        0.into(),
+        open_only,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let reports = if open_only {
+        collect(client.generate_order_status_reports_task(&cmd).unwrap()).await
+    } else {
+        client.generate_order_status_reports(&cmd).await
+    }
+    .unwrap();
+    server.abort();
+
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].client_order_id, Some("LOCAL".into()));
+    assert_eq!(reports[0].venue_order_id, VenueOrderId::from("C"));
+    assert_eq!(reports[0].order_status, expected);
 }
 
 #[rstest]
@@ -2091,6 +2297,43 @@ async fn startup_marks_omitted_combo_leg_fills_incomplete(
     assert!(contract.order_reports().is_empty());
     assert!(contract.fill_reports().is_empty());
     assert!(contract.position_reports().is_empty());
+    server.abort();
+}
+
+#[rstest]
+#[case::missing(StatusCode::NOT_FOUND)]
+#[case::proposed(StatusCode::OK)]
+#[tokio::test]
+async fn targeted_report_keeps_pending_original(
+    #[case] status: StatusCode,
+    #[values(false, true)] worker: bool,
+) {
+    let mut original = order_row("original");
+    original["status"] = json!("pending_replace");
+    original["replaced_by"] = json!("successor");
+    let mut successor = order_row("successor");
+    successor["replaces"] = json!("original");
+    successor["status"] = json!("pending_new");
+    let app = Router::new()
+        .route("/v2/orders/original", get(async move || Json(original)))
+        .route(
+            "/v2/orders/successor",
+            get(async move || (status, Json(successor))),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, cache) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let instrument = InstrumentId::from("SPY.ALPACA");
+    let venue = VenueOrderId::from("original");
+    let local = ClientOrderId::from("LOCAL");
+    bind_order(&client, &cache, instrument, venue, local);
+    let query = status_query(instrument, local, Some(venue));
+    let report = targeted_report(&client, &query, worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.venue_order_id, venue);
+    assert_eq!(report.order_status, OrderStatus::PendingUpdate);
     server.abort();
 }
 

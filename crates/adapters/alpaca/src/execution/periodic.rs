@@ -268,9 +268,6 @@ impl CollectedOrder {
             order.id,
         );
         if let Some(report) = state.order_report(order, core.account_id, owner, now())? {
-            state.remember_advanced_instructions(order)?;
-            state.confirm_replacement(order, emitter, None)?;
-            state.observe_cancel(order)?;
             self.finish(core, state, emitter, &report)?;
             return Ok(report);
         }
@@ -282,7 +279,7 @@ impl CollectedOrder {
         })
     }
 
-    /// Rechecks ownership and stream deliveries before enqueueing historical fills.
+    /// Applies a single or bulk status result before publishing any recovered fills.
     pub(super) fn finish(
         self,
         core: &ExecutionClientCore,
@@ -290,25 +287,31 @@ impl CollectedOrder {
         emitter: &ExecutionEventEmitter,
         report: &OrderStatusReport,
     ) -> anyhow::Result<()> {
+        if let Some((client, _)) = &self.recovery {
+            ensure!(
+                report.client_order_id == Some(*client),
+                "Alpaca replacement {} changed owner during fill recovery",
+                self.order.id
+            );
+            if state.venue_for(*client) != Some(report.venue_order_id) {
+                state.validate_query_row(
+                    &self.order,
+                    Some(*client),
+                    Some(report.instrument_id),
+                    false,
+                )?;
+            }
+        }
+
+        // A confirmed successor becomes the command target even without missing fills
+        state.remember_advanced_instructions(&self.order)?;
+        state.confirm_replacement(&self.order, emitter, None)?;
+        state.observe_cancel(&self.order)?;
+        state.observe_external_replacement(report);
+
         let Some((client, mut fills)) = self.recovery else {
             return Ok(());
         };
-        ensure!(
-            report.client_order_id == Some(client),
-            "Alpaca replacement {} changed owner during fill recovery",
-            self.order.id
-        );
-        if state.venue_for(client) != Some(report.venue_order_id) {
-            // The reciprocal replacement link establishes ownership even with a new broker alias
-            state.validate_query_row(
-                &self.order,
-                Some(client),
-                Some(report.instrument_id),
-                false,
-            )?;
-            state.confirm_replacement(&self.order, emitter, None)?;
-            state.observe_cancel(&self.order)?;
-        }
         if fills.is_empty() {
             return Ok(());
         }
@@ -394,7 +397,8 @@ pub(super) async fn collect_orders(
     cmd: &GenerateOrderStatusReports,
     cached: &HashMap<VenueOrderId, CachedFills>,
 ) -> anyhow::Result<Vec<CollectedOrder>> {
-    let orders = reports::orders_for_status_reports(http, cmd).await?;
+    let orders =
+        reports::orders_for_status_reports(http, cmd, |id| cached.contains_key(&id)).await?;
     Ok(stream::iter(orders)
         .map(|order| {
             let known = order.confirmed_predecessor().and_then(|previous| {

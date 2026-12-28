@@ -145,6 +145,7 @@ impl OrderState {
         }
         if self.venue_for(id).or_else(|| self.submit_venue(id)) == Some(venue)
             && !self.cancels.replacing.contains_key(&id)
+            && !self.external_replacements.contains_key(&venue)
         {
             Ok(Some(venue))
         } else {

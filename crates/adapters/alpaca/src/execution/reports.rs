@@ -249,15 +249,30 @@ impl BrokerOrder {
             && self.filled_qty.is_zero()
     }
 
+    pub(super) fn awaiting_replacement(&self) -> bool {
+        self.status == "pending_replace" && self.supported()
+    }
+
+    pub(super) fn is_replacement_proposal(&self) -> bool {
+        self.replaces.is_some()
+            && matches!(
+                self.status.as_str(),
+                "accepted" | "pending_new" | "rejected"
+            )
+            && self.supported()
+    }
+
     pub(super) fn is_working_replacement(&self) -> bool {
         self.status != "filled" && self.supports_replacement_history()
     }
 
     pub(super) fn supports_replacement_history(&self) -> bool {
+        // A pending amendment leaves the previous replacement in effect
         (self.is_simple() || matches!(self.order_class.as_deref(), Some("bracket" | "oco")))
             && self.supported()
-            && self.confirmed_predecessor().is_some()
             && !matches!(self.status.as_str(), "canceled" | "expired")
+            && (self.confirmed_predecessor().is_some()
+                || (self.awaiting_replacement() && self.replaces.is_some()))
     }
 
     pub(super) fn confirmed_predecessor(&self) -> Option<&str> {
@@ -461,8 +476,9 @@ impl BrokerOrder {
             && matches!(self.order_class.as_deref(), Some("bracket" | "oto" | "oco"))
             && bound.is_some_and(|id| id.as_str() == self.id);
         (self.is_simple() || bound_member)
-            && self.replaced_by.is_none()
-            && (self.replaces.is_none() || self.confirmed_predecessor().is_some())
+            && (self.awaiting_replacement()
+                || (self.replaced_by.is_none()
+                    && (self.replaces.is_none() || self.confirmed_predecessor().is_some())))
     }
 
     pub(super) fn supported(&self) -> bool {
@@ -747,38 +763,43 @@ pub(super) async fn orders(
 pub(super) async fn orders_for_status_reports(
     http: &AlpacaHttpClient,
     cmd: &GenerateOrderStatusReports,
+    is_current: impl Fn(VenueOrderId) -> bool,
 ) -> anyhow::Result<Vec<BrokerOrder>> {
     // Alpaca's after/until bound submission, not the last update. An old GTC
     // can still be working, or may have just closed inside the requested window.
-    query_orders(
+    let in_window = |order: &BrokerOrder| -> anyhow::Result<bool> {
+        let Ok(status) = parse_order_status(&order.status) else {
+            // Report conversion validates the status of supported orders.
+            return Ok(true);
+        };
+        if cmd.open_only {
+            return Ok(status.is_open() || status.is_inflight());
+        }
+        if !status.is_closed() || (cmd.start.is_none() && cmd.end.is_none()) {
+            return Ok(true);
+        }
+        let last = order.last_update_time()?;
+        Ok(cmd.start.is_none_or(|start| last >= start) && cmd.end.is_none_or(|end| last <= end))
+    };
+    // Keep successors across pages even when their closure falls outside the window.
+    let rows = query_orders(
         http,
         cmd.instrument_id,
         cmd.open_only,
         None,
         None,
         ReadRetry::Never,
-        |order| {
-            if order.replaced_by.is_some() {
-                return Ok(false);
-            }
-            let Ok(status) = parse_order_status(&order.status) else {
-                // Report conversion validates the status of supported orders.
-                return Ok(true);
-            };
-            if cmd.open_only {
-                return Ok(status.is_open() || status.is_inflight());
-            }
-            if !status.is_closed() || (cmd.start.is_none() && cmd.end.is_none()) {
-                return Ok(true);
-            }
-            let last = order.last_update_time()?;
-            Ok(
-                cmd.start.is_none_or(|start| last >= start)
-                    && cmd.end.is_none_or(|end| last <= end),
-            )
-        },
+        |row| Ok(row.replaces.is_some() || in_window(row)?),
     )
-    .await
+    .await?;
+    let hidden = super::replacements::hidden_orders(&rows, is_current)?;
+    let mut reports = Vec::new();
+    for row in rows {
+        if !hidden.contains(&row.id) && (row.replaces.is_none() || in_window(&row)?) {
+            reports.push(row);
+        }
+    }
+    Ok(reports)
 }
 
 async fn query_orders(
@@ -1027,7 +1048,7 @@ pub(super) async fn order(
     venue_id: Option<VenueOrderId>,
 ) -> anyhow::Result<Option<BrokerOrder>> {
     Ok(
-        super::replacements::lookup(http, client_order_id, venue_id, &BTreeMap::new())
+        super::replacements::lookup(http, client_order_id, venue_id, None)
             .await?
             .map(|chain| chain.current),
     )

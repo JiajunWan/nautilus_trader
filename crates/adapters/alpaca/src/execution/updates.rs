@@ -312,6 +312,7 @@ pub(super) struct OrderState {
     tracked: AHashMap<ClientOrderId, TrackedOrder>,
     terminal: AHashMap<ClientOrderId, TerminalOrder>,
     index: OrderIndex,
+    external_replacements: HashMap<VenueOrderId, UnixNanos>,
     combos: HashSet<ClientOrderId>,
     broker_client_ids: HashMap<String, ClientOrderId>,
     advanced_instructions: HashMap<VenueOrderId, Value>,
@@ -641,10 +642,16 @@ impl OrderState {
         order: &OrderAny,
         command_id: Option<VenueOrderId>,
     ) -> anyhow::Result<VenueOrderId> {
-        self.venue_for(order.client_order_id())
+        let venue = self
+            .venue_for(order.client_order_id())
             .or(order.venue_order_id())
             .or(command_id)
-            .context("Alpaca order has no active broker order ID")
+            .context("Alpaca order has no active broker order ID")?;
+        ensure!(
+            !self.external_replacements.contains_key(&venue),
+            "Alpaca order {venue} is awaiting replacement"
+        );
+        Ok(venue)
     }
 
     pub(super) fn venue_for(&self, client_id: ClientOrderId) -> Option<VenueOrderId> {
@@ -690,6 +697,10 @@ impl OrderState {
 
     pub(super) fn client_for(&self, venue_id: VenueOrderId) -> Option<ClientOrderId> {
         self.index.owners.get(&venue_id).copied()
+    }
+
+    pub(super) fn is_current_venue(&self, venue: VenueOrderId) -> bool {
+        self.client_for(venue).and_then(|id| self.venue_for(id)) == Some(venue)
     }
 
     pub(super) fn broker_order_client_id(
@@ -882,6 +893,7 @@ impl OrderState {
             None,
             false,
         );
+        self.external_replacements.remove(&active);
         tracked.set_venue_id(venue_id, &mut self.index);
         if startup {
             self.startup_updates.push((active, update));
@@ -1084,6 +1096,29 @@ impl OrderState {
             .collect()
     }
 
+    // An external amendment has no local command to resolve. Import the working terms
+    // and let the engine apply the actual executions before switching to a successor.
+    pub(super) fn prepare_external_import(
+        &mut self,
+        row: &BrokerOrder,
+        report: &mut OrderStatusReport,
+    ) {
+        if row.awaiting_replacement()
+            && report.order_status == OrderStatus::PendingUpdate
+            && report
+                .client_order_id
+                .is_some_and(|id| !self.tracked.contains_key(&id))
+        {
+            self.external_replacements
+                .insert(report.venue_order_id, report.ts_last);
+            report.order_status = if report.filled_qty.is_zero() {
+                OrderStatus::Accepted
+            } else {
+                OrderStatus::PartiallyFilled
+            };
+        }
+    }
+
     pub(super) fn apply_snapshot(
         &mut self,
         order: &BrokerOrder,
@@ -1113,7 +1148,23 @@ impl OrderState {
                 self.bind_venue_id(report.venue_order_id, client_id);
             }
         }
+        if !order.awaiting_replacement() {
+            self.observe_external_replacement(report);
+        }
         self.observe_cancel(order)
+    }
+
+    // Only a broker snapshot can resolve a missed rejection. Stream events for the
+    // original working terms can arrive after the replacement started.
+    pub(super) fn observe_external_replacement(&mut self, report: &OrderStatusReport) {
+        if report.order_status != OrderStatus::PendingUpdate
+            && self
+                .external_replacements
+                .get(&report.venue_order_id)
+                .is_some_and(|ts| report.ts_last >= *ts)
+        {
+            self.external_replacements.remove(&report.venue_order_id);
+        }
     }
 
     // Confirmed working reports handed to reconciliation cover acceptance too.
@@ -1434,12 +1485,23 @@ impl OrderState {
         let replacement_rejected = match update.event.as_str() {
             "order_replace_rejected" => true,
             "rejected" if update.order.replaces.is_some() => {
-                let venue = update.order.venue_id()?;
-                self.client_for(venue).and_then(|id| self.venue_for(id)) != Some(venue)
+                !self.is_current_venue(update.order.venue_id()?)
             }
             _ => false,
         };
+
         if replacement_rejected {
+            // A rejection can name the working order or the rejected successor
+            let row = &update.order;
+            let original = if row.is_replacement_proposal() {
+                row.replaces.as_deref().unwrap_or(&row.id)
+            } else {
+                &row.id
+            };
+            self.startup.record_replacement(original, None);
+            self.external_replacements
+                .remove(&VenueOrderId::new_checked(original)?);
+
             let alias = &update.order.client_order_id;
             if let Some(id) = self.broker_order_client_id(&update.order)? {
                 self.reject_replacement(
@@ -1483,6 +1545,9 @@ impl OrderState {
             return self
                 .handle_combo(&update.order, emitter, Some(ts_event))
                 .map(|()| false);
+        }
+        if update.event != "rejected" && update.order.is_replacement_proposal() {
+            return Ok(false);
         }
         if !update.order.supported() {
             update.order.warn_unknown_quantity();
@@ -1544,6 +1609,14 @@ impl OrderState {
             {
                 return Ok(false);
             }
+
+            if update.event == "new"
+                && let Some(previous) = update.order.confirmed_predecessor()
+            {
+                self.startup
+                    .record_replacement(previous, Some(&update.order));
+            }
+
             // Earlier partial fills could not be published without the total share count.
             // Recover the complete activity list instead of sending just the last execution.
             if update.order.is_notional()
@@ -1705,6 +1778,7 @@ impl OrderState {
             event => anyhow::bail!("Unsupported Alpaca trade update {event}"),
         }
         if tracked.status.is_closed() {
+            self.external_replacements.remove(&venue_id);
             self.compact_terminal(client_id);
         }
         Ok(false)
@@ -1822,6 +1896,164 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[rstest]
+    fn accepted_replacement_is_not_an_external_order() {
+        let (mut state, emitter, mut events) = execution_rig();
+        let mut proposal = update("accepted", "accepted", "next", "alias");
+        proposal.order.replaces = Some("old".into());
+        state.handle(&proposal, &emitter).unwrap();
+        assert!(events.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn rejection_of_current_replacement_closes_the_order() {
+        let (mut state, emitter, mut events) = execution_rig();
+        let mut current = update("new", "new", "next", "client-id");
+        current.order.replaces = Some("old".into());
+        state.handle(&current, &emitter).unwrap();
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ));
+
+        let mut rejected = update("rejected", "rejected", "next", "client-id");
+        rejected.order.replaces = Some("old".into());
+        state.handle(&rejected, &emitter).unwrap();
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Rejected(event))
+                if event.client_order_id == ClientOrderId::from("client-id")
+        ));
+        assert!(state.active_orders().is_empty());
+        assert!(events.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::confirmed("new", "pending_replace", false, "next")]
+    #[case::confirmed_link("new", "pending_replace", true, "next")]
+    #[case::rerouted("new", "replaced", true, "next")]
+    #[case::rejected("order_replace_rejected", "pending_replace", false, "old")]
+    #[case::rejected_successor("rejected", "pending_replace", true, "old")]
+    #[case::rejected_snapshot("snapshot", "pending_replace", true, "old")]
+    fn startup_import_uses_resolved_replacement(
+        #[case] event: &str,
+        #[case] original: &str,
+        #[case] linked: bool,
+        #[case] expected: &str,
+    ) {
+        use std::sync::Mutex;
+
+        use nautilus_common::cache::Cache;
+        use nautilus_model::instruments::stubs::equity_aapl;
+
+        use crate::execution::reconciliation::{Snapshot, StartupRead};
+
+        let (mut state, emitter, _events) = execution_rig();
+        let order = state.tracked.remove(&"client-id".into()).unwrap().order;
+        let state = Mutex::new(OrderState::default());
+        let _read = StartupRead::begin(&state, Some(StartupScope::All)).unwrap();
+        let mut state = state.lock().unwrap();
+        let mut cache = Cache::default();
+        let mut spy = equity_aapl();
+        spy.id = order.instrument_id();
+        cache.add_instrument(spy.into()).unwrap();
+        let mut snapshot = Snapshot::default();
+        let mut old = update(original, original, "old", "client-id").order;
+        old.replaced_by = linked.then(|| "next".into());
+        snapshot.orders.insert(old.id.clone(), old);
+        let mut next = update(
+            event,
+            if event == "new" { "new" } else { "rejected" },
+            "next",
+            "alias",
+        );
+        next.order.replaces = Some("old".into());
+
+        if linked && event == "new" {
+            let mut queued = next.order.clone();
+            queued.status = "pending_new".into();
+            snapshot.orders.insert(queued.id.clone(), queued);
+        }
+
+        match event {
+            "snapshot" => {
+                snapshot.orders.insert(next.order.id.clone(), next.order);
+            }
+            "order_replace_rejected" => {
+                state
+                    .handle(&update(event, "new", "old", "client-id"), &emitter)
+                    .unwrap();
+            }
+            _ => {
+                state.handle(&next, &emitter).unwrap();
+            }
+        }
+
+        let (reports, _) = snapshot
+            .mass_reports(
+                &mut state,
+                &cache,
+                &emitter,
+                None,
+                super::super::now(),
+                true,
+            )
+            .unwrap();
+        let mut working = reports.iter().filter(|r| r.order_status.is_open());
+        let current = working.next().unwrap();
+        assert!(working.next().is_none());
+        assert_eq!(current.venue_order_id.as_str(), expected);
+        assert_eq!(
+            state
+                .active_order_id(&order, Some(current.venue_order_id))
+                .unwrap(),
+            current.venue_order_id
+        );
+    }
+
+    #[rstest]
+    #[case::missed_rejection("snapshot", "old")]
+    #[case::confirmed("new", "next")]
+    #[case::rejected("rejected", "old")]
+    fn imported_replace_blocks_commands_until_resolved(
+        #[case] status: &str,
+        #[case] expected: &str,
+    ) {
+        let (mut state, emitter, _events) = execution_rig();
+        let mut row = update("pending_replace", "pending_replace", "old", "client-id").order;
+        row.replaced_by = Some("next".into());
+        let id = row.client_id().unwrap();
+        let order = state.tracked.remove(&id).unwrap().order;
+        let mut report = row
+            .to_report(emitter.account_id(), Some(id), super::super::now())
+            .unwrap();
+        state.prepare_external_import(&row, &mut report);
+        assert_eq!(report.order_status, OrderStatus::Accepted);
+        state.register(&order);
+        state.apply_snapshot(&row, &report).unwrap();
+        assert!(state.active_order_id(&order, None).is_err());
+        assert!(state.validate_cancel_target(id, "old".into()).is_err());
+        let late = update("new", "new", "old", "client-id");
+        state.handle(&late, &emitter).unwrap();
+        assert!(state.active_order_id(&order, None).is_err());
+        if status == "snapshot" {
+            let ts = report.ts_last;
+            report.ts_last = 0.into();
+            state.observe_external_replacement(&report);
+            assert!(state.active_order_id(&order, None).is_err());
+            report.ts_last = ts;
+            state.observe_external_replacement(&report);
+        } else {
+            let mut successor = update(status, status, "next", "alias");
+            successor.order.replaces = Some("old".into());
+            state.handle(&successor, &emitter).unwrap();
+        }
+        assert_eq!(
+            state.active_order_id(&order, None).unwrap().as_str(),
+            expected
+        );
     }
 
     #[rstest]

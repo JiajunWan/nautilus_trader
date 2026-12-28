@@ -35,7 +35,7 @@ mod updates;
 mod combo_tests;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fmt,
     future::Future,
     sync::{Arc, Mutex, MutexGuard},
@@ -1447,7 +1447,6 @@ fn finish_order_reports(
         if let Some(report) = report
             && instrument.is_none_or(|id| id == report.instrument_id)
         {
-            state.remember_advanced_instructions(order)?;
             collected.finish(core, &mut state, emitter, &report)?;
             result.push(report);
         }
@@ -1532,7 +1531,7 @@ impl OrderLookup {
     }
 
     async fn read(&self, http: &AlpacaHttpClient) -> anyhow::Result<Option<replacements::Chain>> {
-        replacements::lookup(http, self.client, self.venue, &BTreeMap::new()).await
+        replacements::lookup(http, self.client, self.venue, None).await
     }
 
     /// Validates the entire response before binding any successor.

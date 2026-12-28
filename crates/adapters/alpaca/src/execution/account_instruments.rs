@@ -163,10 +163,10 @@ impl AlpacaExecutionClient {
 
         match orders {
             Ok(Ok(orders)) => {
-                for order in orders
-                    .iter()
-                    .filter(|order| order.supported() && order.replaced_by.is_none())
-                {
+                for order in orders.iter().filter(|order| {
+                    order.supported()
+                        && (order.replaced_by.is_none() || order.awaiting_replacement())
+                }) {
                     insert_symbol(&order.symbol);
                 }
                 // Include the definitions of locally tracked combo parents.

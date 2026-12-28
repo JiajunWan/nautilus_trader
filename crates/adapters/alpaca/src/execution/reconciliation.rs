@@ -100,6 +100,8 @@ pub(super) struct StartupFills {
     pending: Option<Vec<(BrokerOrder, FillReport)>>,
     reading: bool,
     replacement_scope: Option<StartupScope>,
+    // A rejected amendment leaves the original working without a successor
+    replacements: Vec<(String, Option<BrokerOrder>)>,
     covered: HashMap<VenueOrderId, Quantity>,
     pub(super) predecessors: BTreeMap<String, BrokerOrder>,
 }
@@ -122,6 +124,7 @@ impl StartupFills {
     pub(super) fn end_read(&mut self) {
         self.pending = None;
         self.predecessors.clear();
+        self.replacements.clear();
         self.replacement_scope = None;
         self.reading = false;
     }
@@ -130,6 +133,13 @@ impl StartupFills {
         self.replacement_scope
             .as_ref()
             .is_some_and(|scope| scope.includes(instrument))
+    }
+
+    pub(super) fn record_replacement(&mut self, original: &str, successor: Option<&BrokerOrder>) {
+        if self.replacement_scope.is_some() {
+            self.replacements
+                .push((original.to_owned(), successor.cloned()));
+        }
     }
 
     pub(super) fn record(&mut self, order: &BrokerOrder, fill: &FillReport) {
@@ -477,6 +487,7 @@ fn merge_order(
             parse_order_status(&order.status)?.is_closed(),
             order.filled_qty,
             order.last_update_time()?,
+            order.confirmed_predecessor().is_some(),
         ))
     };
 
@@ -582,7 +593,7 @@ pub(super) async fn snapshot(
     let known = &orders;
     let active: Vec<_> = stream::iter(active)
         .map(|(client_id, venue_id)| async move {
-            let chain = replacements::lookup(http, Some(client_id), venue_id, known).await?;
+            let chain = replacements::lookup(http, Some(client_id), venue_id, Some(known)).await?;
             anyhow::Ok(chain.map(|chain| (client_id, chain)))
         })
         .buffer_unordered(MAX_ORDER_LOOKUPS)
@@ -672,6 +683,7 @@ pub(super) async fn snapshot(
     for order in recovered.into_iter().flatten() {
         orders.insert(order.id.clone(), order);
     }
+
     Ok(Snapshot {
         scope,
         orders,
@@ -699,6 +711,24 @@ fn record_progress(latest: &mut HashMap<String, FillProgress>, id: &str, progres
 }
 
 impl Snapshot {
+    // A confirmed order can return to pending_new when routed to another session
+    pub(super) fn replacements_complete(&self, state: &OrderState) -> anyhow::Result<bool> {
+        for row in self.orders.values() {
+            if row.is_replacement_proposal()
+                && row.status != "rejected"
+                && !state.is_current_venue(row.venue_id()?)
+                && row.replaces.as_ref().is_some_and(|id| {
+                    self.orders
+                        .get(id)
+                        .is_none_or(|parent| parent.status == "replaced")
+                })
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Projects newer executions onto the report while retaining the broker's order terms.
     fn order_report(
         &self,
@@ -730,7 +760,8 @@ impl Snapshot {
             if matches!(
                 report.order_status,
                 OrderStatus::Submitted | OrderStatus::Accepted | OrderStatus::PartiallyFilled
-            ) {
+            ) || (row.awaiting_replacement() && report.filled_qty == report.quantity)
+            {
                 report.order_status = if report.filled_qty == report.quantity {
                     OrderStatus::Filled
                 } else {
@@ -996,9 +1027,11 @@ impl Snapshot {
                     .filter_map(|id| self.orders.get(id.as_str())),
             };
 
+            let hidden =
+                replacements::hidden_orders(self.orders.values(), |id| state.is_current_venue(id))?;
             for row in rows.filter(|row| {
                 row.supported()
-                    && row.replaced_by.is_none()
+                    && !hidden.contains(&row.id)
                     && (!row.filled_qty.is_zero() || self.fill_progress.contains_key(&row.id))
             }) {
                 let Some(report) =
@@ -1107,7 +1140,11 @@ impl Snapshot {
 
         // The engine groups external fills by the proven UUID history, oldest first
         for previous in replacements::confirmed_history(row, &self.orders)? {
-            let prior = previous.to_report(report.account_id, Some(client), report.ts_init)?;
+            let mut prior = previous.to_report(report.account_id, Some(client), report.ts_init)?;
+            // The verified successor can be newer than the open-orders read
+            if previous.awaiting_replacement() {
+                prior.order_status = OrderStatus::Canceled;
+            }
             ensure!(
                 prior.order_status.is_closed()
                     && cache.client_order_id(&prior.venue_order_id).is_none(),
@@ -1117,6 +1154,45 @@ impl Snapshot {
             report.ts_accepted = report.ts_accepted.min(prior.ts_accepted);
             state.bind_predecessor(prior.venue_order_id, client);
             orders.push(prior);
+        }
+        Ok(())
+    }
+
+    // Resolve amendments before selecting the working UUID and grouping its executions
+    fn resolve_external_replacements(&mut self, startup: &mut StartupFills) -> anyhow::Result<()> {
+        for row in self
+            .orders
+            .values()
+            .filter(|row| row.awaiting_replacement())
+        {
+            if let Some(next) = row.replaced_by.as_ref().and_then(|id| self.orders.get(id))
+                && next.status == "rejected"
+                && row.links_to(next)
+            {
+                startup.record_replacement(&row.id, None);
+            }
+        }
+
+        for (id, successor) in startup.replacements.drain(..) {
+            let Some(original) = self.orders.get_mut(&id).filter(|row| {
+                row.awaiting_replacement()
+                    || successor.as_ref().is_some_and(|next| row.links_to(next))
+            }) else {
+                continue;
+            };
+
+            if let Some(next) = successor {
+                original.replaced_by.get_or_insert_with(|| next.id.clone());
+                merge_order(&mut self.orders, next)?;
+            } else {
+                original.replaced_by = None;
+                original.status = if original.filled_qty.is_zero() {
+                    "new"
+                } else {
+                    "partially_filled"
+                }
+                .into();
+            }
         }
         Ok(())
     }
@@ -1136,6 +1212,14 @@ impl Snapshot {
         let mut fills = Vec::new();
         let mut checked = Vec::new();
         let mut omitted_notional_fills = false;
+
+        if is_node_startup {
+            self.resolve_external_replacements(&mut state.startup)?;
+        }
+        self.complete &= self.replacements_complete(state)?;
+
+        let hidden =
+            replacements::hidden_orders(self.orders.values(), |id| state.is_current_venue(id))?;
         for order in self.orders.values() {
             if order.unknown_notional_quantity() && !order.filled_qty.is_zero() {
                 omitted_notional_fills = true;
@@ -1157,11 +1241,18 @@ impl Snapshot {
                     }
                 }
             }
-            if order.replaced_by.is_some() {
+            if hidden.contains(&order.id) {
                 continue;
             }
 
             if let Some(mut report) = self.order_report(order, state, account_id, ts_init)? {
+                if is_node_startup
+                    && report
+                        .client_order_id
+                        .is_some_and(|id| !cache.order_exists(&id))
+                {
+                    state.prepare_external_import(order, &mut report);
+                }
                 Self::ensure_working_order_instrument(cache, &report, is_node_startup)?;
                 known.include_cached(cache, &report)?;
 
