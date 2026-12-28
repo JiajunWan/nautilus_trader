@@ -114,9 +114,10 @@ Bybit uses the execution client's `load_ids` for this scope.
 
 - A closed order or fill with an uncached in-scope instrument fails direct report requests.
 - Bybit's ordinary history omits `Cancelled`, `Rejected`, and `Deactivated`. The adapter requests
-  those statuses separately and uses the ordinary pass to retrieve partially filled orders. Bybit's
-  default ordinary query covers seven days. The three requested statuses have 24-hour retention and
-  share a 10,000-order cap per query. See [Bybit order history](https://bybit-exchange.github.io/docs/v5/order/order-list).
+  those statuses separately on Mainnet and Testnet. See the [Demo limitations](#demo-trading).
+  The ordinary pass retrieves filled and partially filled orders and covers seven days by default.
+  The three terminal statuses have 24-hour retention and share a 10,000-order cap per query.
+  See [Bybit order history](https://bybit-exchange.github.io/docs/v5/order/order-list).
 - With `reconciliation_lookback_mins`, mass status records one cutoff at millisecond precision
   for order and fill history, marks missing historical fill instruments or unlinked fills incomplete,
   and keeps open orders of any age. With a lookback longer than seven days, the fill query returns only
@@ -194,6 +195,11 @@ Environment variables: `BYBIT_DEMO_API_KEY`, `BYBIT_DEMO_API_SECRET`
 - The custom TP/SL trigger prices `tp_trigger_price` and `sl_trigger_price` are not supported in demo (orders
   setting them are denied). The create-order endpoint cannot carry them.
 - Demo private streams use `wss://stream-demo.bybit.com`, but public market data uses Bybit's mainnet public stream `wss://stream.bybit.com`.
+- Terminal order history for `Cancelled`, `Rejected`, and `Deactivated` is unavailable in demo mode.
+  Mass status retains available open-order and ordinary-history reports and marks order history incomplete.
+  The [recent closed-order cache](https://bybit-exchange.github.io/docs/v5/order/open-order) has limited
+  coverage and clears when Bybit restarts. Targeted lookups return matching reports when available.
+  A miss returns an incomplete-history error and leaves the order unresolved.
 
 :::
 
@@ -311,6 +317,10 @@ fifteen minutes. Recovery never ends in a failed state. Unsubscribe and shutdown
 Recovering a depth-1 book also pauses quotes on the shared topic until the replacement snapshot
 arrives. A venue rejection of a replacement subscription is logged, and the attempt retries once
 its snapshot deadline passes.
+
+For OPTION books, the adapter sends the replacement subscription after Bybit confirms removal. A
+rejection ends the attempt. If the removal request goes unacknowledged for 10 seconds, the adapter
+requests a reconnect.
 
 A reconnect resynchronizes every book on the reconnected product type's socket from the snapshot of its
 replayed subscription. It keeps a running recovery with its remaining budget. A recovery waiting between
@@ -439,9 +449,10 @@ For venue-wide cancel-all (`strategy_only=False`) without an `order_side` filter
 cached orders only after the venue confirms cancellation. Fills use the execution stream and
 reconciliation.
 
-- After a successful cancel request, the adapter reads the first pages of ordinary and filtered
-  order history and applies confirmations as each page arrives. It then checks unresolved orders
-  individually, including after a history read fails.
+- After a successful cancel request, the adapter reads the first page of filtered terminal history
+  on Mainnet and Testnet, then reads the first page of ordinary history in every environment.
+  It applies confirmations as each page arrives, then checks unresolved orders individually,
+  including after a history read fails.
 - The cancel request, history reads, and individual checks share one `http_timeout_secs` deadline.
   The adapter waits `retry_delay_initial_ms` (at least 1 ms) between polling rounds.
 - If an individual check fails, the adapter continues checking the other orders. Unconfirmed orders
@@ -844,6 +855,35 @@ from Bybit's per-contract option market data.
 
 Bar (kline) data is not available for options. Bybit does not provide kline
 streams for this product type.
+
+Option book prices, quotes, and live trades use the instrument's price precision. A price
+that requires more decimal places produces a parse error, including on a live block trade.
+A recent trade response can use a higher precision to preserve prices from an earlier tick
+size. Separate responses can use different precisions. Mark and index prices retain the
+reported value at the build's fixed-point precision. Order and fill reports retain exact
+representable prices that exceed the instrument's precision.
+
+#### Option price increments
+
+Bybit can set a different tick size for each option premium range.
+
+- The **tick size bands** in `info["tick_size_steps"]` come from Bybit's `priceFilter.tickSizeStep`.
+  The fields `min`, `max`, and `tickSize` use decimal strings. Each range is `(min, max]`.
+  The final band also accepts `""` for `max` to indicate no upper bound.
+  See [Bybit V5 instruments info](https://bybit-exchange.github.io/docs/v5/market/instrument).
+- The adapter **rejects invalid order prices before sending**. A price must be a positive multiple of
+  the tick size for its range, or of `price_increment` if the instrument has no bands. A nonblank
+  `order_iv` skips the cash price check on submission. An amend with an explicit price always checks
+  that price.
+- To **construct an exact fine-band price**, use `Price.from_str("4.79")` in Python or
+  `Price::from("4.79")` in Rust. The instrument's `price_precision` covers the scalar and band ticks.
+  `make_price`, `next_bid_price`, and `next_ask_price` use the scalar `price_increment`. For an ETH
+  option with a scalar increment of 0.10, `make_price` rounds 4.79 to 4.80.
+- For **standalone HTTP orders and amends**, load the instrument with `request_instruments` on the
+  HTTP client that handles the order. If you load the definition separately, use that client's
+  `cache_instrument` method. WebSocket domain methods for priced orders and amends use the HTTP cache
+  attached by `new_trade`. For a WebSocket client without an attached HTTP client, use the WebSocket
+  client's `cache_instrument`.
 
 #### Options order parameters
 

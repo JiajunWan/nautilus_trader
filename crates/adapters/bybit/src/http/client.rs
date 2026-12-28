@@ -51,6 +51,7 @@ use nautilus_network::{
     http::{HttpClient, HttpRedirectPolicy, Method, create_standard_nautilus_headers},
     ratelimiter::quota::Quota,
     retry::{RetryConfig, RetryError, RetryManager},
+    url_origin,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -58,7 +59,10 @@ use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 use super::{
-    error::{BybitCancelOrderError, BybitHttpError, BybitModifyOrderError, BybitSubmitOrderError},
+    error::{
+        BybitCancelOrderError, BybitDemoTerminalHistoryUnavailable, BybitHttpError,
+        BybitModifyOrderError, BybitSubmitOrderError,
+    },
     models::{
         BybitAccountDetailsResponse, BybitAccountInfoResponse, BybitBorrowResponse,
         BybitEscrowSubMembersResponse, BybitExecution, BybitFeeRate, BybitFeeRateResponse,
@@ -106,7 +110,10 @@ use crate::common::{
         BybitOrderStatus, BybitOrderType, BybitPositionIdx, BybitPositionMode, BybitProductType,
         BybitRepayStatus, BybitTpSlMode,
     },
-    instruments::economics_differ,
+    instruments::{
+        cash_order_price, economics_differ, option_definition_is_stale,
+        validate_cached_option_price, validate_option_price_in_cache, validate_order_price,
+    },
     models::{BybitCursorList, BybitCursorListResponse, BybitErrorCheck, BybitResponseCheck},
     parse::{
         BybitFillCommissionError, bar_spec_to_bybit_interval, bybit_rejection_due_post_only,
@@ -291,6 +298,7 @@ impl MakerRebates {
 #[derive(Clone)]
 pub struct BybitRawHttpClient {
     base_url: String,
+    demo: bool,
     redact_url: bool,
     client: Arc<ArcSwap<HttpClient>>,
     rate_limiter: BybitRateLimiter,
@@ -302,6 +310,20 @@ pub struct BybitRawHttpClient {
     session_generation: Arc<AtomicU64>,
     retry_config: RetryConfig,
     cancellation_token: Arc<parking_lot::Mutex<CancellationToken>>,
+}
+
+#[derive(Clone, Copy)]
+struct OptionPriceCheck<'a> {
+    instruments: &'a AtomicMap<Ustr, InstrumentAny>,
+    instrument_id: InstrumentId,
+    price: Price,
+}
+
+impl OptionPriceCheck<'_> {
+    fn validate(self) -> Result<(), BybitHttpError> {
+        validate_option_price_in_cache(&self.instruments.load(), self.instrument_id, self.price)
+            .map_err(|e| BybitHttpError::ValidationError(format!("{e:#}")))
+    }
 }
 
 impl Default for BybitRawHttpClient {
@@ -374,6 +396,7 @@ impl BybitRawHttpClient {
 
         let base_url =
             base_url.unwrap_or_else(|| bybit_http_base_url(BybitEnvironment::Mainnet).to_string());
+        let demo = url_origin(&base_url) == bybit_http_base_url(BybitEnvironment::Demo);
         let redact_url = Self::redact_base_url(&base_url, None, None);
         let rate_limiter = BybitRateLimiter::for_http(&base_url, None, proxy_url.as_deref());
         let client = Self::build_http_client(timeout_secs, proxy_url.clone(), redact_url)?;
@@ -381,6 +404,7 @@ impl BybitRawHttpClient {
 
         Ok(Self {
             base_url,
+            demo,
             redact_url,
             client: Arc::new(ArcSwap::from_pointee(client)),
             rate_limiter,
@@ -425,6 +449,7 @@ impl BybitRawHttpClient {
 
         let base_url =
             base_url.unwrap_or_else(|| bybit_http_base_url(BybitEnvironment::Mainnet).to_string());
+        let demo = url_origin(&base_url) == bybit_http_base_url(BybitEnvironment::Demo);
         let credential = Credential::new(api_key, api_secret);
         let redact_url = Self::redact_base_url(
             &base_url,
@@ -438,6 +463,7 @@ impl BybitRawHttpClient {
 
         Ok(Self {
             base_url,
+            demo,
             redact_url,
             client: Arc::new(ArcSwap::from_pointee(client)),
             rate_limiter,
@@ -489,8 +515,7 @@ impl BybitRawHttpClient {
         let (key_var, secret_var) = credential_env_vars(environment);
         let key = get_or_env_var_opt(api_key, key_var);
         let secret = get_or_env_var_opt(api_secret, secret_var);
-
-        if let (Some(k), Some(s)) = (key, secret) {
+        let mut client = if let (Some(k), Some(s)) = (key, secret) {
             Self::with_credentials(
                 k,
                 s,
@@ -512,7 +537,10 @@ impl BybitRawHttpClient {
                 recv_window_ms,
                 proxy_url,
             )
-        }
+        }?;
+
+        client.demo |= demo;
+        Ok(client)
     }
 
     fn default_headers() -> HashMap<String, String> {
@@ -676,7 +704,7 @@ impl BybitRawHttpClient {
         body: Option<Vec<u8>>,
         authenticate: bool,
     ) -> Result<T, BybitHttpError> {
-        self.dispatch(method, endpoint, params, body, authenticate, true)
+        self.dispatch(method, endpoint, params, body, authenticate, true, None)
             .await
     }
 
@@ -688,10 +716,14 @@ impl BybitRawHttpClient {
         body: Option<Vec<u8>>,
         authenticate: bool,
     ) -> Result<T, BybitHttpError> {
-        self.dispatch(method, endpoint, params, body, authenticate, false)
+        self.dispatch(method, endpoint, params, body, authenticate, false, None)
             .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "option price validation applies only to domain orders"
+    )]
     async fn dispatch<T: DeserializeOwned + BybitResponseCheck, P: Serialize>(
         &self,
         method: Method,
@@ -700,6 +732,7 @@ impl BybitRawHttpClient {
         body: Option<Vec<u8>>,
         authenticate: bool,
         retry: bool,
+        option_price_check: Option<OptionPriceCheck<'_>>,
     ) -> Result<T, BybitHttpError> {
         let endpoint = endpoint.to_string();
         let url = format!("{}{endpoint}", self.base_url);
@@ -774,6 +807,10 @@ impl BybitRawHttpClient {
                 if method == Method::POST || method == Method::PUT {
                     headers.insert("Content-Type".to_string(), "application/json".to_string());
                 }
+
+                option_price_check
+                    .map(OptionPriceCheck::validate)
+                    .transpose()?;
 
                 let response = self
                     .client
@@ -1166,8 +1203,10 @@ impl BybitRawHttpClient {
         &self,
         params: &BybitOrderHistoryParams,
         terminal: bool,
-    ) -> Result<BybitOrderHistoryResponse, BybitHttpError> {
-        if terminal {
+    ) -> anyhow::Result<BybitOrderHistoryResponse> {
+        let response = if terminal {
+            anyhow::ensure!(!self.demo, BybitDemoTerminalHistoryUnavailable);
+
             let params = BybitTerminalOrderHistoryParams {
                 history: params,
                 order_status: BYBIT_ORDER_HISTORY_TERMINAL_STATUSES,
@@ -1178,7 +1217,9 @@ impl BybitRawHttpClient {
         } else {
             self.send_request(Method::GET, BYBIT_ORDER_HISTORY, Some(params), None, true)
                 .await
-        }
+        }?;
+
+        Ok(response)
     }
 
     /// Places a new order (requires authentication).
@@ -1195,8 +1236,26 @@ impl BybitRawHttpClient {
         request: &serde_json::Value,
     ) -> Result<BybitPlaceOrderResponse, BybitHttpError> {
         let body = serde_json::to_vec(request)?;
-        self.send_request::<_, ()>(Method::POST, "/v5/order/create", None, Some(body), true)
+        self.send_order_request("/v5/order/create", body, None)
             .await
+    }
+
+    async fn send_order_request(
+        &self,
+        endpoint: &str,
+        body: Vec<u8>,
+        option_price_check: Option<OptionPriceCheck<'_>>,
+    ) -> Result<BybitPlaceOrderResponse, BybitHttpError> {
+        self.dispatch::<_, ()>(
+            Method::POST,
+            endpoint,
+            None,
+            Some(body),
+            true,
+            false,
+            option_price_check,
+        )
+        .await
     }
 
     /// Fetches wallet balance (requires authentication).
@@ -2330,18 +2389,19 @@ impl BybitHttpClient {
         self.inner.cancellation_token()
     }
 
-    /// Any existing instrument with the same symbol will be replaced.
+    /// Replaces the instrument with the same symbol, retaining a newer option definition.
     pub fn cache_instrument(&self, instrument: InstrumentAny) {
-        self.instruments_cache
-            .insert(instrument.symbol().inner(), instrument);
-        self.cache_initialized.store(true, Ordering::Release);
+        self.cache_instruments(&[instrument]);
     }
 
     pub(crate) fn cache_execution_instrument(&self, instrument: &InstrumentAny) {
         let symbol = instrument.symbol().inner();
         let should_update = |cache: &AHashMap<Ustr, InstrumentAny>| {
             cache.get(&symbol).is_none_or(|current| {
-                current.ts_init() <= instrument.ts_init() && economics_differ(current, instrument)
+                current.ts_init() <= instrument.ts_init()
+                    && ((matches!(instrument, InstrumentAny::CryptoOption(_))
+                        && current.ts_init() < instrument.ts_init())
+                        || economics_differ(current, instrument))
             })
         };
 
@@ -2356,11 +2416,16 @@ impl BybitHttpClient {
         }
     }
 
-    /// Any existing instruments with the same symbols will be replaced.
+    /// Replaces instruments with the same symbols, retaining newer option definitions.
     pub fn cache_instruments(&self, instruments: &[InstrumentAny]) {
         self.instruments_cache.rcu(|m| {
             for instrument in instruments {
-                m.insert(instrument.symbol().inner(), instrument.clone());
+                let symbol = instrument.symbol().inner();
+                if option_definition_is_stale(m.get(&symbol), instrument) {
+                    continue;
+                }
+
+                m.insert(symbol, instrument.clone());
             }
         });
         self.cache_initialized.store(true, Ordering::Release);
@@ -2376,6 +2441,30 @@ impl BybitHttpClient {
                 "Instrument {symbol} not found in cache, ensure instruments loaded first"
             )
         })
+    }
+
+    pub(crate) fn validate_order_price(
+        &self,
+        product_type: BybitProductType,
+        instrument_id: InstrumentId,
+        price: Option<Price>,
+    ) -> anyhow::Result<()> {
+        validate_cached_option_price(&self.instruments_cache, product_type, instrument_id, price)
+    }
+
+    fn option_price_check(
+        &self,
+        product_type: BybitProductType,
+        instrument_id: InstrumentId,
+        price: Option<Price>,
+    ) -> Option<OptionPriceCheck<'_>> {
+        price
+            .filter(|_| product_type == BybitProductType::Option)
+            .map(|price| OptionPriceCheck {
+                instruments: &self.instruments_cache,
+                instrument_id,
+                price,
+            })
     }
 
     #[must_use]
@@ -3100,6 +3189,16 @@ impl BybitHttpClient {
         let instrument = self.instrument_from_cache(&instrument_id.symbol)?;
         let bybit_symbol = BybitSymbol::new(instrument_id.symbol.as_str())?;
 
+        let cash_price = cash_order_price(
+            price.filter(|_| bbo_side_type.is_none()),
+            native_tp_sl.and_then(|params| params.order_iv.as_deref()),
+        );
+        validate_order_price(product_type, instrument_id, &instrument, cash_price).map_err(
+            |e| BybitSubmitOrderError::NotSent {
+                reason: format!("{e:#}"),
+            },
+        )?;
+
         let bybit_side = match order_side {
             OrderSide::Buy => BybitOrderSide::Buy,
             OrderSide::Sell => BybitOrderSide::Sell,
@@ -3219,7 +3318,8 @@ impl BybitHttpClient {
         let params = params.build().build_anyhow()?;
 
         let body = serde_json::to_value(&params)?;
-        let response = self.inner.place_order(&body).await?;
+        let option_price_check = self.option_price_check(product_type, instrument_id, cash_price);
+        let response = self.send_submit_request(&body, option_price_check).await?;
 
         let order_id = response
             .result
@@ -3253,6 +3353,28 @@ impl BybitHttpClient {
         let ts_init = self.generate_ts_init();
 
         parse_order_status_report(&order, &instrument, account_id, ts_init)
+    }
+
+    async fn send_submit_request(
+        &self,
+        body: &serde_json::Value,
+        option_price_check: Option<OptionPriceCheck<'_>>,
+    ) -> anyhow::Result<BybitPlaceOrderResponse> {
+        let response = self
+            .inner
+            .send_order_request(
+                "/v5/order/create",
+                serde_json::to_vec(body)?,
+                option_price_check,
+            )
+            .await;
+
+        match response {
+            Err(BybitHttpError::ValidationError(reason)) if option_price_check.is_some() => {
+                Err(BybitSubmitOrderError::NotSent { reason }.into())
+            }
+            result => Ok(result?),
+        }
     }
 
     /// Cancels an order and returns its confirmed terminal status.
@@ -3312,7 +3434,7 @@ impl BybitHttpClient {
 
         let confirmation = async {
             loop {
-                if let Some(report) = self
+                match self
                     .query_order(
                         account_id,
                         product_type,
@@ -3320,10 +3442,11 @@ impl BybitHttpClient {
                         client_order_id,
                         Some(venue_order_id),
                     )
-                    .await?
-                    && report.order_status.is_closed()
+                    .await
                 {
-                    return Ok(report);
+                    Ok(Some(report)) if report.order_status.is_closed() => return Ok(report),
+                    Err(e) if !e.is::<BybitDemoTerminalHistoryUnavailable>() => return Err(e),
+                    _ => {}
                 }
 
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3514,8 +3637,9 @@ impl BybitHttpClient {
         for terminal in [true, false] {
             let page = match self.inner.get_order_history(&params, terminal).await {
                 Ok(response) => response.result,
+                Err(e) if e.is::<BybitDemoTerminalHistoryUnavailable>() => continue,
                 Err(e) => {
-                    read.record_historical_error(e.into());
+                    read.record_historical_error(e);
                     continue;
                 }
             };
@@ -3543,6 +3667,7 @@ impl BybitHttpClient {
     ///
     /// Returns an error if:
     /// - Credentials are missing.
+    /// - The option price does not match the cached instrument's tick size.
     /// - The request fails.
     /// - The order doesn't exist.
     /// - The order is already closed.
@@ -3561,6 +3686,8 @@ impl BybitHttpClient {
     ) -> anyhow::Result<OrderStatusReport> {
         let instrument = self.instrument_from_cache(&instrument_id.symbol)?;
         let bybit_symbol = BybitSymbol::new(instrument_id.symbol.as_str())?;
+
+        validate_order_price(product_type, instrument_id, &instrument, price)?;
 
         let mut amend_entry = BybitBatchAmendOrderEntryBuilder::default();
         amend_entry.symbol(bybit_symbol.raw_symbol().to_string());
@@ -3594,9 +3721,10 @@ impl BybitHttpClient {
         let params = params.build().build_anyhow()?;
         let body = serde_json::to_vec(&params)?;
 
-        let response: BybitPlaceOrderResponse = self
+        let option_price_check = self.option_price_check(product_type, instrument_id, price);
+        let response = self
             .inner
-            .send_request::<_, ()>(Method::POST, "/v5/order/amend", None, Some(body), true)
+            .send_order_request("/v5/order/amend", body, option_price_check)
             .await?;
 
         let order_id = response
@@ -3616,7 +3744,13 @@ impl BybitHttpClient {
 
         let ts_init = self.generate_ts_init();
 
-        parse_order_status_report(&order, &instrument, account_id, ts_init)
+        let report = parse_order_status_report(&order, &instrument, account_id, ts_init);
+        if product_type == BybitProductType::Option {
+            return report
+                .map_err(|source| BybitModifyOrderError::PostModifyLookup { source }.into());
+        }
+
+        report
     }
 
     /// Query a single order by client order ID or venue order ID.
@@ -4330,6 +4464,17 @@ impl BybitHttpClient {
             trades.push(trade_tick);
         }
 
+        // A recent option trade response can span a tick size change. Match the catalog's
+        // single precision per batch without changing any of the raw fixed-point values.
+        if matches!(instrument, InstrumentAny::CryptoOption(_))
+            && let Some(precision) = trades.iter().map(|tick| tick.price.precision).max()
+            && precision > instrument.price_precision()
+        {
+            for tick in &mut trades {
+                tick.price.precision = precision;
+            }
+        }
+
         Ok(trades)
     }
 
@@ -4774,14 +4919,17 @@ impl BybitHttpClient {
     /// When `open_only` is true, the client queries the realtime endpoint for open orders
     /// and the most recent page of closed orders.
     ///
-    /// Full-history requests query ordinary history and separately request `Cancelled`, `Rejected`,
-    /// and `Deactivated`. Without explicit time bounds, ordinary history covers seven days and
-    /// those three statuses have 24-hour retention. Bybit returns up to 10,000 orders per query
-    /// across those three statuses.
+    /// On Mainnet and Testnet, full-history requests query ordinary history and separately
+    /// request `Cancelled`, `Rejected`, and `Deactivated`. Without explicit time bounds, ordinary
+    /// history covers seven days. The three terminal statuses have 24-hour retention and share
+    /// a limit of 10,000 orders per query.
+    ///
+    /// In Demo, a full-history request can return reports when open orders and ordinary history
+    /// satisfy the requested limit. Use `open_only` for a recent snapshot.
     ///
     /// Bybit applies `start` and `end` to creation time in full-history queries. The client filters
     /// closed reports by `updatedTime` and returns open reports regardless of age.
-    /// A limit of zero returns no reports.
+    /// A limit of zero returns no reports without checking the time window or querying Bybit.
     ///
     /// # Errors
     ///
@@ -4789,9 +4937,10 @@ impl BybitHttpClient {
     /// - Credentials are missing.
     /// - The request fails, the instrument ID is invalid, or pagination cannot advance.
     /// - A returned order has no symbol, has no cached instrument, or cannot be parsed.
-    /// - A full-history query reaches the 10,000-order cap for those three statuses.
+    /// - A full-history request reaches the terminal-history pass in Demo.
+    /// - A full-history query reaches the 10,000-order cap for the three terminal statuses.
     /// - A full-history request supplies `end` without `start`, or `start` is at least 24 hours
-    ///   old when collection completes. A limit of zero skips this check.
+    ///   old when collection completes.
     #[expect(clippy::too_many_arguments)]
     pub async fn request_order_status_reports(
         &self,
@@ -5858,13 +6007,15 @@ fn execution_commission_field<'a>(
 mod tests {
     use axum::{
         Json, Router,
+        extract::Query,
         http::{HeaderMap, Uri},
-        routing::get,
+        routing::{get, post},
     };
     use nautilus_testkit::http::assert_http_redirect_rejected;
     use rstest::rstest;
 
     use super::*;
+    use crate::common::testing::{eth_option_definition, eth_option_instrument};
 
     #[rstest]
     fn test_fee_cache_merges_out_of_order_category_and_filtered_responses() {
@@ -5908,6 +6059,242 @@ mod tests {
             Some(BybitHttpError::Canceled(_))
         ));
         assert!(!client.inner.cancellation_token().is_cancelled());
+    }
+
+    #[rstest]
+    #[case::submit(true, "/v5/order/create")]
+    #[case::amend(false, "/v5/order/amend")]
+    #[tokio::test]
+    async fn test_http_option_order_revalidates_price_after_quota(
+        #[case] create: bool,
+        #[case] endpoint: &'static str,
+    ) {
+        let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let router = Router::new().route(
+            endpoint,
+            post(move |Json(payload): Json<serde_json::Value>| async move {
+                requests_tx.send(payload).unwrap();
+                Json(serde_json::json!({
+                    "retCode": 0, "retMsg": "OK", "result": {"orderId": "raw"}, "time": 1,
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = BybitHttpClient::with_credentials(
+            "test-key".to_string(),
+            "test-secret".to_string(),
+            Some(format!("http://{addr}")),
+            5,
+            0,
+            1,
+            1,
+            5_000,
+            None,
+        )
+        .unwrap();
+        let product = BybitProductType::Option;
+        let previous = eth_option_instrument(1.into());
+        let instrument_id = previous.id();
+        let symbol = previous.raw_symbol();
+        client.cache_instrument(previous);
+        let price = Some(Price::from("4.79"));
+        let account = AccountId::from("BYBIT-001");
+        let client_order_id = ClientOrderId::from("http-queued-option");
+
+        tokio::time::pause();
+        client
+            .inner
+            .rate_limiter
+            .observe_account(endpoint, Some(product), 1, 0, None);
+
+        let mut request = Box::pin(async {
+            if create {
+                client
+                    .submit_order(
+                        account,
+                        product,
+                        instrument_id,
+                        client_order_id,
+                        OrderSide::Buy,
+                        OrderType::Limit,
+                        Quantity::from("0.5"),
+                        None,
+                        price,
+                        None,
+                        None,
+                        false,
+                        false,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+            } else {
+                client
+                    .modify_order(
+                        account,
+                        product,
+                        instrument_id,
+                        Some(client_order_id),
+                        None,
+                        None,
+                        price,
+                        None,
+                    )
+                    .await
+            }
+        });
+
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let mut changed = eth_option_definition();
+        let steps = changed.price_filter.tick_size_step.as_mut().unwrap();
+        steps[0].max = "4".to_string();
+        steps[1].min = "4".to_string();
+        client.cache_execution_instrument(
+            &parse_option_instrument(&changed, 2.into(), 2.into()).unwrap(),
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+
+        let error = request.await.unwrap_err();
+        let expected = "Bybit option price 4.79 must be a multiple of tick size 0.1";
+
+        if create {
+            assert!(matches!(
+                error.downcast_ref::<BybitSubmitOrderError>(),
+                Some(BybitSubmitOrderError::NotSent { reason }) if reason == expected
+            ));
+        } else {
+            assert!(matches!(
+                error.downcast_ref::<BybitHttpError>(),
+                Some(BybitHttpError::ValidationError(reason)) if reason == expected
+            ));
+        }
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        let raw_request = serde_json::json!({
+            "category": "option", "symbol": symbol.as_str(), "price": "4.79", "orderLinkId": "raw",
+        });
+        let response = client
+            .inner
+            .send_order_request(endpoint, serde_json::to_vec(&raw_request).unwrap(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(response.result.order_id.unwrap().as_str(), "raw");
+        assert_eq!(requests_rx.try_recv().unwrap(), raw_request);
+        assert!(requests_rx.try_recv().is_err());
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::ordinary("4.7", 1)]
+    #[case::before_coarser_tick("4.79", 2)]
+    #[tokio::test]
+    async fn test_option_recent_trade_response_has_exact_shared_precision(
+        #[case] earlier_price: &str,
+        #[case] expected_precision: u8,
+    ) {
+        let mut old = eth_option_definition();
+        old.price_filter.tick_size_step = None;
+        old.price_filter.scalar.tick_size = "0.01".to_string();
+        let mut current = old.clone();
+        current.price_filter.scalar.tick_size = "0.1".to_string();
+        let symbol = old.symbol;
+        let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel();
+        let body = serde_json::json!({
+            "retCode": 0, "retMsg": "OK", "time": 4000,
+            "result": {
+                "category": "option",
+                "list": [
+                    {"execId": "earlier", "symbol": symbol.as_str(), "price": earlier_price,
+                     "size": "0.5", "side": "Buy", "time": "1000", "isBlockTrade": false},
+                    {"execId": "later", "symbol": symbol.as_str(), "price": "5.1",
+                     "size": "0.6", "side": "Sell", "time": "3000", "isBlockTrade": false},
+                ],
+            },
+        });
+
+        let router = Router::new().route(
+            "/v5/market/recent-trade",
+            get(
+                move |Query(query): Query<HashMap<String, String>>| async move {
+                    requests_tx.send(query).unwrap();
+                    Json(body)
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = BybitHttpClient::new(Some(url), 5, 0, 1, 1, 5_000, None).unwrap();
+        let previous = parse_option_instrument(&old, 0.into(), 0.into()).unwrap();
+        let changed_at = UnixNanos::new(2_000_000_000);
+        let current = parse_option_instrument(&current, changed_at, changed_at).unwrap();
+        let instrument_id = current.id();
+        assert_eq!(previous.price_precision(), 2);
+        assert_eq!(current.price_precision(), 1);
+        client.cache_instrument(previous);
+        client.cache_execution_instrument(&current);
+
+        let trades = client
+            .request_trades(BybitProductType::Option, instrument_id, Some(2))
+            .await
+            .unwrap();
+        let query = requests_rx.try_recv().unwrap();
+        assert_eq!(query["category"], "option");
+        assert_eq!(query["symbol"], symbol.as_str());
+        assert_eq!(query["limit"], "2");
+        assert_eq!(trades.len(), 2);
+
+        let earlier = &trades[0];
+        let later = &trades[1];
+        assert_eq!(earlier.trade_id.as_str(), "earlier");
+        assert_eq!(later.trade_id.as_str(), "later");
+        assert_eq!(earlier.ts_event, UnixNanos::new(1_000_000_000));
+        assert_eq!(later.ts_event, UnixNanos::new(3_000_000_000));
+        assert_eq!(
+            earlier.price.as_decimal(),
+            Decimal::from_str_exact(earlier_price).unwrap()
+        );
+        assert_eq!(
+            later.price.as_decimal(),
+            Decimal::from_str_exact("5.1").unwrap()
+        );
+        assert_eq!(
+            earlier.size.as_decimal(),
+            Decimal::from_str_exact("0.5").unwrap()
+        );
+        assert_eq!(
+            later.size.as_decimal(),
+            Decimal::from_str_exact("0.6").unwrap()
+        );
+        assert_eq!(earlier.instrument_id, instrument_id);
+        assert_eq!(later.instrument_id, instrument_id);
+        assert_eq!(earlier.price.precision, expected_precision);
+        assert_eq!(later.price.precision, expected_precision);
+        assert_eq!(
+            TradeTick::get_metadata(
+                &earlier.instrument_id,
+                earlier.price.precision,
+                earlier.size.precision
+            ),
+            TradeTick::get_metadata(
+                &later.instrument_id,
+                later.price.precision,
+                later.size.precision
+            ),
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -5961,11 +6348,13 @@ mod tests {
     }
 
     #[rstest]
-    fn test_client_with_credentials() {
+    #[case::testnet("https://api-testnet.bybit.com", false)]
+    #[case::demo("https://api-demo.bybit.com", true)]
+    fn test_client_with_credentials(#[case] url: &str, #[case] demo: bool) {
         let client = BybitHttpClient::with_credentials(
             "test_key".to_string(),
             "test_secret".to_string(),
-            Some("https://api-testnet.bybit.com".to_string()),
+            Some(url.to_string()),
             60,
             3,
             1000,
@@ -5977,6 +6366,8 @@ mod tests {
 
         let client = client.unwrap();
         assert!(client.credential().is_some());
+        assert_eq!(client.base_url(), url);
+        assert_eq!(client.inner.demo, demo);
     }
 
     #[rstest]

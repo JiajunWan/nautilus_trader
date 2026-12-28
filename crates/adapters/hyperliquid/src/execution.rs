@@ -106,6 +106,7 @@ use crate::{
             CorrectiveReduce, DispatchOutcome, WsDispatchState, dispatch_order_event,
             dispatch_order_fill, promote_replacement_from_query, venue_oid,
         },
+        parse::clear_invalid_trigger_price,
     },
 };
 
@@ -2209,7 +2210,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let dispatch_state = self.ws_dispatch_state.clone();
         let clock = self.clock;
 
-        let (cached_order_quantity, recovery_context) = {
+        let (cached_order_quantities, recovery_context) = {
             let cache = self.core.cache();
 
             let order = cache.order(&client_order_id).filter(|order| {
@@ -2218,14 +2219,23 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     && order.strategy_id() == cmd.strategy_id
             });
 
-            let quantity = order
-                .as_ref()
-                .map(|order| (order.venue_order_id(), order.quantity()));
+            let quantities = order.as_ref().map(|order| {
+                let oid = order.venue_order_id();
+
+                // A replacement's report covers its leg while the cache keeps the order total
+                let filled_qty = matches!(
+                    order.venue_order_ids().as_slice(),
+                    [id] if Some(**id) == oid
+                )
+                .then(|| order.filled_qty());
+                (oid, order.quantity(), filled_qty)
+            });
+
             let recovery = order
                 .filter(|order| order.filled_qty().is_zero() && order.trade_ids().is_empty())
                 .and_then(|order| order_fill_recovery(&order, venue_order_id, &dispatch_state))
                 .filter(|recovery| recovery.dispatch_venue_order_id == venue_order_id);
-            (quantity, recovery)
+            (quantities, recovery)
         };
 
         self.spawn_task("query_order", async move {
@@ -2302,14 +2312,26 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 Some(client_order_id),
             ).await?;
             let mut report = lookup.report;
-            link_queried_report(&http_client, &mut report, client_order_id);
 
-            let known_quantity = cached_order_quantity
-                .filter(|(oid, _)| {
+            // Linking the cancellation clears in-flight retries before the engine checks for fills
+            let tracked_cancel = report.order_status == OrderStatus::Canceled
+                && report.instrument_id == cmd.instrument_id
+                && venue_order_id == Some(report.venue_order_id)
+                && cached_order_quantities.is_some_and(|(oid, _, filled_qty)| {
+                    oid == venue_order_id && filled_qty.is_some_and(|qty| report.filled_qty <= qty)
+                })
+                && dispatch_state
+                    .cached_venue_order_id(&client_order_id)
+                    .is_none_or(|oid| oid == report.venue_order_id);
+
+            link_queried_report(&http_client, &mut report, client_order_id, tracked_cancel);
+
+            let known_quantity = cached_order_quantities
+                .filter(|(oid, _, _)| {
                     report.client_order_id == Some(client_order_id)
                         && oid.map_or_else(|| venue_order_id.is_none(), |id| id == report.venue_order_id)
                 })
-                .map(|(_, quantity)| quantity);
+                .map(|(_, quantity, _)| quantity);
 
             restore_reduce_only_cancel_qty(&mut report, known_quantity);
 
@@ -2872,7 +2894,12 @@ impl HyperliquidReportClient {
             .await?;
 
             if let Some(client_order_id) = cmd.client_order_id {
-                link_queried_report(&self.http_client, &mut lookup.report, client_order_id);
+                link_queried_report(
+                    &self.http_client,
+                    &mut lookup.report,
+                    client_order_id,
+                    false,
+                );
             }
 
             log::debug!(
@@ -3864,6 +3891,8 @@ async fn next_execution_event(
     if !can_release_overdue {
         fallback.queued_at_deadline = None;
     }
+
+    let mut from_stream = false;
     let mut event = tokio::select! {
         biased;
         released = dispatch_state.recv_released_cancels() => {
@@ -3925,10 +3954,14 @@ async fn next_execution_event(
                 }
                 Some((NautilusWsMessage::ExecutionReports(reports), None))
             } else {
+                from_stream = true;
                 ws_client.next_event_with_reconnect_epoch().await
             }
         }
-        event = ws_client.next_event_with_reconnect_epoch() => event,
+        event = ws_client.next_event_with_reconnect_epoch() => {
+            from_stream = true;
+            event
+        }
     };
 
     // A recovered fill can also arrive on the resumed stream, and bracket sibling handling
@@ -3936,7 +3969,16 @@ async fn next_execution_event(
     if let Some((NautilusWsMessage::ExecutionReports(reports), _)) = &mut event {
         reports.retain(|report| match report {
             ExecutionReport::Fill(fill) => !dispatch_state.trade_emitted(&fill.trade_id),
-            ExecutionReport::Order(_) => true,
+            ExecutionReport::Order(order) => {
+                if from_stream
+                    && order.order_status == OrderStatus::Accepted
+                    && order.trigger_price.is_none()
+                {
+                    dispatch_state.record_modify_acceptance(order);
+                }
+
+                true
+            }
         });
     }
 
@@ -4637,8 +4679,9 @@ fn link_queried_report(
     http_client: &HyperliquidHttpClient,
     report: &mut OrderStatusReport,
     client_order_id: ClientOrderId,
+    tracked_cancel: bool,
 ) {
-    if report.reduce_only && report.order_status == OrderStatus::Canceled {
+    if tracked_cancel || (report.reduce_only && report.order_status == OrderStatus::Canceled) {
         let cloid = http_client
             .cached_client_order_id_cloid(&client_order_id)
             .unwrap_or_else(|| Cloid::from_client_order_id(client_order_id));
@@ -5672,7 +5715,7 @@ fn handle_execution_report(
     ts_init: UnixNanos,
 ) -> (bool, Option<(ClientOrderId, CorrectiveReduce)>) {
     match report {
-        ExecutionReport::Order(order_report) => {
+        ExecutionReport::Order(mut order_report) => {
             let is_filled_marker = matches!(order_report.order_status, OrderStatus::Filled);
             let is_terminal = order_report.order_status.is_closed();
             let client_order_id = order_report.client_order_id;
@@ -5687,8 +5730,8 @@ fn handle_execution_report(
             };
 
             let outcome = dispatch_order_event(&order_report, dispatch_state, emitter, ts_init);
-
             if outcome == DispatchOutcome::External {
+                clear_invalid_trigger_price(&mut order_report);
                 emitter.send_order_status_report(order_report);
             }
 

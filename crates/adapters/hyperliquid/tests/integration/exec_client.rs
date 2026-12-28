@@ -92,7 +92,7 @@ use nautilus_model::{
     },
     events::{
         AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderFilled, OrderInitialized,
-        OrderPendingCancel, OrderSubmitted, OrderUpdated, PositionEvent,
+        OrderPendingCancel, OrderPendingUpdate, OrderSubmitted, OrderUpdated, PositionEvent,
         order::spec::OrderFilledSpec,
     },
     identifiers::{
@@ -6245,6 +6245,340 @@ async fn test_modify_order_success_marks_pending_modify() {
 }
 
 #[rstest]
+#[case::untracked(false)]
+#[case::closed_replay(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_stop_replacement_zero_trigger(#[case] replay: bool) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let cid = ClientOrderId::from("O-MOD-ZERO");
+    let old_oid = VenueOrderId::from("12344");
+    let order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"))
+        .client_order_id(cid)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.0"))
+        .price(Price::from("1565.3"))
+        .trigger_price(Price::from("1550.0"))
+        .trigger_type(TriggerType::LastPrice)
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    let order = accept_order_in_cache(&cache, order, old_oid);
+
+    if replay {
+        let dispatch = client.ws_dispatch_state();
+        dispatch.register_context(OrderContext::from(&order));
+        dispatch.insert_accepted(cid);
+        dispatch.record_venue_order_id(cid, old_oid);
+    }
+
+    let mut modify = make_modify_cmd(&order, Some(old_oid));
+    modify.quantity = None;
+    modify.price = None;
+    modify.trigger_price = Some(Price::from("1557.5"));
+    *state.command_response_override.lock().await = Some(json!({
+        "status": "ok", "response": {"type": "modify", "data": {"statuses": ["success"]}}
+    }));
+    client.modify_order(modify).unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let now = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let [mut replacement, _] = replaced_order_legs(cid, "B", "1565.3", 12344, 12346, now);
+    replacement["order"]["triggerPx"] = json!("0.0");
+    replacement["order"]["timestamp"] = json!(now);
+    let new_oid = VenueOrderId::from("12346");
+
+    if replay {
+        replacement["status"] = json!("canceled");
+        replacement["order"]["orderType"] = json!("Stop Limit");
+        *state.historical_orders_response.lock().await = Some(json!([replacement]));
+        request_user_streams_reconnect(&registry);
+        let events =
+            recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Canceled(_)))
+                .await;
+
+        let [
+            OrderEventAny::Updated(update),
+            OrderEventAny::Canceled(cancel),
+        ] = events.as_slice()
+        else {
+            panic!("unexpected replay events: {events:?}");
+        };
+
+        assert_eq!(update.client_order_id, cid);
+        assert_eq!(update.venue_order_id, Some(new_oid));
+        assert_eq!(update.price, Some(Price::from("1565.3")));
+        assert_eq!(update.quantity, order.quantity());
+        assert_eq!(update.trigger_price, None);
+        assert_eq!(cancel.venue_order_id, Some(new_oid));
+    } else {
+        replacement["order"]
+            .as_object_mut()
+            .unwrap()
+            .remove("orderType");
+        state
+            .stream_frames
+            .send(order_updates_frame(&[replacement]))
+            .unwrap();
+
+        let report = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let ExecutionEvent::Report(ExecutionReport::Order(report)) =
+                    rx.recv().await.unwrap()
+                    && report.venue_order_id == new_oid
+                {
+                    break report;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(report.client_order_id, Some(cid));
+        assert_eq!(report.order_status, OrderStatus::Accepted);
+        assert_eq!(report.trigger_price, None);
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::basic("1565.3", "1.0", None, false, Some("1557.5"))]
+#[case::explicit("1565.3", "1.0", Some(("basic", "1557.6")), false, Some("1557.6"))]
+#[case::zero("1565.3", "1.0", Some(("full", "0.0")), false, None)]
+#[case::basic_zero("1565.3", "1.0", Some(("basic", "0.0")), false, None)]
+#[case::query_zero("1565.3", "1.0", Some(("query", "0.0")), false, None)]
+#[case::query_explicit("1565.3", "1.0", Some(("query", "1557.8")), false, Some("1557.8"))]
+#[case::different_limit("1565.4", "1.0", None, false, None)]
+#[case::different_size("1565.3", "0.8", None, false, None)]
+#[case::overlapping("1565.3", "1.0", None, true, None)]
+#[case::overlapping_explicit("1565.3", "1.0", Some(("full", "1557.7")), true, Some("1557.7"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_stop_replacement_trigger(
+    #[case] limit: &str,
+    #[case] size: &str,
+    #[case] reported_trigger: Option<(&str, &str)>,
+    #[case] overlapping: bool,
+    #[case] expected_trigger: Option<&str>,
+) {
+    let state = TestServerState::default();
+    let client_order_id = ClientOrderId::from("O-MOD-STOP");
+    let instrument_id = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+    let old_oid = VenueOrderId::from("12344");
+    let replacement_oid = VenueOrderId::from("12346");
+    let order = OrderTestBuilder::new(OrderType::StopMarket)
+        .instrument_id(instrument_id)
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.0"))
+        .trigger_price(Price::from("1550.0"))
+        .trigger_type(TriggerType::LastPrice)
+        .build();
+    let (mut client, mut rx, cache, _) = query_recovery_client(state.clone(), order.clone()).await;
+    let order = accept_order_in_cache(&cache, order, old_oid);
+    client.ws_dispatch_state().insert_accepted(client_order_id);
+    client
+        .ws_dispatch_state()
+        .record_venue_order_id(client_order_id, old_oid);
+
+    let pending = OrderPendingUpdate::new(
+        order.trader_id(),
+        order.strategy_id(),
+        instrument_id,
+        client_order_id,
+        order.account_id(),
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        false,
+        Some(old_oid),
+    );
+
+    let pending_order = cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::PendingUpdate(pending))
+        .unwrap();
+    assert_eq!(pending_order.status(), OrderStatus::PendingUpdate);
+
+    // Both amendments produce the same limit but distinct normalized triggers.
+    let triggers = [Some("1557.543"), overlapping.then_some("1557.551")];
+    for trigger in triggers.into_iter().flatten() {
+        let mut modify = make_modify_cmd(&order, Some(old_oid));
+        modify.quantity = None;
+        modify.price = None;
+        modify.trigger_price = Some(Price::from(trigger));
+        *state.command_response_override.lock().await = Some(json!({
+            "status": "ok", "response": {"type": "modify", "data": {"statuses": ["success"]}}
+        }));
+        client.modify_order(modify).unwrap();
+        wait_until_async(
+            || async { client.pending_tasks_all_finished() },
+            Duration::from_secs(5),
+        )
+        .await;
+    }
+
+    let [mut replacement, old_cancel] =
+        replaced_order_legs(client_order_id, "B", limit, 12344, 12346, 1_700_000_000_002);
+    let row = replacement["order"].as_object_mut().unwrap();
+    row.remove("tif");
+    row.remove("reduceOnly");
+    row.remove("orderType");
+    row.insert("origSz".into(), json!(size));
+    row.insert("sz".into(), json!(size));
+
+    if let Some((source, trigger)) = reported_trigger {
+        replacement["order"]["triggerPx"] = json!(trigger);
+        if source == "full" {
+            replacement["order"]["isMarket"] = json!(true);
+            replacement["order"]["tpsl"] = json!("sl");
+        }
+    }
+
+    let mut updates = Vec::new();
+
+    if let Some(("query", _)) = reported_trigger {
+        replacement["order"]["orderType"] = json!("Stop Market");
+        *state.frontend_open_orders_response.lock().await = Some(json!([replacement["order"]]));
+        let mut cmd = make_status_report_cmd(Some(client_order_id), Some(old_oid));
+        cmd.instrument_id = Some(instrument_id);
+        let report = client
+            .generate_order_status_report(&cmd)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.venue_order_id, replacement_oid);
+        assert_eq!(report.trigger_price, expected_trigger.map(Price::from));
+    } else {
+        updates.push(replacement);
+    }
+
+    let mut replay = old_cancel.clone();
+    replay["status"] = json!("open");
+    let barrier = external_canceled_order(12350, 1_700_000_000_005);
+    updates.extend([old_cancel, replay, barrier]);
+    state
+        .stream_frames
+        .send(order_updates_frame(&updates))
+        .unwrap();
+    let events = recv_order_report(&mut rx, "12350").await;
+
+    let [OrderEventAny::Updated(updated)] = events.as_slice() else {
+        panic!("expected one update, received {events:?}");
+    };
+
+    let cached = cache.borrow_mut().update_order(&events[0]).unwrap();
+    let context = client
+        .ws_dispatch_state()
+        .lookup_context(&client_order_id)
+        .unwrap();
+
+    if overlapping {
+        let [next, cancel] =
+            replaced_order_legs(client_order_id, "B", limit, 12346, 12347, 1_700_000_000_006);
+        let barrier = external_canceled_order(12351, 1_700_000_000_007);
+        state
+            .stream_frames
+            .send(order_updates_frame(&[next, cancel, barrier]))
+            .unwrap();
+        let events = recv_order_report(&mut rx, "12351").await;
+
+        let [OrderEventAny::Updated(next)] = events.as_slice() else {
+            panic!("expected one more update, received {events:?}");
+        };
+
+        assert_eq!(next.client_order_id, client_order_id);
+        assert_eq!(next.venue_order_id, Some(VenueOrderId::from("12347")));
+        assert_eq!(next.trigger_price, None);
+    } else if reported_trigger.is_none() && expected_trigger.is_some() {
+        let [mut correction, _] =
+            replaced_order_legs(client_order_id, "B", limit, 12344, 12346, 1_700_000_000_006);
+        correction["order"]["triggerPx"] = json!("1557.9");
+        let barrier = external_canceled_order(12351, 1_700_000_000_007);
+        state
+            .stream_frames
+            .send(order_updates_frame(&[correction, barrier]))
+            .unwrap();
+        let corrections = recv_order_report(&mut rx, "12351").await;
+
+        let [correction] = corrections.as_slice() else {
+            panic!("expected one correction, received {corrections:?}");
+        };
+
+        // A strategy can amend after dispatch queues the correction but before the cache applies it.
+        let newer = OrderPendingUpdate {
+            venue_order_id: Some(replacement_oid),
+            event_id: UUID4::new(),
+            causation_id: Some(UUID4::new()),
+            ..pending
+        };
+
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::PendingUpdate(newer))
+            .unwrap();
+        let corrected = cache.borrow_mut().update_order(correction).unwrap();
+        assert_eq!(corrected.trigger_price(), Some(Price::from("1557.9")));
+        assert_eq!(corrected.status(), OrderStatus::PendingUpdate);
+    }
+
+    client.disconnect().await.unwrap();
+
+    let action = state.last_exchange_action.lock().await.clone().unwrap();
+    let expected_trigger = expected_trigger.map(Price::from);
+
+    let wire_trigger = if overlapping { "1557.6" } else { "1557.5" };
+
+    assert_eq!(action["type"], json!("modify"));
+    assert_eq!(action["order"]["p"], json!("1565.3"));
+    assert_eq!(
+        action["order"]["t"]["trigger"]["triggerPx"],
+        json!(wire_trigger)
+    );
+    assert_eq!(context.trigger_price, cached.trigger_price());
+    assert_eq!(updated.client_order_id, client_order_id);
+    assert_eq!(updated.venue_order_id, Some(replacement_oid));
+    assert_eq!(updated.account_id, order.account_id());
+    assert_eq!(updated.instrument_id, instrument_id);
+    assert_eq!(updated.quantity, Quantity::from("1.0"));
+    assert_eq!(updated.price, None);
+    assert_eq!(updated.trigger_price, expected_trigger);
+    assert_eq!(cached.client_order_id(), client_order_id);
+    assert_eq!(cached.venue_order_id(), Some(replacement_oid));
+    assert_eq!(cached.status(), OrderStatus::Accepted);
+    assert_eq!(
+        cached.trigger_price(),
+        expected_trigger.or(order.trigger_price())
+    );
+    assert_eq!(
+        cache.borrow().venue_order_id(&client_order_id),
+        Some(&replacement_oid)
+    );
+    assert!(
+        !state
+            .info_requests
+            .lock()
+            .await
+            .iter()
+            .any(|req| req["type"] == "orderStatus")
+    );
+}
+
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_modify_order_uses_cached_cloid_target_without_venue_order_id() {
     let state = TestServerState::default();
@@ -8174,6 +8508,47 @@ fn query_recovery_order() -> OrderAny {
     order
 }
 
+fn query_pending_cancel_order() -> OrderAny {
+    let mut order = query_recovery_order();
+    let ts = UnixNanos::from(1_700_000_000_000_000_000);
+    order
+        .apply(OrderEventAny::PendingCancel(OrderPendingCancel::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            order.account_id(),
+            UUID4::new(),
+            ts,
+            ts,
+            false,
+            order.venue_order_id(),
+        )))
+        .unwrap();
+    order
+}
+
+fn query_cancel_fill(order: &OrderAny) -> FillReport {
+    let ts = UnixNanos::from(1_700_000_001_000_000_000);
+
+    FillReport::new(
+        order.account_id().unwrap(),
+        order.instrument_id(),
+        order.venue_order_id().unwrap(),
+        TradeId::from("T-CANCEL-BEFORE-FILL"),
+        order.order_side(),
+        Quantity::from("0.00040"),
+        Price::from("90600.0"),
+        Money::from("0.010 USDC"),
+        LiquiditySide::Maker,
+        Some(order.client_order_id()),
+        None,
+        ts,
+        ts,
+        None,
+    )
+}
+
 fn query_recovery_submitted_order() -> OrderAny {
     let mut init = OrderInitialized::from(&make_limit_order("O-QUERY-RECOVER"));
     init.quantity = Quantity::from("0.00100");
@@ -10039,11 +10414,37 @@ async fn test_query_order_emits_report_from_cloid_open_match() {
 }
 
 #[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_query_order_falls_back_to_oid_when_cloid_misses() {
-    // cloid-open miss: handler must fall through to info_order_status and
-    // forward any terminal report it finds to the engine.
-    let coid = ClientOrderId::new("O-QUERY-002");
+#[case::matching(Some(true), true, OrderStatus::Canceled, 1)]
+#[case::missing(None, true, OrderStatus::Canceled, 1)]
+#[case::conflicting(Some(false), true, OrderStatus::PendingCancel, 0)]
+#[case::superseded(Some(true), false, OrderStatus::PendingCancel, 0)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_falls_back_to_oid_when_cloid_misses(
+    #[case] cloid_matches: Option<bool>,
+    #[case] current_leg: bool,
+    #[case] expected_status: OrderStatus,
+    #[case] expected_cancels: usize,
+) {
+    let order = query_pending_cancel_order();
+    let coid = order.client_order_id();
+    let venue_order_id = order.venue_order_id().unwrap();
+    assert_eq!(order.status(), OrderStatus::PendingCancel);
+
+    let cloid = cloid_matches.map(|matches| {
+        let id = if matches {
+            coid
+        } else {
+            ClientOrderId::new("O-QUERY-DIFFERENT")
+        };
+
+        Cloid::from_client_order_id(id).to_hex()
+    });
+
+    let expected_id = if !current_leg || cloid_matches == Some(false) {
+        ClientOrderId::new(cloid.as_deref().unwrap())
+    } else {
+        coid
+    };
 
     let state = TestServerState::default();
     *state.frontend_open_orders_response.lock().await = Some(json!([]));
@@ -10053,45 +10454,266 @@ async fn test_query_order_falls_back_to_oid_when_cloid_misses() {
             "order": {
                 "coin": "BTC",
                 "side": "B",
-                "limitPx": "95000.0",
-                "sz": "0.0",
-                "oid": 900_002,
+                "limitPx": "92000.0",
+                "sz": "0.001",
+                "oid": 900_029,
                 "timestamp": 1_700_000_000_000_u64,
                 "origSz": "0.001",
+                "cloid": cloid,
+                "reduceOnly": false,
             },
             "status": "canceled",
             "statusTimestamp": 1_700_001_000_000_u64,
         }
     }));
 
-    let addr = start_mock_server(state).await;
-    let (mut client, mut rx, cache) = create_test_execution_client(addr);
-    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
-    client.start().unwrap();
-    client.connect().await.unwrap();
+    let account_id = order.account_id().unwrap();
+    let instrument_id = order.instrument_id();
+    let (mut client, mut rx, cache, mut engine) = query_recovery_client(state.clone(), order).await;
+    if !current_leg {
+        client
+            .ws_dispatch_state()
+            .record_venue_order_id(coid, VenueOrderId::from("900030"));
+    }
+
+    state.info_requests.lock().await.clear();
+
+    for _ in 0..2 {
+        client
+            .query_order(make_query_order_cmd(coid, Some(venue_order_id)))
+            .unwrap();
+        wait_until_async(
+            || async { client.pending_tasks_all_finished() },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        let Ok(ExecutionEvent::Report(ExecutionReport::Order(report))) = rx.try_recv() else {
+            panic!("expected exactly one order status report");
+        };
+
+        assert!(rx.try_recv().is_err());
+        assert_eq!(report.account_id, account_id);
+        assert_eq!(report.instrument_id, instrument_id);
+        assert_eq!(report.client_order_id, Some(expected_id));
+        assert_eq!(report.venue_order_id, venue_order_id);
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(report.filled_qty, Quantity::from("0.00000"));
+        assert!(!report.reduce_only);
+        engine.reconcile_order_status_report(&report);
+    }
+
+    let queries: Vec<_> = state
+        .info_requests
+        .lock()
+        .await
+        .iter()
+        .filter(|row| row["type"] == "orderStatus")
+        .map(|row| row["oid"].clone())
+        .collect();
+    assert_eq!(queries, vec![json!(900_029), json!(900_029)]);
+
+    {
+        let cache = cache.borrow();
+        let order = cache.order(&coid).unwrap();
+        assert_eq!(order.status(), expected_status);
+        assert_eq!(
+            order
+                .events_ref()
+                .iter()
+                .filter(|event| matches!(event, OrderEventAny::Canceled(_)))
+                .count(),
+            expected_cancels,
+        );
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_query_order_retains_cancel_retry_until_partial_fill_arrives() {
+    let order = query_pending_cancel_order();
+    let coid = order.client_order_id();
+    let cloid = Cloid::from_client_order_id(coid).to_hex();
+    let venue_order_id = order.venue_order_id().unwrap();
+    let fill = query_cancel_fill(&order);
+    let filled_qty = fill.last_qty;
+    let trade_id = fill.trade_id;
+
+    let state = query_recovery_state().await;
+
+    {
+        let mut response = state.order_status_response.lock().await;
+        let status = &mut response.as_mut().unwrap()["order"];
+        status["status"] = json!("canceled");
+        status["order"]["sz"] = json!("0.00060");
+        status["order"]["cloid"] = json!(cloid);
+    }
+
+    let (client, mut rx, cache, mut engine) = query_recovery_client(state, order).await;
+    engine.register_default_client(Box::new(client));
+
+    let mut manager = ExecutionManager::new(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache.clone(),
+        ExecutionManagerConfig {
+            inflight_threshold_ms: 100,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    tokio::time::pause();
+    manager.register_inflight(coid, UUID4::new());
+
+    for (expected_id, expected_retries) in [(ClientOrderId::from(cloid.as_str()), 1), (coid, 0)] {
+        tokio::time::advance(Duration::from_millis(101)).await;
+        let mut check = manager.check_inflight_orders();
+        assert!(check.events.is_empty());
+        assert_eq!(check.queries.len(), 1);
+        tokio::time::resume();
+
+        engine.execute(check.queries.pop().unwrap());
+
+        let Some(ExecutionEvent::Report(report)) =
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected a query order status report");
+        };
+
+        manager.observe_execution_report(&report);
+        engine.reconcile_execution_report(&report);
+
+        let ExecutionReport::Order(report) = report else {
+            panic!("expected an order status report");
+        };
+
+        assert_eq!(manager.recon_check_retry_count(&coid), expected_retries);
+        assert_eq!(report.client_order_id, Some(expected_id));
+        assert_eq!(report.venue_order_id, venue_order_id);
+        assert_eq!(report.filled_qty, filled_qty);
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+
+        if expected_retries == 1 {
+            assert_eq!(
+                cache.borrow().order(&coid).unwrap().status(),
+                OrderStatus::PendingCancel
+            );
+            let fill = ExecutionReport::Fill(Box::new(fill.clone()));
+            manager.observe_execution_report(&fill);
+            engine.reconcile_execution_report(&fill);
+            tokio::time::pause();
+        }
+    }
+
+    let order = cache.borrow().order_owned(&coid).unwrap();
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.filled_qty(), filled_qty);
+    assert_eq!(order.trade_ids(), vec![&trade_id]);
+    assert_eq!(
+        order
+            .events_ref()
+            .iter()
+            .filter(|event| matches!(event, OrderEventAny::Canceled(_)))
+            .count(),
+        1,
+    );
+
+    engine.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::binding_recorded(false, "0.00040", 2)]
+#[case::fill_before_binding(true, "0.00050", 1)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_keeps_raw_cloid_for_replacement_with_prior_fills(
+    #[case] fill_before_binding: bool,
+    #[case] cached_filled_qty: &str,
+    #[case] known_venue_ids: usize,
+) {
+    let order = query_recovery_order();
+    let coid = order.client_order_id();
+    let cloid = Cloid::from_client_order_id(coid).to_hex();
+    let replacement_id = VenueOrderId::from("900030");
+    let fill = query_cancel_fill(&order);
+
+    let state = query_recovery_state().await;
+
+    {
+        let mut response = state.order_status_response.lock().await;
+        let status = &mut response.as_mut().unwrap()["order"];
+        status["status"] = json!("canceled");
+        status["statusTimestamp"] = json!(1_700_000_004_000_u64);
+        status["order"]["oid"] = json!(900_030);
+        status["order"]["origSz"] = json!("0.00060");
+        status["order"]["sz"] = json!("0.00040");
+        status["order"]["cloid"] = json!(cloid);
+    }
+
+    let (mut client, mut rx, cache, mut engine) = query_recovery_client(state, order.clone()).await;
+    engine.reconcile_fill_report(&fill);
+
+    if fill_before_binding {
+        let replacement_fill = OrderFilledSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(order.instrument_id())
+            .client_order_id(coid)
+            .venue_order_id(replacement_id)
+            .account_id(fill.account_id)
+            .trade_id(TradeId::from("T-REPLACEMENT-BEFORE-BINDING"))
+            .order_side(order.order_side())
+            .order_type(order.order_type())
+            .last_qty(Quantity::from("0.00010"))
+            .last_px(fill.last_px)
+            .currency(fill.commission.currency)
+            .commission(fill.commission)
+            .ts_event(UnixNanos::from(1_700_000_002_000_000_000))
+            .build();
+        engine.process(&OrderEventAny::Filled(replacement_fill));
+    }
+
+    engine.process(&OrderEventAny::Updated(query_recovery_update(
+        &order,
+        replacement_id.as_str(),
+    )));
+    client
+        .ws_dispatch_state()
+        .record_venue_order_id(coid, replacement_id);
+
+    let before = cache.borrow().order_owned(&coid).unwrap();
+    assert_eq!(before.venue_order_id(), Some(replacement_id));
+    assert_eq!(before.status(), OrderStatus::PartiallyFilled);
+    assert_eq!(before.filled_qty(), Quantity::from(cached_filled_qty));
+    assert_eq!(before.venue_order_ids().len(), known_venue_ids);
 
     client
-        .query_order(make_query_order_cmd(
-            coid,
-            Some(VenueOrderId::from("900002")),
-        ))
+        .query_order(make_query_order_cmd(coid, Some(replacement_id)))
         .unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    let Some(ExecutionEvent::Report(ExecutionReport::Order(report))) =
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected the current venue order's status report");
+    };
 
-    let reports = drain_order_status_reports(&mut rx, Duration::from_millis(250)).await;
     assert_eq!(
-        reports.len(),
-        1,
-        "oid fallback should emit exactly one report"
+        report.client_order_id,
+        Some(ClientOrderId::from(cloid.as_str()))
     );
-    assert_eq!(reports[0].venue_order_id, VenueOrderId::from("900002"));
-    assert_eq!(reports[0].order_status, OrderStatus::Canceled);
-
+    assert_eq!(report.venue_order_id, replacement_id);
+    assert_eq!(report.filled_qty, Quantity::from("0.00020"));
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+    engine.reconcile_order_status_report(&report);
+    assert_eq!(
+        cache.borrow().order(&coid).unwrap().events_ref(),
+        before.events_ref()
+    );
     client.disconnect().await.unwrap();
 }
 

@@ -464,6 +464,10 @@ when flat positions are omitted from the reports. See
 1. Without a venue order ID, query `orderStatus` by CLOID. This finds an order that closed before
    its acceptance arrived, such as a filled IOC order.
 
+- **Client order ID**: For a canceled, non-reduce-only order found by venue order ID, `QueryOrder`
+  uses the original client order ID if the instrument, sole cached venue order ID, and CLOID match
+  and the cached filled quantity covers the report. The report keeps a conflicting CLOID. If the
+  venue omits the CLOID, `QueryOrder` uses the queried client order ID.
 - **No match**: An empty open-order response alone does not establish absence. `unknownOid` means
   the status lookup found no order. `QueryOrder` emits no report; `GenerateOrderStatusReport`
   returns no report unless its CLOID search failed.
@@ -1611,6 +1615,23 @@ sequenceDiagram
 ```
 
 A successful modify emits one `OrderUpdated` with the new `oid`; the old leg's paired cancel never reaches the strategy.
+
+#### Trigger price on replacement
+
+The replacement report determines which price the client uses for `OrderUpdated.trigger_price`.
+
+- A **positive trigger price** from Hyperliquid takes precedence.
+- If a **live WebSocket acceptance omits the trigger price**, the client can use the normalized
+  trigger price from a single, unchained modify. The request must target the bound venue order ID.
+  The report's instrument and side must match the tracked order, and its limit price and original
+  size must match the request.
+- **Otherwise**, the field stays unset and the cached order keeps its previous trigger price.
+  This includes zero prices and missing prices on queries, reconnects, and chained modifies.
+
+If a later acceptance for the current `oid` supplies a different positive trigger price, the client
+emits a separate reconciliation `OrderUpdated` only when the reported size plus fills on earlier
+legs matches the tracked total and no resize is pending. The correction leaves the limit price
+unchanged and keeps any newer price change pending. Repeating the same trigger price emits no event.
 
 #### Early cancel before the replacement
 

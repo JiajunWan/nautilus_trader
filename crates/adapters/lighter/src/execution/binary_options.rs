@@ -54,7 +54,10 @@ use super::{
     LOG_TARGET, LighterExecutionClient,
     orders::{is_grouped_order, unsupported_order_type_denial},
     recovery::record_child_order_fills,
-    reports::{LighterReportClient, format_between_timestamps, outside_report_window},
+    reports::{
+        LighterReportClient, format_between_timestamps, outside_report_window,
+        record_settlement_if_owned,
+    },
     stream::emit_lighter_position_reports,
 };
 use crate::{
@@ -292,6 +295,14 @@ impl LighterExecutionClient {
             };
 
             for trade in &trades.trades {
+                if is_binary_option_settlement_trade(&self.registry, trade) {
+                    record_settlement_if_owned(
+                        &self.dispatch,
+                        trade,
+                        Some(credential.account_index()),
+                    );
+                }
+
                 if is_binary_option_trade(trade)
                     && trade.market_id > 0
                     && self.registry.instrument_id(trade.market_id).is_none()
@@ -710,6 +721,38 @@ impl LighterExecutionClient {
         false
     }
 
+    // Settlement replays this history with its payout, so mass status must not apply it first
+    pub(super) fn withhold_payout_bo_reports(
+        &self,
+        order_reports: &mut Vec<OrderStatusReport>,
+        fill_reports: &mut Vec<FillReport>,
+        position_reports: &[PositionStatusReport],
+        payout_check_ts: UnixNanos,
+    ) {
+        let open_positions = open_bo_positions(position_reports);
+
+        let withheld: AHashSet<_> = order_reports
+            .iter()
+            .map(|report| report.instrument_id)
+            .chain(fill_reports.iter().map(|report| report.instrument_id))
+            .filter(|id| {
+                !open_positions.contains(id)
+                    && is_binary_option_in_payout(
+                        &self.binary_option_state,
+                        &self.dispatch,
+                        &self.registry,
+                        *id,
+                        payout_check_ts,
+                    )
+            })
+            .collect();
+
+        fill_reports.retain(|report| !withheld.contains(&report.instrument_id));
+        order_reports.retain(|report| {
+            report.filled_qty.is_zero() || !withheld.contains(&report.instrument_id)
+        });
+    }
+
     pub(super) fn reconcile_unbounded_bo_mass_status(
         &self,
         order_reports: &mut Vec<OrderStatusReport>,
@@ -719,30 +762,12 @@ impl LighterExecutionClient {
         ts_init: UnixNanos,
         payout_check_ts: UnixNanos,
     ) -> bool {
-        let open_bo_positions: AHashSet<InstrumentId> = position_reports
-            .iter()
-            .filter(|report| {
-                report.position_side != PositionSide::Flat
-                    && is_binary_option_instrument(report.instrument_id)
-            })
-            .map(|report| report.instrument_id)
-            .collect();
-
+        let open_positions = open_bo_positions(position_reports);
         let mut uncovered_active = AHashSet::new();
 
         let should_withhold_history = |id: InstrumentId, uncovered: &mut AHashSet<InstrumentId>| {
-            if !is_binary_option_instrument(id) || open_bo_positions.contains(&id) {
+            if !is_binary_option_instrument(id) || open_positions.contains(&id) {
                 return false;
-            }
-
-            if is_binary_option_in_payout(
-                &self.binary_option_state,
-                &self.dispatch,
-                &self.registry,
-                id,
-                payout_check_ts,
-            ) {
-                return true;
             }
 
             let covered = self
@@ -781,6 +806,17 @@ impl LighterExecutionClient {
 
         uncovered_active.is_empty() && flats_complete
     }
+}
+
+fn open_bo_positions(position_reports: &[PositionStatusReport]) -> AHashSet<InstrumentId> {
+    position_reports
+        .iter()
+        .filter(|report| {
+            report.position_side != PositionSide::Flat
+                && is_binary_option_instrument(report.instrument_id)
+        })
+        .map(|report| report.instrument_id)
+        .collect()
 }
 
 pub(super) fn is_binary_option_trade(trade: &LighterTrade) -> bool {
