@@ -713,7 +713,9 @@ impl ExecutionClient for AlpacaExecutionClient {
 
             if report.order_status.is_closed() && state.is_superseded(venue) {
                 histories.entry(id).or_default().push(venue);
-            } else if (report.order_status.is_open() || report.order_status == OrderStatus::Filled)
+            } else if (report.order_status.is_open()
+                || report.order_status == OrderStatus::Filled
+                || reconciliation::is_partially_filled_close(report))
                 && let Some(ids) = histories.get_mut(&id)
             {
                 ids.push(venue);

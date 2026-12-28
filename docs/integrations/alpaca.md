@@ -911,10 +911,10 @@ on them wait for actual fills. A confirmed replacement preserves a separate
 pending cancellation.
 
 The client reuses the working orders found during instrument discovery and
-looks up missing links by UUID. A newly claimed working or filled order uses
-the current broker client order ID and retains the UUIDs verified during
-reconciliation. For orders already filled at startup, the client looks up
-older orders only when needed to recover missing executions.
+looks up missing links by UUID. When the engine imports a working replacement
+or one with fills, it uses the current broker client order ID and retains the
+verified UUIDs. For a closed replacement, the client fetches older order rows
+only when needed to recover executions.
 
 An unavailable historical record makes bounded history incomplete.
 Conflicting owners or links fail reconciliation. An unconfirmed successor
@@ -957,10 +957,11 @@ client disconnects.
 Before reading positions, startup binds group members and checks each working
 order's cumulative filled quantity against distinct executions in the cache,
 REST history, and private stream. This includes a locally working order that
-Alpaca already reports as closed. Startup also checks standalone orders submitted
-and closed inside the lookback. For confirmed replacements, a final fill inside
-the lookback triggers the same check even if the entire order chain predates
-the window.
+Alpaca already reports as closed. Startup also checks standalone orders and
+confirmed replacements submitted and closed inside the lookback. This includes
+replacements canceled or expired after a partial fill. If a fill in the
+window identifies an older replacement that has since filled, expired, or
+been canceled, startup checks the full chain for missing executions.
 Cached trades count toward coverage and stay out of the returned fills.
 
 For older standalone stock and single-leg option orders that were never replaced,
@@ -975,6 +976,13 @@ with bounded concurrency. This order-specific query can recover executions befor
 the lookback and advance a stale order report. Confirmed replacement rows split
 the cumulative quantity by UUID, and each fill keeps the UUID where it executed.
 Ordinary fill report requests continue to respect their time bounds.
+
+If A fills one share and its replacement B fills one more before expiring,
+B reports two shares filled. If only A's execution is visible, the client
+queries B alone. The engine applies both executions to one order before
+marking it expired. If A's fill is already in memory, only B's fill is
+returned. A fully covered chain or a closed replacement with zero fills
+needs no order-specific fill query.
 
 If a history lookup fails, executions remain missing, or the adapter omits combo
 leg activities, it preserves available reports and marks bounded history incomplete.

@@ -424,7 +424,32 @@ async fn interrupted_startup_keeps_confirmed_replacements(
     assert_eq!(updates, [VenueOrderId::from("B"), VenueOrderId::from("C")]);
     assert_eq!(order.quantity(), Quantity::from(3));
     assert_eq!(order.venue_order_id(), Some("C".into()));
+    assert_eq!(
+        mass.order_reports().keys().copied().collect::<Vec<_>>(),
+        [VenueOrderId::from("B"), VenueOrderId::from("C")]
+    );
     client.disconnect().await.unwrap();
+    harness.register_client(Box::new(client)).unwrap();
+    let mut manager = ExecutionManager::new(
+        harness.clock().clone(),
+        cache.clone(),
+        ExecutionManagerConfig::default(),
+    )
+    .unwrap();
+    let result = manager
+        .try_reconcile_execution_mass_status(&mass, harness.exec_engine())
+        .unwrap();
+    assert!(matches!(result.events.as_slice(),
+        [OrderEventAny::Filled(fill), OrderEventAny::Canceled(close)]
+            if fill.venue_order_id.as_str() == "B" && close.venue_order_id == Some("C".into())
+    ));
+    let replay = manager
+        .try_reconcile_execution_mass_status(&mass, harness.exec_engine())
+        .unwrap();
+    assert!(replay.events.is_empty());
+    let order = cache.borrow().order_owned(&id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.filled_qty(), Quantity::from(1));
     server.abort();
 }
 
@@ -689,6 +714,8 @@ fn replacement_api(
 #[case::completion("partially_filled", "2", false, OrderStatus::Filled)]
 #[case::pending("pending_cancel", "3", false, OrderStatus::PartiallyFilled)]
 #[case::already_filled("filled", "2", false, OrderStatus::Filled)]
+#[case::canceled("canceled", "3", false, OrderStatus::Canceled)]
+#[case::expired("expired", "3", false, OrderStatus::Expired)]
 #[case::stream_fill("partially_filled", "2", true, OrderStatus::Filled)]
 #[tokio::test]
 async fn startup_keeps_external_replacement_history(
@@ -712,6 +739,7 @@ async fn startup_keeps_external_replacement_history(
     let start = time(300);
     let (first_fill, replaced) = (time(ages_secs.0), time(ages_secs.1));
     let (app, mut reads) = account_api("AAPL", "us_equity", "2");
+    let closed = |status: &str| matches!(status, "filled" | "canceled" | "expired");
     let row = move |id: &str, status: &str| {
         let current = id == "B";
         let created = if current {
@@ -722,10 +750,11 @@ async fn startup_keeps_external_replacement_history(
         json!({
             "id":id, "client_order_id":id, "symbol":"AAPL", "asset_class":"us_equity",
             "type":"limit", "side":"buy", "time_in_force":"day", "qty":quantity, "limit_price":"100",
-            "status":status, "filled_qty":if status == "filled" {"2"} else {"1"},
+            "status":status, "filled_qty":if current && closed(status) {"2"} else {"1"},
             "filled_at":(status == "filled").then(|| time(10).to_rfc3339()),
             "replaces":current.then_some("A"), "replaced_by":(!current).then_some("B"),
             "created_at":created.to_rfc3339(),
+            "updated_at":(current && closed(status)).then(|| time(5).to_rfc3339()),
         })
     };
     let app = app
@@ -733,7 +762,7 @@ async fn startup_keeps_external_replacement_history(
             "/v2/orders",
             get(move |Query(q): Query<HashMap<String, String>>| async move {
                 Json(match q["status"].as_str() {
-                    "open" if status == "filled" => vec![],
+                    "open" if closed(status) => vec![],
                     "all" if replaced < start => vec![],
                     "all" if first_fill >= start => vec![row("A", "replaced"), row("B", status)],
                     _ => vec![row("B", status)],
@@ -791,7 +820,7 @@ async fn startup_keeps_external_replacement_history(
         if status == "pending_cancel" {
             OrderStatus::PendingCancel
         } else {
-            OrderStatus::Filled
+            expected
         }
     );
     harness.register_client(Box::new(client)).unwrap();
@@ -801,7 +830,7 @@ async fn startup_keeps_external_replacement_history(
         ExecutionManagerConfig::default(),
     )
     .unwrap();
-    let strategy = if stream || status == "filled" {
+    let strategy = if stream || closed(status) {
         let strategy = StrategyId::from("TEST-001");
         manager
             .claim_external_orders(harness.instrument_id(), strategy)

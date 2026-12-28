@@ -263,14 +263,14 @@ impl BrokerOrder {
     }
 
     pub(super) fn is_working_replacement(&self) -> bool {
-        self.status != "filled" && self.supports_replacement_history()
+        !matches!(self.status.as_str(), "filled" | "canceled" | "expired")
+            && self.supports_replacement_history()
     }
 
     pub(super) fn supports_replacement_history(&self) -> bool {
         // A pending amendment leaves the previous replacement in effect
         (self.is_simple() || matches!(self.order_class.as_deref(), Some("bracket" | "oco")))
             && self.supported()
-            && !matches!(self.status.as_str(), "canceled" | "expired")
             && (self.confirmed_predecessor().is_some()
                 || (self.awaiting_replacement() && self.replaces.is_some()))
     }

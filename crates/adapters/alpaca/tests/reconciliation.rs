@@ -897,6 +897,143 @@ async fn startup_checks_distinct_fills_for_standalone_orders(
 }
 
 #[rstest]
+#[case::no_fills(&[], None, None)]
+#[case::predecessor_only(&["A"], None, None)]
+#[case::current_only(&["B"], Some("B"), None)]
+#[case::complete(&["A", "B"], None, None)]
+#[case::older_predecessor(&["A", "B"], Some("A"), None)]
+#[case::missing_current(&["A", "B"], Some("B"), None)]
+#[case::lagging(&["A", "B"], Some("B"), Some(StatusCode::OK))]
+#[case::unavailable(&["A", "B"], Some("B"), Some(StatusCode::SERVICE_UNAVAILABLE))]
+#[tokio::test]
+async fn startup_checks_closed_replacement_fills(
+    #[case] executions: &'static [&'static str],
+    #[case] missing: Option<&'static str>,
+    #[case] empty_response: Option<StatusCode>,
+    #[values(("canceled", OrderStatus::Canceled), ("expired", OrderStatus::Expired))] close: (
+        &'static str,
+        OrderStatus,
+    ),
+) {
+    let now = jiff::Timestamp::now();
+    let older = missing == Some("A");
+    let submitted = if older {
+        now - Duration::from_secs(600)
+    } else {
+        now
+    };
+    let mut a = order_row("A");
+    let mut b = order_row("B");
+    a["qty"] = json!("5");
+    a["created_at"] = json!(submitted.to_string());
+    a["status"] = json!("replaced");
+    a["replaced_by"] = json!("B");
+    a["filled_qty"] = json!(usize::from(executions.contains(&"A")).to_string());
+    b["qty"] = json!("5");
+    b["created_at"] = json!(now.to_string());
+    b["status"] = json!(close.0);
+    b["replaces"] = json!("A");
+    b["filled_qty"] = json!(executions.len().to_string());
+    let fills: Vec<_> = executions
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let time = if *id == "A" { submitted } else { now };
+            json!({
+                "id": format!("fill-{id}"), "order_id":id, "symbol":"SPY", "side":"buy",
+                "qty":"1", "cum_qty":(i + 1).to_string(), "price":"599.99", "transaction_time":time.to_string(),
+            })
+        })
+        .collect();
+
+    let (tx, mut reads) = mpsc::unbounded_channel();
+    let prior = a.clone();
+    let app = Router::new()
+        .route(
+            "/v2/orders",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                Json(if q["status"] == "open" {
+                    vec![]
+                } else if older || executions.is_empty() {
+                    vec![b]
+                } else {
+                    vec![b, a]
+                })
+            }),
+        )
+        .route(
+            "/v2/orders/A",
+            get(async move || {
+                assert!(older);
+                Json(prior)
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                if let Some(id) = q.get("order_id") {
+                    tx.send(id.clone()).unwrap();
+                    if let Some(status) = empty_response {
+                        return (status, Json(Vec::new()));
+                    }
+                    return (
+                        StatusCode::OK,
+                        Json(
+                            fills
+                                .into_iter()
+                                .filter(|row| row["order_id"] == *id)
+                                .collect::<Vec<_>>(),
+                        ),
+                    );
+                }
+                // An overlapping page must not hide a missing execution on another UUID
+                let mut page: Vec<_> = fills
+                    .into_iter()
+                    .filter(|row| row["order_id"].as_str() != missing)
+                    .collect();
+                page.extend_from_within(..);
+                (StatusCode::OK, Json(page))
+            }),
+        )
+        .route("/v2/positions", get(|| async { Json(json!([])) }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, _) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+
+    let mass = client.generate_mass_status(Some(5)).await.unwrap().unwrap();
+    assert_eq!(reads.try_recv().ok().as_deref(), missing);
+    assert!(reads.try_recv().is_err());
+    assert_eq!(mass.reports_complete(), empty_response.is_none());
+    let reports = mass.order_reports();
+    let current = &reports[&VenueOrderId::from("B")];
+    assert_eq!(current.order_status, close.1);
+    assert_eq!(current.filled_qty, Quantity::from(executions.len() as i64));
+    let history = client.venue_order_ids(&mass);
+    if executions.is_empty() {
+        assert_eq!(reports.len(), 1);
+        assert!(history.is_none());
+    } else {
+        assert_eq!(reports.len(), 2);
+        assert_eq!(
+            history.unwrap()[&current.client_order_id.unwrap()],
+            [VenueOrderId::from("A"), VenueOrderId::from("B")]
+        );
+    }
+    let fills = mass.fill_reports();
+    assert_eq!(
+        fills.len(),
+        executions.len() - usize::from(empty_response.is_some())
+    );
+    for (id, group) in fills {
+        assert!(executions.contains(&id.as_str()));
+        assert_eq!(group.len(), 1);
+        assert_eq!(group[0].client_order_id, current.client_order_id);
+        assert_eq!(group[0].last_qty, Quantity::from(1));
+    }
+    server.abort();
+}
+
+#[rstest]
 #[case::unavailable(None)]
 #[case::wrong_order(Some(("order_id", "another")))]
 #[case::wrong_symbol(Some(("symbol", "QQQ")))]
@@ -1540,6 +1677,84 @@ fn bind_replacement_chain(client: &AlpacaExecutionClient, cache: &RefCell<Cache>
         .add_order(order, None, Some(client.client_id()), false)
         .unwrap();
     client.register_external_order(local, "C".into(), instrument, strategy, 0.into());
+}
+
+#[rstest]
+#[case::unbooked(false, &["A", "B", "C"])]
+#[case::first_booked(true, &["B", "C"])]
+#[tokio::test]
+async fn startup_orders_unbooked_fills_before_cached_replacement_close(
+    #[case] booked: bool,
+    #[case] expected: &[&str],
+) {
+    let now = jiff::Timestamp::now().to_string();
+    let mut rows = Vec::new();
+    for (id, previous, next, filled) in [
+        ("C", Some("B"), None, "3"),
+        ("A", None, Some("B"), "1"),
+        ("B", Some("A"), Some("C"), "2"),
+    ] {
+        let mut row = order_row(id);
+        row["status"] = json!(if next.is_some() {
+            "replaced"
+        } else {
+            "expired"
+        });
+        row["qty"] = json!("4");
+        row["filled_qty"] = json!(filled);
+        row["created_at"] = json!(now);
+        row["replaces"] = json!(previous);
+        row["replaced_by"] = json!(next);
+        rows.push(row);
+    }
+    let (tx, mut reads) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v2/orders",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                Json(if q["status"] == "open" { vec![] } else { rows })
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                let (id, cumulative) = if let Some(id) = q.get("order_id") {
+                    tx.send(id.clone()).unwrap();
+                    (id.as_str(), if id == "A" { "1" } else { "2" })
+                } else {
+                    ("C", "3")
+                };
+                Json(json!([{
+                    "id":id, "order_id":id, "symbol":"SPY", "side":"buy", "qty":"1",
+                    "cum_qty":cumulative, "price":"600", "transaction_time":now,
+                }]))
+            }),
+        )
+        .route("/v2/positions", get(|| async { Json(json!([])) }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, cache) = execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    bind_replacement_chain(&client, &cache, booked);
+
+    let mass = client.generate_mass_status(Some(5)).await.unwrap().unwrap();
+    assert!(mass.reports_complete());
+    assert!(client.venue_order_ids(&mass).is_none());
+    let reports = mass.order_reports();
+    let ids = reports.keys().map(VenueOrderId::as_str).collect::<Vec<_>>();
+    assert_eq!(ids, expected);
+    assert!(
+        reports
+            .values()
+            .all(|report| report.client_order_id == Some("LOCAL".into()))
+    );
+    let fills = mass.fill_reports();
+    assert_eq!(fills.len(), expected.len());
+    for id in expected {
+        assert_eq!(fills[&VenueOrderId::from(*id)].len(), 1);
+    }
+    let reads = std::iter::from_fn(|| reads.try_recv().ok()).collect::<Vec<_>>();
+    assert_eq!(reads, &expected[..expected.len() - 1]);
+    server.abort();
 }
 
 #[rstest]

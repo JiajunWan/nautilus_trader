@@ -446,6 +446,13 @@ pub(super) enum FillScope {
     LateCompletions,
 }
 
+pub(super) fn is_partially_filled_close(report: &OrderStatusReport) -> bool {
+    matches!(
+        report.order_status,
+        OrderStatus::Canceled | OrderStatus::Expired
+    ) && !report.filled_qty.is_zero()
+}
+
 #[derive(Default)]
 pub(super) struct Snapshot {
     pub(super) scope: StartupScope,
@@ -949,8 +956,8 @@ impl Snapshot {
                 bound == Some(report.venue_order_id)
                     && state.working_order(id, report.venue_order_id).is_some()
             })
-            || (start.is_some_and(|start| report.ts_accepted >= start)
-                && (row.replaces.is_none() || report.order_status == OrderStatus::Filled))
+            || (row.replaces.is_some() && is_partially_filled_close(report))
+            || start.is_some_and(|start| report.ts_accepted >= start)
             || self.check_old_order_fills(row, report, start)
     }
 
@@ -1122,37 +1129,65 @@ impl Snapshot {
         Ok(())
     }
 
-    fn append_external_history(
+    fn append_replacement_history(
         &self,
         row: &BrokerOrder,
         report: &mut OrderStatusReport,
         state: &mut OrderState,
         cache: &Cache,
+        without_fills: &mut HashSet<VenueOrderId>,
         orders: &mut Vec<OrderStatusReport>,
     ) -> anyhow::Result<()> {
         let Some(client) = report.client_order_id else {
             return Ok(());
         };
 
-        if !row.supports_replacement_history() || cache.order_exists(&client) {
+        if !row.supports_replacement_history()
+            || (report.order_status.is_closed() && report.filled_qty.is_zero())
+        {
             return Ok(());
         }
 
-        // The engine groups external fills by the proven UUID history, oldest first
+        let cached = cache.order_ref(&client);
+        if cached.is_some() && !is_partially_filled_close(report) {
+            return Ok(());
+        }
+
+        let cached_ids = cached
+            .as_ref()
+            .map(|order| (order.venue_order_id(), order.venue_order_ids()));
         for previous in replacements::confirmed_history(row, &self.orders)? {
             let mut prior = previous.to_report(report.account_id, Some(client), report.ts_init)?;
+            let venue = prior.venue_order_id;
             // The verified successor can be newer than the open-orders read
             if previous.awaiting_replacement() {
                 prior.order_status = OrderStatus::Canceled;
             }
             ensure!(
                 prior.order_status.is_closed()
-                    && cache.client_order_id(&prior.venue_order_id).is_none(),
-                "Unconfirmed external Alpaca predecessor {}",
-                previous.id,
+                    && cache
+                        .client_order_id(&venue)
+                        .is_none_or(|id| cached.is_some() && *id == client),
+                "Unconfirmed Alpaca predecessor {venue}",
             );
-            report.ts_accepted = report.ts_accepted.min(prior.ts_accepted);
-            state.bind_predecessor(prior.venue_order_id, client);
+            if let Some((current, ids)) = &cached_ids {
+                // The engine ignores a prior close only once it knows the UUID was
+                // replaced. LiveNode applies queued updates before reconciliation.
+                let replaced = *current != Some(venue) && ids.contains(&&venue);
+                let pending = state.startup.collects_replacements(report.instrument_id)
+                    && state
+                        .startup_updates
+                        .iter()
+                        .any(|(id, update)| *id == venue && update.client_order_id == client);
+                if !replaced && !pending {
+                    continue;
+                }
+                without_fills.insert(venue);
+            } else {
+                // External orders use the full verified UUID history, oldest first.
+                report.ts_accepted = report.ts_accepted.min(prior.ts_accepted);
+                state.bind_predecessor(venue, client);
+            }
             orders.push(prior);
         }
         Ok(())
@@ -1209,6 +1244,7 @@ impl Snapshot {
         let account_id = emitter.account_id();
         let mut known = FillCoverage::default();
         let mut orders = Vec::new();
+        let mut predecessors_without_fills = HashSet::new();
         let mut fills = Vec::new();
         let mut checked = Vec::new();
         let mut omitted_notional_fills = false;
@@ -1264,7 +1300,14 @@ impl Snapshot {
                         report.client_order_id,
                     ));
                 }
-                self.append_external_history(order, &mut report, state, cache, &mut orders)?;
+                self.append_replacement_history(
+                    order,
+                    &mut report,
+                    state,
+                    cache,
+                    &mut predecessors_without_fills,
+                    &mut orders,
+                )?;
                 state.apply_snapshot(order, &report)?;
                 orders.push(report);
             }
@@ -1297,8 +1340,20 @@ impl Snapshot {
 
         // Dispatch can precede application. Only the cache proves that a fill was booked
         fills.append(&mut self.fills);
-        fills.retain(|fill| known.record(fill));
+        fills.retain(|fill| {
+            let new = known.record(fill);
+            if new {
+                predecessors_without_fills.remove(&fill.venue_order_id);
+            }
+            new
+        });
         fills.sort_by_key(|fill| fill.ts_event);
+
+        // The engine reconciles cached fills per UUID. Only emit a predecessor
+        // before the current close if it has a new execution to apply.
+        if !predecessors_without_fills.is_empty() {
+            orders.retain(|report| !predecessors_without_fills.contains(&report.venue_order_id));
+        }
 
         if omitted_notional_fills {
             self.complete = false;

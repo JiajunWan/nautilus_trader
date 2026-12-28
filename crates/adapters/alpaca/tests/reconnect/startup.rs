@@ -2783,8 +2783,9 @@ async fn working_order_snapshot(harness: &ExecutionHarness) -> ExecutionMassStat
 struct RecoveredReplacement {
     core: StrategyCore,
     cached: bool,
-    filled: bool,
+    expected: OrderStatus,
     amend: bool,
+    handle: LiveNodeHandle,
 }
 
 nautilus_strategy!(RecoveredReplacement, {
@@ -2812,8 +2813,10 @@ impl RecoveredReplacement {
             assert_eq!(cache.client_order_id(&id.into()), Some(client));
         }
 
-        if self.filled {
-            assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(order.status(), self.expected);
+        if self.expected == OrderStatus::Accepted {
+            assert!(order.filled_qty().is_zero());
+        } else {
             assert_eq!(order.filled_qty(), Quantity::from(3));
             let mut executions: Vec<_> = order
                 .events_ref()
@@ -2825,7 +2828,11 @@ impl RecoveredReplacement {
                     Some((fill.venue_order_id.as_str(), fill.last_px))
                 })
                 .collect();
-            executions.sort_unstable();
+            if self.expected.is_closed() {
+                assert!(cache.orders_open(None, None, None, None, None).is_empty());
+            } else {
+                executions.sort_unstable();
+            }
             assert_eq!(
                 executions,
                 [
@@ -2834,9 +2841,6 @@ impl RecoveredReplacement {
                     ("C", Price::from("100"))
                 ]
             );
-        } else {
-            assert_eq!(order.status(), OrderStatus::Accepted);
-            assert!(order.filled_qty().is_zero());
         }
     }
 }
@@ -2847,7 +2851,10 @@ impl DataActor for RecoveredReplacement {
 
         self.assert_recovered(client);
 
-        if self.amend {
+        if self.expected.is_closed() {
+            self.handle.stop();
+            Ok(())
+        } else if self.amend {
             self.modify_order(client, None, Some(Price::from("98")), None, None, None)
         } else {
             self.cancel_order(client, None, None)
@@ -2856,17 +2863,21 @@ impl DataActor for RecoveredReplacement {
 }
 
 #[rstest]
-#[case::cached_cancel(true, false, false, None)]
-#[case::cached_modify(true, false, true, None)]
-#[case::cached_fills(true, true, false, None)]
-#[case::claimed_cancel(false, false, false, None)]
-#[case::claimed_fills(false, true, false, None)]
-#[case::claimed_bracket_fills(false, true, false, Some("bracket"))]
-#[case::claimed_oco_fills(false, true, false, Some("oco"))]
+#[case::cached_cancel(true, OrderStatus::Accepted, false, None)]
+#[case::cached_modify(true, OrderStatus::Accepted, true, None)]
+#[case::cached_fills(true, OrderStatus::PartiallyFilled, false, None)]
+#[case::claimed_cancel(false, OrderStatus::Accepted, false, None)]
+#[case::claimed_fills(false, OrderStatus::PartiallyFilled, false, None)]
+#[case::claimed_bracket_fills(false, OrderStatus::PartiallyFilled, false, Some("bracket"))]
+#[case::claimed_oco_fills(false, OrderStatus::PartiallyFilled, false, Some("oco"))]
+#[case::cached_canceled(true, OrderStatus::Canceled, false, None)]
+#[case::cached_expired(true, OrderStatus::Expired, false, None)]
+#[case::claimed_canceled(false, OrderStatus::Canceled, false, None)]
+#[case::claimed_expired(false, OrderStatus::Expired, false, None)]
 #[tokio::test]
 async fn startup_restores_replacement_chain_before_strategy_start(
     #[case] cached: bool,
-    #[case] filled: bool,
+    #[case] expected: OrderStatus,
     #[case] amend: bool,
     #[case] order_class: Option<&'static str>,
 ) {
@@ -2880,6 +2891,15 @@ async fn startup_restores_replacement_chain_before_strategy_start(
         .build();
     let now = get_atomic_clock_realtime().get_time_ns();
     let time = move |mins| (now - DurationNanos::try_from_mins(mins).unwrap()).to_rfc3339();
+    let filled = expected != OrderStatus::Accepted;
+    let closed = expected.is_closed();
+    let status = match expected {
+        OrderStatus::Accepted => "new",
+        OrderStatus::PartiallyFilled => "partially_filled",
+        OrderStatus::Canceled => "canceled",
+        OrderStatus::Expired => "expired",
+        _ => unreachable!(),
+    };
     let row = move |id: &str| {
         let (previous, next, n) = match id {
             "A" => (None, Some("B"), 1),
@@ -2887,14 +2907,21 @@ async fn startup_restores_replacement_chain_before_strategy_start(
             "C" => (Some("B"), None, 3),
             _ => panic!("Unexpected order {id}"),
         };
+        let age = if closed { 4 - n } else { 15 - 2 * n };
+        // B's order row can lag both its last execution and C's confirmation.
+        let (status, cumulative) = match (expected, id) {
+            (OrderStatus::Canceled, "B") => ("pending_replace", 1),
+            (_, "C") => (status, n),
+            _ => ("replaced", n),
+        };
         json!({
             "id": id, "client_order_id": if id == "A" { "ORIGINAL".to_owned() } else { format!("alias-{id}") },
             "symbol": "AAPL", "asset_class": "us_equity", "order_class": order_class,
             "type": "limit", "side": "buy",
             "time_in_force": "gtc", "qty": "5", "limit_price": if id == "B" {"99"} else {"100"},
-            "status": if next.is_some() {"replaced"} else if filled {"partially_filled"} else {"new"},
-            "replaces": previous, "replaced_by": next, "filled_qty": if filled {n} else {0}.to_string(),
-            "created_at": time(15 - 2*n), "updated_at": time(14 - 2*n),
+            "status": status, "replaces": previous, "replaced_by": next,
+            "filled_qty": if filled {cumulative} else {0}.to_string(),
+            "created_at": time(age), "updated_at": time(age - 1),
         })
     };
     let (reads, mut lookups) = mpsc::unbounded_channel();
@@ -2924,10 +2951,10 @@ async fn startup_restores_replacement_chain_before_strategy_start(
         .route(
             "/v2/orders",
             get(move |Query(q): Query<HashMap<String, String>>| async move {
-                Json(if q["status"] == "open" {
-                    json!([row("C")])
-                } else {
-                    json!([])
+                Json(match q["status"].as_str() {
+                    "open" if !closed => json!([row("C")]),
+                    "all" if closed => json!([row("C"), row("B"), row("A")]),
+                    _ => json!([]),
                 })
             }),
         )
@@ -2956,16 +2983,30 @@ async fn startup_restores_replacement_chain_before_strategy_start(
         .route(
             "/v2/account/activities/FILL",
             get(move |Query(q): Query<HashMap<String, String>>| async move {
-                let Some(id) = q.get("order_id") else {
-                    return Json(json!([]));
+                let activity = |id: &str| {
+                    let order = row(id);
+                    let cumulative = match id {
+                        "A" => "1",
+                        "B" => "2",
+                        "C" => "3",
+                        _ => panic!("Unexpected fill lookup {id}"),
+                    };
+                    json!({
+                        "id":id, "order_id":id,"symbol":"AAPL","side":"buy","qty":"1",
+                        "cum_qty":cumulative,"price":order["limit_price"],
+                        "transaction_time":order["updated_at"],
+                    })
                 };
-                assert!(filled);
-                let order = row(id);
-                Json(json!([{
-                    "id":id, "order_id":id,"symbol":"AAPL","side":"buy","qty":"1",
-                    "cum_qty":order["filled_qty"],"price":order["limit_price"],
-                    "transaction_time":order["updated_at"],
-                }]))
+                Json(match q.get("order_id") {
+                    Some(id) => {
+                        assert!(filled);
+                        vec![activity(id)]
+                    }
+                    // The expired chain is missing only its middle execution.
+                    None if expected == OrderStatus::Expired => vec![activity("C"), activity("A")],
+                    None if closed => vec![activity("C"), activity("B"), activity("A")],
+                    None => vec![],
+                })
             }),
         );
 
@@ -3020,13 +3061,17 @@ async fn startup_restores_replacement_chain_before_strategy_start(
             ..Default::default()
         }),
         cached,
-        filled,
+        expected,
         amend,
+        handle: node.handle(),
     })
     .unwrap();
     let handle = node.handle();
     let broker = async {
         let socket = accept_private(&ws).await;
+        if closed {
+            return socket;
+        }
         let (method, target) = commands.recv().await.unwrap();
         assert_eq!(target, "C");
         assert_eq!(method, if amend { "PATCH" } else { "DELETE" });
@@ -3039,8 +3084,10 @@ async fn startup_restores_replacement_chain_before_strategy_start(
     .await
     .unwrap();
     result.unwrap();
-    assert_eq!(lookups.try_recv().unwrap(), "B");
-    assert_eq!(lookups.try_recv().unwrap(), "A");
+    if !closed {
+        assert_eq!(lookups.try_recv().unwrap(), "B");
+        assert_eq!(lookups.try_recv().unwrap(), "A");
+    }
     assert!(lookups.try_recv().is_err());
     assert!(commands.try_recv().is_err());
 
