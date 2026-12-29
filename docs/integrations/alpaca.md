@@ -763,8 +763,19 @@ and a venue order ID derived from the leg UUID, even if Alpaca returns the
 legs in a different order.
 
 The adapter submits one Alpaca `mleg` order and cancels it by parent UUID.
-It uses the parent net fill to update the combo order and the broker's leg
-fills to update the option positions. Startup reconciles leg positions by OCC symbol and can recover a working
+For a tracked combo, the client verifies all legs before publishing any fills.
+It publishes each leg fill to update the option positions, then the net fill
+to complete the parent. The same sequence applies when an order query or a
+periodic check discovers the fill before the private stream. If reconciliation
+already confirmed acceptance, the client publishes only the fills.
+
+When an order list contains only a parent reference, the client fetches
+the nested order by UUID. A periodic check reports an error if the filled
+parent lacks any required leg details. An explicit order query can retry
+up to three times for missing fill details once it identifies the spread
+from the legs.
+
+Startup reconciles leg positions by OCC symbol and can recover a working
 parent through a strategy's [external order claim](#claiming-external-orders).
 Use `modify_order` on the parent to change its net limit. The adapter
 preserves leg ratios and the single-lot size. Alpaca may disable multi-leg
@@ -1081,10 +1092,16 @@ replacement UUID. After 30 seconds, or on a permanent read error, the client log
 the order ID and missing quantity and stops polling that order. Later executions or
 order reconciliation can still complete it. Other orders continue normally.
 
-An ambiguous cancel response leaves the order outcome to venue evidence. When an
-in-flight order query finds a fill gap on a tracked order, it uses the same
-quantity check as reconnect recovery. It publishes available fills and leaves
-an incomplete status for a subsequent update or query.
+An ambiguous cancel response leaves the order outcome to venue evidence. A
+`pending_new` submission receipt alone does not confirm acceptance. If an order
+query or reconnect snapshot first confirms execution of a standalone equity
+or single-leg option order, the client binds the broker order ID and publishes
+acceptance before the fills. This includes orders the local emulator releases
+individually with their original order list ID.
+
+On a connected client, order queries and private updates share one recovery
+task per broker order ID. Repeated queries during recovery do not extend its
+30-second deadline. After polling stops, a new order query can restart it.
 
 During runtime reconciliation, a worker collects fill reports for a specific
 equity or single-leg option, with or without a broker order ID. For a position
@@ -1103,8 +1120,8 @@ pending replacements, unresolved groups and option spreads run on the node threa
 
 ### Private stream recovery
 
-The execution client reauthenticates the private stream and catches up on order
-updates and fills after a reconnect. It follows confirmed replacements in order
+The execution client reauthenticates the private stream and takes over any
+outstanding fill queries after a reconnect. It follows confirmed replacements in order
 for standalone orders and bound group members. If an unconfirmed successor is still
 `accepted`, `pending_new`, or `pending_replace`, the client keeps processing
 private updates and retries the snapshot before resuming trading.

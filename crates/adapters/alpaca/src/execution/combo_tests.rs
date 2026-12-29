@@ -172,6 +172,160 @@ fn targeted_combo_uses_leg_identity_across_replacements() {
 }
 
 #[rstest]
+#[tokio::test]
+async fn only_a_complete_finalized_combo_status_publishes_fills(
+    #[values(false, true)] reconciled_acceptance: bool,
+) {
+    let name = "COMBO-OPEN";
+    let row = response(name, "filled", INDEX_LEGS);
+    let parent: BrokerOrder = serde_json::from_value(row.clone()).unwrap();
+    let spread = parent.spread_ids().unwrap().0;
+    let venue = parent.venue_id().unwrap();
+    let detail = row.clone();
+    let listing = Arc::new(Mutex::new(row.clone()));
+    let orders = Arc::clone(&listing);
+    let app = Router::new()
+        .route(
+            "/v2/orders:by_client_order_id",
+            get(async move || Json(detail)),
+        )
+        .route(
+            "/v2/orders",
+            get(async move || Json([orders.lock().unwrap().clone()])),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = AlpacaExecutionClientConfig::builder()
+        .api_key("fixture-key".into())
+        .api_secret("fixture-secret".into())
+        .base_url_http(format!("http://{}", listener.local_addr().unwrap()))
+        .build();
+
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let core = ExecutionClientCore::new(
+        "TEST-001".into(),
+        "ALPACA".into(),
+        *ALPACA,
+        OmsType::Netting,
+        config.account_id,
+        AccountType::Margin,
+        None,
+        Rc::new(RefCell::new(Cache::default())),
+    );
+    let mut client = AlpacaExecutionClient::new(core, &config).unwrap();
+    let (emitter, mut events) = combo_emitter();
+    client.emitter = emitter;
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(spread)
+        .client_order_id(name.into())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .price(Price::from("1.95"))
+        .submit(true)
+        .build();
+    client.order_state().unwrap().register(&order);
+
+    let fills = client
+        .generate_fill_reports(GenerateFillReports::new(
+            UUID4::new(),
+            0.into(),
+            Some(spread),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].venue_order_id, venue);
+    assert!(events.is_empty());
+
+    if reconciled_acceptance {
+        let receipt = serde_json::from_value(response(name, "pending_new", INDEX_LEGS)).unwrap();
+        let mut state = client.order_state().unwrap();
+        state.apply_combo(&receipt, &client.emitter, None).unwrap();
+        let accepted = TestOrderEventStubs::accepted(&order, config.account_id, venue);
+        order.apply(accepted.clone()).unwrap();
+        state.observe_reconciled_order(&order, &accepted);
+    }
+
+    let cmd = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        0.into(),
+        false,
+        Some(spread),
+        None,
+        None,
+        None,
+        None,
+    );
+    let collect = async || {
+        let task = client.generate_order_status_reports_task(&cmd).unwrap();
+        task.collection.await;
+        assert!(events.is_empty());
+        task.finish
+    };
+    drop(collect().await);
+    listing.lock().unwrap()["legs"][1]["filled_avg_price"] = Value::Null;
+    let finish = collect().await;
+    assert!(finish().unwrap_err().is::<combos::IncompleteFill>());
+    assert!(events.is_empty());
+
+    let client_id = order.client_order_id();
+    for legs in [Value::Null, json!([row["legs"][0]])] {
+        let mut incomplete = row.clone();
+        incomplete["legs"] = legs;
+        *listing.lock().unwrap() = incomplete.clone();
+        let finish = collect().await;
+        assert!(finish().unwrap_err().is::<combos::IncompleteFill>());
+        assert!(events.is_empty());
+
+        let incomplete = serde_json::from_value(incomplete).unwrap();
+        assert!(
+            client
+                .order_state()
+                .unwrap()
+                .validate_query_row(&incomplete, Some(client_id), Some(spread), true)
+                .is_err()
+        );
+    }
+
+    *listing.lock().unwrap() = row;
+    let finish = collect().await;
+    let reports = finish().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].order_status, OrderStatus::Filled);
+    if !reconciled_acceptance {
+        assert!(matches!(
+            events.try_recv(),
+            Ok(ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+        ));
+    }
+
+    for id in INDEX_LEGS
+        .map(|leg| crate::provider::instrument_id(leg).unwrap())
+        .into_iter()
+        .chain([spread])
+    {
+        assert!(
+            matches!(events.try_recv(), Ok(ExecutionEvent::Order(OrderEventAny::Filled(fill)))
+            if fill.instrument_id == id)
+        );
+    }
+
+    client
+        .order_state()
+        .unwrap()
+        .apply_combo(&parent, &client.emitter, Some(now()))
+        .unwrap();
+    let replay = client.generate_order_status_reports(&cmd).await.unwrap();
+    assert_eq!(replay[0].order_status, OrderStatus::Filled);
+    assert!(events.is_empty());
+    server.abort();
+}
+
+#[rstest]
 #[case::missing(None)]
 #[case::null(Some(Value::Null))]
 fn requires_type_for_parents_and_standalone_orders(#[case] order_type: Option<Value>) {

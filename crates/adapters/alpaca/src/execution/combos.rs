@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 
 use super::{
     advanced::AdvancedInstructions,
+    orders::is_standalone,
     reports::{BrokerOrder, order_side, quantity, report_price, timestamp, trade_id},
 };
 use crate::{option_spread, provider::instrument_id};
@@ -211,8 +212,7 @@ pub(super) fn request(
             && !order.is_quote_quantity()
             && !order.is_post_only()
             && order.display_qty().is_none()
-            && order.contingency_type().is_none()
-            && order.parent_order_id().is_none(),
+            && is_standalone(order),
         "Alpaca combo execution requires a standalone, one-lot order",
     );
     ensure!(

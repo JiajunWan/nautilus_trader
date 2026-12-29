@@ -48,10 +48,21 @@ fn market_entry(local: &str, qty: i64, bracket: bool) -> OrderAny {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Evidence {
     Complete,
+    Unbound,
     Rest,
     WebSocket,
     NewConnection,
     Forbidden,
+}
+
+#[tokio::test]
+async fn reconnect_recovers_the_first_execution_before_order_acknowledgment() {
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        exercise_delayed_fills(Evidence::Unbound, false),
+    )
+    .await
+    .unwrap();
 }
 
 #[rstest]
@@ -98,6 +109,7 @@ async fn exercise_delayed_fills(evidence: Evidence, bracket: bool) {
     canceled["filled_avg_price"] = json!("650.00");
     canceled["updated_at"] = json!(canceled_at.to_rfc3339());
     let history_order = canceled.clone();
+    let detail = canceled.clone();
     let row = |id, cum_qty, ts: UnixNanos| {
         json!({
             "id": id, "order_id": VENUE, "symbol": "SPY", "side": "buy",
@@ -136,6 +148,13 @@ async fn exercise_delayed_fills(evidence: Evidence, bracket: bool) {
             }),
         )
         .route("/v2/positions", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/orders:by_client_order_id",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                assert_eq!(q["client_order_id"], CLIENT);
+                Json(detail)
+            }),
+        )
         .route(
             "/v2/account/activities/FILL",
             get(move |Query(q): Query<HashMap<String, String>>| {
@@ -194,13 +213,16 @@ async fn exercise_delayed_fills(evidence: Evidence, bracket: bool) {
         cached
             .apply(TestOrderEventStubs::submitted(&cached, config.account_id))
             .unwrap();
-        cached
-            .apply(TestOrderEventStubs::accepted(
-                &cached,
-                config.account_id,
-                VenueOrderId::from(venue),
-            ))
-            .unwrap();
+
+        if evidence != Evidence::Unbound {
+            cached
+                .apply(TestOrderEventStubs::accepted(
+                    &cached,
+                    config.account_id,
+                    VenueOrderId::from(venue),
+                ))
+                .unwrap();
+        }
         cache
             .borrow_mut()
             .add_order(cached, None, Some(client_id), false)
@@ -239,6 +261,13 @@ async fn exercise_delayed_fills(evidence: Evidence, bracket: bool) {
     }
     drop(original);
     let mut replacement = accept_private(&ws).await;
+
+    if evidence == Evidence::Unbound {
+        assert!(matches!(events.recv().await.unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(e))
+                if e.venue_order_id.as_str() == VENUE && e.client_order_id.as_str() == CLIENT));
+    }
+
     if evidence == Evidence::Rest {
         let release = snapshots_started.recv().await.unwrap();
         stream_update(&mut replacement, "SNAPSHOT-RACE", true).await;
@@ -256,6 +285,7 @@ async fn exercise_delayed_fills(evidence: Evidence, bracket: bool) {
                 panic!("Expected the available fill before terminal recovery")
             };
             assert_eq!(first.venue_order_id.as_str(), VENUE);
+            assert_eq!(first.client_order_id, Some(CLIENT.into()));
             assert_eq!(first.last_qty, Quantity::from(1));
         }
         assert!(matches!(
@@ -266,6 +296,9 @@ async fn exercise_delayed_fills(evidence: Evidence, bracket: bool) {
     }
     match evidence {
         Evidence::Complete => {}
+        Evidence::Unbound => {
+            targeted.recv().await.unwrap().send(Ok(Json(full))).unwrap();
+        }
         Evidence::Rest => {
             let held = targeted.recv().await.unwrap();
             let (observed, mut strategy) = mpsc::unbounded_channel();

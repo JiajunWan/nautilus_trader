@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Recovers predecessor executions alongside periodic order status reports.
+//! Recovers predecessor executions and option legs alongside periodic order status reports.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -287,6 +287,11 @@ impl CollectedOrder {
         emitter: &ExecutionEventEmitter,
         report: &OrderStatusReport,
     ) -> anyhow::Result<()> {
+        // Only the leg events update option positions
+        if self.order.is_filled_combo() {
+            return state.apply_combo(&self.order, emitter, None);
+        }
+
         if let Some((client, _)) = &self.recovery {
             ensure!(
                 report.client_order_id == Some(*client),

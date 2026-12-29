@@ -260,15 +260,22 @@ impl<'a> Recovery<'a> {
         fills: &mut PendingFills,
         backoff: &mut ExponentialBackoff,
     ) -> anyhow::Result<Option<Self>> {
+        let mut state = lock_state(&task.state)?;
+        if !task.session.is_current(self.attempt.epoch) {
+            return Ok(None);
+        }
+
+        // A query can finish while we drain the last frames before readiness
+        for query in std::mem::take(&mut state.query_fill_gaps).into_values() {
+            fills.resume_query(&state, query);
+        }
+
         if let Some(deadline) = fills.deadline {
             self.finish_fills(fills, deadline);
         } else if matches!(self.result, Ok(true)) && !fills.is_empty() {
             fills.start();
         }
         let mut attempt = self.attempt;
-        if !task.session.is_current(attempt.epoch) {
-            return Ok(None);
-        }
         let error = match self.result {
             Ok(true) if fills.is_empty() => {
                 *fills = PendingFills::default();
@@ -281,6 +288,7 @@ impl<'a> Recovery<'a> {
             Err(e) if retryable_recovery_error(&e) => e,
             Err(e) => return Err(e),
         };
+        drop(state);
         attempt.schedule_retry(&error, backoff.next_duration(), Timestamp::now());
         if let Some(deadline) = fills.deadline {
             if Instant::now() >= deadline {
@@ -613,11 +621,14 @@ impl StreamTask {
                     }
                     continue;
                 }
-                Some((read, steps)) = live_reads.next(), if !draining && !live_reads.is_empty() => {
+                Some(result) = live_reads.next(), if !draining && !live_reads.is_empty() => {
+                    let Some((read, steps)) = result else {
+                        continue;
+                    };
                     let mut state = lock_state(&self.state)?;
                     if let Some(next) = LiveFillRetry::finish(read, steps, &mut fills,
                         &mut state, &self.emitter, |e| self.session.is_current(e))
-                        && let Some(future) = next.read(&self.http, &fills, &state) {
+                        && let Some(future) = next.read(&self.http, &mut fills, &state) {
                         live_reads.push(future);
                     }
                     continue;
@@ -681,7 +692,7 @@ impl StreamTask {
 
             // During reconnect the recovery pass owns all outstanding fill reads.
             let live = recovery.is_none();
-            let start_read = |venue, pending: &PendingFills, state: &OrderState| {
+            let start_read = |venue, pending: &mut PendingFills, state: &OrderState| {
                 if live
                     && let Some(read) =
                         LiveFillRetry::new(venue, epoch)?.read(&self.http, pending, state)
@@ -698,9 +709,14 @@ impl StreamTask {
                     let gaps = state.take_fill_gaps(&reconciliation::StartupScope::All);
                     for row in gaps.into_iter().chain(state.take_registered_closes()) {
                         match fills.open_gap(&mut state, &self.emitter, row) {
-                            Ok(Some(venue)) => start_read(venue, &fills, &state)?,
+                            Ok(Some(venue)) => start_read(venue, &mut fills, &state)?,
                             Ok(None) => {}
                             Err(e) => log::warn!("Invalid deferred Alpaca update: {e:#}"),
+                        }
+                    }
+                    for query in std::mem::take(&mut state.query_fill_gaps).into_values() {
+                        if let Some(venue) = fills.resume_query(&state, query) {
+                            start_read(venue, &mut fills, &state)?;
                         }
                     }
                 }
@@ -721,7 +737,7 @@ impl StreamTask {
                 } else {
                     let mut state = lock_state(&self.state)?;
                     if let Some(venue) = fills.handle_stream(&mut state, &self.emitter, &update)? {
-                        start_read(venue, &fills, &state)?;
+                        start_read(venue, &mut fills, &state)?;
                     } else if fills.deadline.is_some()
                         && fills.is_empty()
                         && let Some(pass) = &mut recovery

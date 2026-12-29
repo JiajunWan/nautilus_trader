@@ -341,7 +341,7 @@ impl OrderState {
         self.resolve_cancel(id, Ok(None));
     }
 
-    pub(super) fn is_terminal(&self, id: ClientOrderId) -> bool {
+    pub(in crate::execution) fn is_terminal(&self, id: ClientOrderId) -> bool {
         self.terminal.contains_key(&id)
             || self
                 .tracked

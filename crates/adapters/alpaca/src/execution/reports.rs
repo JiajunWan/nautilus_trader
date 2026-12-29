@@ -214,6 +214,10 @@ impl BrokerOrder {
         self.order_class.as_deref() == Some("mleg") && self.symbol.is_empty()
     }
 
+    pub(super) fn is_filled_combo(&self) -> bool {
+        self.status == "filled" && self.is_combo()
+    }
+
     fn is_combo_reference(&self) -> bool {
         self.is_combo() && self.order_type.is_empty() && self.status.is_empty()
     }

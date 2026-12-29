@@ -410,8 +410,7 @@ impl AlpacaExecutionClient {
                                 })
                             } else if combo {
                                 state.resolve_order(&order, Some(client_ids[0]))?;
-                                state.handle_combo(&order, &emitter, None)?;
-                                state.observe_cancel(&order)
+                                state.apply_combo(&order, &emitter, None)
                             } else {
                                 state.observe_submit_response(client_ids[0], &order)
                             }
@@ -907,6 +906,12 @@ impl ExecutionClient for AlpacaExecutionClient {
         let http = self.http.clone();
         let emitter = self.emitter.clone();
         let state = Arc::clone(&self.orders);
+        let session = self
+            .session
+            .as_ref()
+            .filter(|s| s.socket.is_active())
+            .map(|s| (Arc::clone(s), s.socket.connection_epoch()));
+
         if let Some(order) = self.core.cache().order(&cmd.client_order_id)
             && order.account_id() == Some(emitter.account_id())
             && order.instrument_id() == cmd.instrument_id
@@ -914,6 +919,11 @@ impl ExecutionClient for AlpacaExecutionClient {
             lock_state(&state)?.register(&order);
         }
         self.spawn("query_order", async move {
+            let current = || {
+                session
+                    .as_ref()
+                    .is_none_or(|(s, epoch)| s.is_current(*epoch))
+            };
             let Some(order) = lookup_order(
                 &http,
                 &state,
@@ -926,18 +936,24 @@ impl ExecutionClient for AlpacaExecutionClient {
             else {
                 return Ok(());
             };
+
+            if order.is_filled_combo() {
+                apply_combo(&http, &state, &emitter, &order, None, current).await?;
+                return Ok(());
+            }
             let mut pending = reconnect_fills::PendingFills::query(cmd.client_order_id);
             {
                 let mut state = lock_state(&state)?;
+
+                if !current() {
+                    return Ok(());
+                }
                 pending.apply(&mut state, &emitter, order, Vec::new())?;
+                if session.is_some() {
+                    pending.defer_query(&mut state);
+                }
             }
-            if !pending.is_empty() {
-                pending.retry(&http, &state, &emitter, || true).await?;
-            }
-            if !pending.is_empty() {
-                return Err(pending.incomplete());
-            }
-            Ok(())
+            pending.finish_query(&http, &state, &emitter, current).await
         })
     }
 
@@ -1760,8 +1776,7 @@ fn apply_combo_row(
     if !is_current() {
         return Ok(false);
     }
-    state.handle_combo(parent, emitter, stream_time)?;
-    state.observe_cancel(parent)?;
+    state.apply_combo(parent, emitter, stream_time)?;
     Ok(true)
 }
 

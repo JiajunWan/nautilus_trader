@@ -16,7 +16,7 @@
 //! Order-scoped recovery when the broker's fills lag its order snapshot.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, btree_map::Entry},
     future::Future,
     sync::{Arc, Mutex},
     time::Duration,
@@ -53,12 +53,12 @@ const FILL_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) type FillQuantities = BTreeMap<VenueOrderId, Decimal>;
 
 #[derive(Debug)]
-struct PendingOrder {
+pub(super) struct PendingOrder {
     order: BrokerOrder,
     report: OrderStatusReport,
     expected: Option<FillQuantities>,
     missing: FillQuantities,
-    reads: DropGuard,
+    reads: Option<DropGuard>,
 }
 
 #[derive(Debug, Default)]
@@ -75,6 +75,31 @@ impl PendingFills {
             query_client: Some(client_id),
             ..Self::default()
         }
+    }
+
+    /// Hands a tracked query's missing fills to the same worker as private updates.
+    pub(super) fn defer_query(&mut self, state: &mut OrderState) {
+        if let Some(entry) = self.orders.first_entry()
+            && !entry.get().order.is_notional()
+        {
+            entry.remove().merge_into(&mut state.query_fill_gaps);
+            state.fill_gap_ready.notify_one();
+        }
+    }
+
+    /// Keeps the validated execution target even if a replacement is now working.
+    pub(super) fn resume_query(
+        &mut self,
+        state: &OrderState,
+        query: PendingOrder,
+    ) -> Option<VenueOrderId> {
+        let venue = query.report.venue_order_id;
+        if state.fill_evidence(&query.report).is_none() {
+            self.orders.remove(&venue);
+            return None;
+        }
+        let pending = query.merge_into(&mut self.orders);
+        pending.reads.is_none().then_some(venue)
     }
 
     pub(super) fn start(&mut self) {
@@ -165,23 +190,22 @@ impl PendingFills {
         let pending = self.orders.remove(&venue);
         let was_pending = pending.is_some();
         let (expected, reads) = if let Some(previous) = pending {
-            if order.repeats_close(&previous.order)
-                || report.ts_last < previous.report.ts_last
-                || report.filled_qty < previous.report.filled_qty
-                || (previous.report.order_status.is_closed() && !report.order_status.is_closed())
-            {
+            if previous.keep_over(&order, &report) {
                 order = previous.order;
                 report = previous.report;
             }
-            (previous.expected, Some(previous.reads))
+            (previous.expected, previous.reads)
         } else {
             (None, None)
         };
 
         state.confirm_replacement(&order, emitter, None)?;
+        let notional = order.is_notional();
+        if !notional {
+            state.bind_filled_submission(&order, &report)?;
+        }
         let bound = report.client_order_id.and_then(|id| state.venue_for(id));
         let confirms_venue = bound == Some(venue);
-        let notional = order.is_notional();
         let evidence = if notional {
             None
         } else {
@@ -206,6 +230,9 @@ impl PendingFills {
             }
             if !missing.is_empty() {
                 if !notional {
+                    state.remember_advanced_instructions(&order)?;
+                    state.accept_before_fills(&report, emitter);
+                    state.observe_cancel(&order)?;
                     fills.retain(|fill| {
                         state.client_for(fill.venue_order_id) == report.client_order_id
                     });
@@ -218,7 +245,7 @@ impl PendingFills {
                         report,
                         expected,
                         missing,
-                        reads: reads.unwrap_or_else(|| CancellationToken::new().drop_guard()),
+                        reads,
                     },
                 );
                 return Ok(());
@@ -275,9 +302,19 @@ impl PendingFills {
         order: BrokerOrder,
     ) -> anyhow::Result<Option<VenueOrderId>> {
         let venue = order.venue_id()?;
-        let fresh = !self.orders.contains_key(&venue);
+        if state
+            .client_for(venue)
+            .is_some_and(|id| state.is_terminal(id))
+        {
+            self.orders.remove(&venue);
+            return Ok(None);
+        }
         self.apply(state, emitter, order, Vec::new())?;
-        Ok((fresh && self.orders.contains_key(&venue)).then_some(venue))
+        Ok(self
+            .orders
+            .get(&venue)
+            .is_some_and(|order| order.reads.is_none())
+            .then_some(venue))
     }
 
     pub(super) fn apply_update(
@@ -290,10 +327,11 @@ impl PendingFills {
             return Ok(false);
         }
         let venue = update.order.venue_id()?;
-        let order = if self.orders.contains_key(&venue) {
+        let superseded = state.is_superseded(venue);
+        let order = if !superseded && self.orders.contains_key(&venue) {
             update.order.clone()
         } else if update.is_fill()
-            && state.is_superseded(venue)
+            && superseded
             && let Some(active) = state.client_for(venue).and_then(|id| state.venue_for(id))
             && let Some(pending) = self.orders.get(&active)
         {
@@ -312,19 +350,23 @@ impl PendingFills {
         Ok(true)
     }
 
-    pub(super) async fn retry(
-        &mut self,
+    /// Reads standalone queries and external cash orders directly.
+    pub(super) async fn finish_query(
+        mut self,
         http: &AlpacaHttpClient,
         state: &Mutex<OrderState>,
         emitter: &ExecutionEventEmitter,
         is_current: impl Fn() -> bool,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
         let mut results = self.reads(http, &*lock_state(state)?);
         let mut error = None;
         while let Some((venue, step)) = results.next().await {
             let mut state = lock_state(state)?;
             if !is_current() {
-                return Ok(false);
+                return Ok(());
             }
             match step {
                 Ok(step) => self.apply_step(venue, step, &mut state, emitter)?,
@@ -334,25 +376,23 @@ impl PendingFills {
                 ),
             }
         }
-        if self.is_empty() {
-            self.predecessors = Arc::default();
-        }
         match error {
-            Some(error) if !self.is_empty() => Err(error.context(self.incomplete())),
-            _ => Ok(true),
+            _ if self.is_empty() => Ok(()),
+            Some(e) => Err(e.context(self.incomplete())),
+            None => Err(self.incomplete()),
         }
     }
 
     pub(super) fn reads<'a>(
-        &self,
+        &mut self,
         http: &'a AlpacaHttpClient,
         state: &OrderState,
     ) -> BoxStream<'a, ReadStep> {
         let requests: Vec<_> = self
             .orders
-            .values()
+            .values_mut()
             .map(|pending| {
-                let canceled = pending.reads.token().clone();
+                let canceled = pending.read_token();
                 pending
                     .reads(http, state, Arc::clone(&self.predecessors))
                     .take_until(canceled.cancelled_owned())
@@ -377,9 +417,10 @@ impl PendingFills {
             }
             return Ok(());
         };
-        let fills = match step {
+        let superseded = state.is_superseded(venue);
+        let mut fills = match step {
             RecoveryStep::Plan(history, expected) => {
-                if !history.is_empty() {
+                if !superseded && !history.is_empty() {
                     let chain: Vec<_> = history.iter().chain([&pending.order]).collect();
                     replacements::bind_chain(&chain, state, emitter)?;
                 }
@@ -389,6 +430,22 @@ impl PendingFills {
             }
             RecoveryStep::Fills(fills, _) => fills,
         };
+
+        // Recover outstanding fills without applying the predecessor's stale status
+        if superseded && let Some(evidence) = state.fill_evidence(&pending.report) {
+            pending.missing = missing_fills(
+                state,
+                &pending.report,
+                Some(&evidence),
+                pending.expected.as_ref(),
+                &mut fills,
+            );
+            if pending.missing.is_empty() {
+                self.orders.remove(&venue);
+            }
+            return publish_fills(state, emitter, fills);
+        }
+
         let order = pending.order.clone();
         self.apply(state, emitter, order, fills)
     }
@@ -429,12 +486,12 @@ impl LiveFillRetry {
     pub(super) fn read<'a>(
         self,
         http: &'a AlpacaHttpClient,
-        pending: &PendingFills,
+        pending: &mut PendingFills,
         state: &OrderState,
-    ) -> Option<impl Future<Output = (Self, Vec<ReadStep>)> + use<'a>> {
-        let order = pending.orders.get(&self.venue)?;
+    ) -> Option<impl Future<Output = Option<(Self, Vec<ReadStep>)>> + use<'a>> {
+        let order = pending.orders.get_mut(&self.venue)?;
+        let settled = order.read_token();
         let reads = order.reads(http, state, Arc::clone(&pending.predecessors));
-        let settled = order.reads.token().clone();
         Some(async move {
             let steps = async {
                 tokio::time::sleep_until(self.attempt.deadline).await;
@@ -442,10 +499,11 @@ impl LiveFillRetry {
             }
             .flatten_stream()
             .take_until(tokio::time::sleep_until(self.deadline))
-            .take_until(settled.cancelled_owned())
+            .take_until(settled.cancelled())
             .collect()
             .await;
-            (self, steps)
+            // A later partial fill can open another gap under the same UUID
+            (!settled.is_cancelled()).then_some((self, steps))
         })
     }
 
@@ -466,7 +524,7 @@ impl LiveFillRetry {
                 remember_error(&mut failure, e);
             }
         }
-        let order = pending.orders.get(&self.venue)?;
+        let order = pending.orders.get_mut(&self.venue)?;
         let permanent = failure
             .as_ref()
             .is_some_and(|err| !retryable_recovery_error(err));
@@ -480,6 +538,9 @@ impl LiveFillRetry {
             );
             if order.order.is_notional() {
                 pending.orders.remove(&self.venue);
+            } else {
+                // Keep the closing row for a late fill or a fresh explicit query
+                order.reads = None;
             }
             return None;
         }
@@ -490,6 +551,36 @@ impl LiveFillRetry {
 }
 
 impl PendingOrder {
+    fn keep_over(&self, order: &BrokerOrder, report: &OrderStatusReport) -> bool {
+        order.repeats_close(&self.order)
+            || report.ts_last < self.report.ts_last
+            || report.filled_qty < self.report.filled_qty
+            || (self.report.order_status.is_closed() && !report.order_status.is_closed())
+    }
+
+    // A newer query updates the target without replacing the read or its recovery plan
+    fn merge_into(self, orders: &mut BTreeMap<VenueOrderId, Self>) -> &mut Self {
+        match orders.entry(self.report.venue_order_id) {
+            Entry::Vacant(entry) => entry.insert(self),
+            Entry::Occupied(entry) => {
+                let pending = entry.into_mut();
+                if !pending.keep_over(&self.order, &self.report) {
+                    pending.order = self.order;
+                    pending.report = self.report;
+                    pending.missing = self.missing;
+                }
+                pending
+            }
+        }
+    }
+
+    fn read_token(&mut self) -> CancellationToken {
+        self.reads
+            .get_or_insert_with(|| CancellationToken::new().drop_guard())
+            .token()
+            .clone()
+    }
+
     fn reads<'a>(
         &self,
         http: &'a AlpacaHttpClient,

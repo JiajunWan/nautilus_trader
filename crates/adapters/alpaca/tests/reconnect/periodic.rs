@@ -39,6 +39,9 @@ use nautilus_trading::{StrategyConfig, StrategyCore, nautilus_strategy};
 
 use super::*;
 
+#[path = "order_queries.rs"]
+mod order_queries;
+
 #[derive(Debug)]
 struct OrderObserver {
     core: StrategyCore,

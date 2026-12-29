@@ -16,7 +16,7 @@
 mod cancels;
 
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     sync::Arc,
 };
 
@@ -41,8 +41,9 @@ use tokio::sync::Notify;
 
 use super::{
     combos,
-    orders::{OrderGroup, parse_order_status},
+    orders::{OrderGroup, is_standalone, parse_order_status},
     reconciliation::{FillCoverage, StartupFills, StartupScope},
+    reconnect_fills::PendingOrder,
     reports::{BrokerOrder, order_side, quantity, report_price, timestamp, trade_id},
 };
 use crate::{option_spread, provider::instrument_id};
@@ -202,9 +203,8 @@ fn awaits_acceptance(status: OrderStatus) -> bool {
 
 fn can_compact(order: &OrderAny) -> bool {
     // Groups and spreads still use the order definition to resolve legs and late updates
-    order.order_list_id().is_none()
-        && order.contingency_type().is_none()
-        && order.parent_order_id().is_none()
+    is_standalone(order)
+        && order.order_list_id().is_none()
         && order.linked_order_ids().is_none_or(<[_]>::is_empty)
         && !option_spread::is_spread(order.instrument_id())
 }
@@ -322,12 +322,14 @@ pub(super) struct OrderState {
     deferred_group_updates: Vec<TradeUpdate>,
     deferred_external_closes:
         FifoCacheMap<VenueOrderId, Box<DeferredClose>, MAX_DEFERRED_EXTERNAL_CLOSES>,
+    pub(super) query_fill_gaps: BTreeMap<VenueOrderId, PendingOrder>,
     pub(super) fill_gap_ready: Arc<Notify>,
 }
 
 impl OrderState {
     pub(super) fn restore<'a>(&mut self, orders: impl Iterator<Item = &'a OrderAny>) {
         self.deferred_external_closes.clear();
+        self.query_fill_gaps.clear();
         let mut groups = HashMap::<OrderListId, Vec<&OrderAny>>::new();
         for order in orders {
             if let Some(list) = order.order_list_id() {
@@ -380,8 +382,7 @@ impl OrderState {
             return;
         };
 
-        if self.client_for(venue_id) != Some(id) || option_spread::is_spread(order.instrument_id())
-        {
+        if self.client_for(venue_id) != Some(id) {
             return;
         }
 
@@ -393,6 +394,11 @@ impl OrderState {
             && order.is_open()
         {
             self.register(order);
+            return;
+        }
+
+        // Combo fills must still go through the leg and parent execution path
+        if option_spread::is_spread(order.instrument_id()) {
             return;
         }
 
@@ -976,6 +982,16 @@ impl OrderState {
         )?))
     }
 
+    pub(super) fn apply_combo(
+        &mut self,
+        parent: &BrokerOrder,
+        emitter: &ExecutionEventEmitter,
+        stream_time: Option<UnixNanos>,
+    ) -> anyhow::Result<()> {
+        self.handle_combo(parent, emitter, stream_time)?;
+        self.observe_cancel(parent)
+    }
+
     pub(super) fn handle_combo(
         &mut self,
         snapshot: &BrokerOrder,
@@ -1001,14 +1017,12 @@ impl OrderState {
         if tracked.status.is_closed() {
             return Ok(());
         }
-        if tracked.active_venue_id.is_some_and(|id| id != venue_id) {
-            // Ignore stale or unconfirmed snapshots. A known predecessor's fill still counts.
-            if status != OrderStatus::Filled || self.index.owners.get(&venue_id) != Some(&client_id)
-            {
-                return Ok(());
-            }
-        } else {
-            tracked.set_venue_id(venue_id, &mut self.index);
+        // A known predecessor's fill still counts
+        if tracked.active_venue_id.is_some_and(|id| id != venue_id)
+            && (status != OrderStatus::Filled
+                || self.index.owners.get(&venue_id) != Some(&client_id))
+        {
+            return Ok(());
         }
         let filled = if status == OrderStatus::Filled {
             let ts_init = get_atomic_clock_realtime().get_time_ns();
@@ -1022,6 +1036,9 @@ impl OrderState {
             None
         };
 
+        if tracked.active_venue_id.is_none() {
+            tracked.set_venue_id(venue_id, &mut self.index);
+        }
         let ts_event = stream_time.map_or_else(|| snapshot.last_update_time(), Ok)?;
         if awaits_acceptance(tracked.status)
             && matches!(
@@ -1164,6 +1181,65 @@ impl OrderState {
                 .is_some_and(|ts| report.ts_last >= *ts)
         {
             self.external_replacements.remove(&report.venue_order_id);
+        }
+    }
+
+    /// Binds the first broker ID before testing the reported quantity against known fills.
+    pub(super) fn bind_filled_submission(
+        &mut self,
+        row: &BrokerOrder,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<()> {
+        if report.filled_qty.is_zero()
+            || !row.is_simple()
+            || row.replaces.is_some()
+            || row.replaced_by.is_some()
+        {
+            return Ok(());
+        }
+        let Some(tracked) = report
+            .client_order_id
+            .and_then(|id| self.tracked.get_mut(&id))
+        else {
+            return Ok(());
+        };
+
+        if tracked.status.is_closed()
+            || tracked.active_venue_id.is_some()
+            || !is_standalone(&tracked.order)
+        {
+            return Ok(());
+        }
+
+        // The report already matches the client ID and any POST receipt
+        ensure!(
+            tracked
+                .order
+                .account_id()
+                .is_none_or(|id| id == report.account_id)
+                && tracked.order.instrument_id() == report.instrument_id
+                && Some(tracked.order.order_side()) == report.order_side,
+            "Alpaca execution does not match submitted order {}",
+            tracked.order.client_order_id(),
+        );
+        tracked.set_venue_id(report.venue_order_id, &mut self.index);
+        Ok(())
+    }
+
+    /// Confirms acceptance before individual fills when the bundle is incomplete.
+    pub(super) fn accept_before_fills(
+        &mut self,
+        report: &OrderStatusReport,
+        emitter: &ExecutionEventEmitter,
+    ) {
+        if let Some(tracked) = report
+            .client_order_id
+            .and_then(|id| self.tracked.get_mut(&id))
+            && tracked.active_venue_id == Some(report.venue_order_id)
+            && !tracked.accepted
+            && awaits_acceptance(tracked.status)
+        {
+            tracked.accept(report.venue_order_id, report.ts_accepted, emitter);
         }
     }
 
@@ -3088,6 +3164,200 @@ mod tests {
     }
 
     #[rstest]
+    #[case::receipt("other", "SPY", "buy")]
+    #[case::instrument("venue", "AAPL", "buy")]
+    #[case::direction("venue", "SPY", "sell")]
+    fn first_fill_requires_the_submitted_order_identity(
+        #[case] venue: &str,
+        #[case] symbol: &str,
+        #[case] side: &str,
+    ) {
+        let (mut state, emitter, mut events) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        let receipt = update("pending_new", "pending_new", "venue", id.as_str());
+        state.begin_submit(id);
+        state.observe_submit_response(id, &receipt.order).unwrap();
+        let mut row = update("fill", "filled", venue, id.as_str()).order;
+        row.symbol = symbol.into();
+        row.side = side.into();
+        let mut pending = super::super::reconnect_fills::PendingFills::default();
+        assert!(
+            pending
+                .apply(&mut state, &emitter, row, Vec::new())
+                .is_err()
+        );
+        assert!(pending.is_empty());
+        assert_eq!(state.venue_for(id), None);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn query_allows_algorithm_amendment_before_fills_arrive(
+        #[values("VWAP", "TWAP")] algorithm: &str,
+    ) {
+        use nautilus_common::messages::execution::ModifyOrder;
+        use nautilus_core::Params;
+        use nautilus_model::enums::TimeInForce;
+        use serde_json::json;
+
+        use super::super::{orders::replacement_request, reconnect_fills::PendingFills};
+
+        let (mut state, emitter, mut events) = execution_rig();
+        let id = ClientOrderId::from("scheduled");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id("SPY.ALPACA".into())
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .time_in_force(TimeInForce::Day)
+            .quantity(Quantity::from(100))
+            .price(Price::from("500.00"))
+            .build();
+        state.register(&order);
+        state.begin_submit(id);
+        state.stage_advanced_instructions(id.to_string(), json!({"algorithm": algorithm}));
+
+        let mut row = update("partial_fill", "partially_filled", "venue", id.as_str()).order;
+        row.qty = Some(Decimal::from(100));
+        row.filled_qty = Decimal::ONE;
+        let mut query = PendingFills::query(id);
+        query.apply(&mut state, &emitter, row, Vec::new()).unwrap();
+        assert!(!query.is_empty());
+        let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = events.try_recv().unwrap()
+        else {
+            panic!("Expected acceptance before fill recovery");
+        };
+
+        let venue = accepted.venue_order_id;
+        let changed = json!({"algorithm": algorithm, "max_percentage": "0.2"});
+        let params = Params::new([("advanced_instructions".into(), changed.clone())].into());
+        let cmd = ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            id,
+            Some(venue),
+            None,
+            Some(Price::from("501.00")),
+            None,
+            UUID4::new(),
+            0.into(),
+            Some(params),
+            None,
+        );
+        let body =
+            replacement_request(&order, &cmd, venue, state.advanced_instructions(venue)).unwrap();
+        assert_eq!(body["advanced_instructions"], changed);
+    }
+
+    #[rstest]
+    #[case::zero_fill(false)]
+    #[case::already_covered(true)]
+    fn query_skips_recovery_without_a_gap(#[case] covered: bool) {
+        let (mut state, emitter, mut rx) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        let mut row = update("canceled", "canceled", "venue", id.as_str()).order;
+        if covered {
+            let mut partial = update("partial_fill", "partially_filled", "venue", id.as_str());
+            row.filled_qty = Decimal::new(5, 1);
+            partial.order.filled_qty = row.filled_qty;
+            partial.qty = Some(row.filled_qty);
+            state.handle(&partial, &emitter).unwrap();
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+            ));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ExecutionEvent::Order(OrderEventAny::Filled(_)))
+            ));
+        }
+
+        let mut query = super::super::reconnect_fills::PendingFills::query(id);
+        query.apply(&mut state, &emitter, row, Vec::new()).unwrap();
+        query.defer_query(&mut state);
+        assert!(query.is_empty());
+        assert!(state.query_fill_gaps.is_empty());
+        assert!(matches!(rx.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::Order(report))
+                if report.order_status == OrderStatus::Canceled));
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn recovery_http() -> crate::http::AlpacaHttpClient {
+        use crate::config::AlpacaExecutionClientConfig;
+
+        let config = AlpacaExecutionClientConfig::builder()
+            .api_key("fixture-key".into())
+            .api_secret("fixture-secret".into())
+            .base_url_http("http://127.0.0.1:1".to_string())
+            .build();
+        crate::http::AlpacaHttpClient::for_execution(&config).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_queries_share_the_deadline_until_a_new_query_restarts_recovery() {
+        use std::time::Duration;
+
+        use super::super::reconnect_fills::{LiveFillRetry, PendingFills};
+
+        let http = recovery_http();
+        let symbol = "SPY261120C00745000";
+        let (mut state, emitter, mut rx) = execution_rig_for(symbol);
+        let id = ClientOrderId::from("client-id");
+        let mut trade = update("fill", "filled", "venue", id.as_str());
+        trade.order.symbol = symbol.to_string();
+        trade.order.asset_class = "us_option".into();
+        let venue = trade.order.venue_id().unwrap();
+        let mut pending = PendingFills::default();
+        let request = |state: &mut OrderState, pending: &mut PendingFills| {
+            for _ in 0..2 {
+                let mut query = PendingFills::query(id);
+                query
+                    .apply(state, &emitter, trade.order.clone(), Vec::new())
+                    .unwrap();
+                query.defer_query(state);
+                assert!(query.is_empty());
+            }
+            assert_eq!(state.query_fill_gaps.len(), 1);
+            let (_, query) = state.query_fill_gaps.pop_first().unwrap();
+            pending.resume_query(state, query)
+        };
+
+        assert_eq!(request(&mut state, &mut pending), Some(venue));
+        let read = LiveFillRetry::new(venue, 1)
+            .unwrap()
+            .read(&http, &mut pending, &state)
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(29)).await;
+        assert_eq!(request(&mut state, &mut pending), None);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (retry, steps) = read.await.unwrap();
+        assert!(steps.is_empty());
+        assert!(
+            retry
+                .finish(steps, &mut pending, &mut state, &emitter, |_| true)
+                .is_none()
+        );
+        assert_eq!(request(&mut state, &mut pending), Some(venue));
+        let read = LiveFillRetry::new(venue, 1)
+            .unwrap()
+            .read(&http, &mut pending, &state)
+            .unwrap();
+        pending.handle_stream(&mut state, &emitter, &trade).unwrap();
+        assert!(read.await.is_none());
+        assert!(pending.is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+        ));
+        assert!(matches!(rx.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills))
+                if report.order_status == OrderStatus::Filled && fills.len() == 1));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
     fn partial_fills_open_one_gap_until_the_missing_trade_arrives() {
         let (mut state, emitter, _events) = execution_rig();
         let mut pending = super::super::reconnect_fills::PendingFills::default();
@@ -3278,6 +3548,142 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err());
         assert_eq!(restored.venue_for(id), Some("venue-b".into()));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn queued_query_recovers_fills_after_replacement(#[values(false, true)] reading: bool) {
+        use futures_util::StreamExt;
+
+        use super::super::reconnect_fills::{PendingFills, RecoveryStep};
+
+        let (mut state, emitter, mut events) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        let mut trade = update("partial_fill", "partially_filled", "old", id.as_str());
+        trade.order.filled_qty = Decimal::new(5, 1);
+        trade.qty = Some(trade.order.filled_qty);
+        let venue = trade.order.venue_id().unwrap();
+        let mut query = PendingFills::query(id);
+        query
+            .apply(&mut state, &emitter, trade.order.clone(), Vec::new())
+            .unwrap();
+        query.defer_query(&mut state);
+
+        let http = recovery_http();
+        let mut pending = PendingFills::default();
+        if reading {
+            pending
+                .open_gap(&mut state, &emitter, trade.order.clone())
+                .unwrap();
+        }
+        let mut reads = pending.reads(&http, &state);
+        let mut next = update("new", "new", "new", "replacement").order;
+        next.replaces = Some(trade.order.id.clone());
+        next.filled_qty = trade.order.filled_qty;
+        next.limit_price = Some(Decimal::from(499));
+        state.confirm_replacement(&next, &emitter, None).unwrap();
+
+        let (_, query) = state.query_fill_gaps.pop_first().unwrap();
+        let start = pending.resume_query(&state, query);
+        assert_eq!(start, (!reading).then_some(venue));
+        if !reading {
+            reads = pending.reads(&http, &state);
+        }
+        let (target, plan) = reads.next().await.unwrap();
+        assert_eq!(target, venue);
+        pending
+            .apply_step(venue, plan.unwrap(), &mut state, &emitter)
+            .unwrap();
+        let fill = trade
+            .fill(&emitter, Some(id), trade.ts_event().unwrap())
+            .unwrap();
+        let step = RecoveryStep::Fills(vec![fill], None);
+        pending
+            .apply_step(venue, step, &mut state, &emitter)
+            .unwrap();
+        pending.handle_stream(&mut state, &emitter, &trade).unwrap();
+
+        assert!(pending.is_empty());
+        assert_eq!(state.venue_for(id), Some("new".into()));
+        assert_eq!(state.tracked[&id].filled_qty, next.filled_qty);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(ExecutionEvent::Order(OrderEventAny::Updated(_)))
+        ));
+        assert!(matches!(events.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::Fill(fill)) if fill.venue_order_id == venue));
+        assert!(events.is_empty());
+    }
+
+    #[rstest]
+    fn late_predecessor_fill_keeps_its_pending_recovery(#[values(false, true)] delayed: bool) {
+        use super::super::reconnect_fills::{LiveFillRetry, PendingFills, RecoveryStep};
+
+        let (mut state, emitter, _events) = execution_rig();
+        let id = ClientOrderId::from("amend");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id("SPY.ALPACA".into())
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(3))
+            .price(Price::from("500"))
+            .build();
+        state.register(&order);
+        let mut working = update("new", "new", "venue-a", id.as_str());
+        working.order.qty = Some(Decimal::from(3));
+        state.handle(&working, &emitter).unwrap();
+
+        let mut late = update("partial_fill", "partially_filled", "venue-a", id.as_str());
+        late.order.qty = working.order.qty;
+        late.order.filled_qty = Decimal::from(2);
+        let mut pending = PendingFills::default();
+        let venue = pending
+            .open_gap(&mut state, &emitter, late.order.clone())
+            .unwrap()
+            .unwrap();
+
+        let mut next = update("new", "new", "venue-b", "replacement").order;
+        next.replaces = Some(working.order.id);
+        next.qty = late.order.qty;
+        next.filled_qty = late.order.filled_qty;
+        next.limit_price = Some(Decimal::from(499));
+        state.confirm_replacement(&next, &emitter, None).unwrap();
+
+        let second = late.fill(&emitter, Some(id), 2.into()).unwrap();
+        if delayed {
+            late.order.filled_qty = Decimal::ONE;
+        }
+        pending.handle_stream(&mut state, &emitter, &late).unwrap();
+        assert!(!pending.is_empty());
+        assert_eq!(state.tracked[&id].filled_qty, Decimal::ONE);
+
+        // REST includes the execution already delivered by the stream
+        late.order.filled_qty = Decimal::ONE;
+        let first = late.fill(&emitter, Some(id), 1.into()).unwrap();
+        if delayed {
+            let plan = RecoveryStep::Plan(Vec::new(), BTreeMap::from([(venue, next.filled_qty)]));
+            let partial = RecoveryStep::Fills(vec![first.clone()], None);
+            let steps = vec![(venue, Ok(plan)), (venue, Ok(partial))];
+            let retry = LiveFillRetry::new(venue, 1).unwrap();
+            assert!(
+                retry
+                    .finish(steps, &mut pending, &mut state, &emitter, |_| true)
+                    .is_some()
+            );
+            assert_eq!(state.tracked[&id].filled_qty, Decimal::ONE);
+        }
+
+        let step = RecoveryStep::Fills(vec![first, second], None);
+        pending
+            .apply_step(venue, step, &mut state, &emitter)
+            .unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(state.venue_for(id), Some("venue-b".into()));
+        assert_eq!(state.tracked[&id].filled_qty, Decimal::from(2));
     }
 
     #[test]

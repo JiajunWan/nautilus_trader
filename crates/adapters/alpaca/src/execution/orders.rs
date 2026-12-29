@@ -38,10 +38,15 @@ use crate::{
     option_spread,
 };
 
+// Locally emulated orders can keep a list ID when submitted individually
+pub(super) fn is_standalone(order: &OrderAny) -> bool {
+    !order.is_contingency() && !order.is_child_order()
+}
+
 pub(super) fn order_request(order: &OrderAny, params: Option<&Params>) -> anyhow::Result<Value> {
     reject_leg_intents(params)?;
     ensure!(
-        order.contingency_type().is_none() && order.parent_order_id().is_none(),
+        is_standalone(order),
         "Submit Alpaca contingent orders as an order list",
     );
     let extended = extended_hours(order, params)?;
@@ -61,7 +66,7 @@ pub(super) fn option_order_request(
 ) -> anyhow::Result<Value> {
     reject_leg_intents(params)?;
     ensure!(
-        order.contingency_type().is_none() && order.parent_order_id().is_none(),
+        is_standalone(order),
         "Submit Alpaca single-leg options as standalone orders",
     );
     ensure!(
