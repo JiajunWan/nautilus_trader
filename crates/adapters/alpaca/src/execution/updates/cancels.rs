@@ -56,6 +56,19 @@ pub(super) struct CancelState {
     waiting: HashMap<ClientOrderId, PendingCancel>,
 }
 
+impl CancelState {
+    pub(super) fn replacement_command_id(
+        &self,
+        id: ClientOrderId,
+        row: &BrokerOrder,
+    ) -> Option<UUID4> {
+        self.replacing
+            .get(&id)
+            .filter(|pending| row.matches_replacement(pending.predecessor, &pending.alias))
+            .map(|pending| pending.command_id)
+    }
+}
+
 impl std::fmt::Debug for PendingCancel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingCancel")
@@ -65,6 +78,12 @@ impl std::fmt::Debug for PendingCancel {
 }
 
 impl OrderState {
+    pub(in crate::execution) fn sync_pending_cancel(&mut self, order: &OrderAny) {
+        if let Some(tracked) = self.tracked.get_mut(&order.client_order_id()) {
+            tracked.pending_cancel = order.has_pending_cancel_command();
+        }
+    }
+
     pub(in crate::execution) fn is_cancel_all_target(&self, order: &OrderAny) -> bool {
         let id = order.client_order_id();
 
@@ -108,6 +127,7 @@ impl OrderState {
                 Err(_) => {}
             }
         }
+        self.sync_pending_cancel(order);
         let (sender, receiver) = oneshot::channel();
         self.cancels.waiting.insert(
             id,
@@ -309,8 +329,8 @@ impl OrderState {
         let venue = row.venue_id()?;
         let current = self.venue_for(id);
         if let Some(pending) = self.cancels.replacing.get(&id) {
-            let confirmed = row.confirmed_predecessor() == Some(pending.predecessor.as_str())
-                && row.client_order_id == pending.alias
+            let confirmed = row.confirmed_predecessor().is_some()
+                && row.matches_replacement(pending.predecessor, &pending.alias)
                 && current == Some(venue);
             let predecessor_closed = venue == pending.predecessor && status.is_closed();
             if !confirmed && !predecessor_closed {

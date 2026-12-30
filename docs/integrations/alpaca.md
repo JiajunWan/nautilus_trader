@@ -632,6 +632,9 @@ timeout. On confirmed replacement it targets the successor. After a definite
 replace rejection it can use the still-working predecessor. A terminal order
 ends the wait, and a partial fill leaves any remaining quantity eligible
 for cancellation. Only one replacement can be unresolved for a given order.
+When the predecessor UUID and PATCH client order ID both match, the adapter
+sets `OrderUpdated.causation_id` to the modify command ID. This lets LiveNode
+settle the modification while continuing to check a concurrent cancellation.
 REST and private-stream rejections settle only the matching replacement request.
 A private-stream rejection that identifies only the predecessor leaves the
 replacement pending until an attributable response or order update resolves it.
@@ -654,6 +657,14 @@ If the wait ends without a safe target, the strategy receives
 `OrderCancelDenied` for the unsent command. An ambiguous result after sending
 the DELETE is resolved by order updates or reconciliation. An HTTP 204
 acknowledges the request. The broker's order status confirms cancellation.
+
+While an accepted order has a pending cancel, runtime order queries and
+reconnects publish only new fills from a `PartiallyFilled` snapshot. The
+intermediate status would stop LiveNode's cancel checks. Direct status
+requests still return the broker's full report. If the checks time out,
+LiveNode sends the strategy an `OrderCancelRejected` with `reconciliation=true`
+and reason `INFLIGHT_TIMEOUT`. The order retains its fills and the broker
+can still confirm cancellation later.
 
 Alpaca manages the links between Bracket, OTO, and OCO orders. The client
 reports each member's own fills and terminal status. Canceling one member

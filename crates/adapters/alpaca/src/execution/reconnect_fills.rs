@@ -263,12 +263,20 @@ impl PendingFills {
             state.prepare_external_import(&order, &mut report);
             state.apply_snapshot(&order, &report)?;
         }
+
+        // A partial status would retire the node's cancel queries before the outcome is known
+        let fills_only = state.partial_fill_during_cancel(&report);
         state.remember_report_acceptance(&report);
         if self.query_client.is_some() {
             state.observe_external_replacement(&report);
             state.remember_advanced_instructions(&order)?;
             state.observe_cancel(&order)?;
         }
+
+        if fills_only {
+            return publish_fills(state, emitter, fills);
+        }
+
         let execution_report = if self.query_client.is_some() && fills.is_empty() {
             ExecutionReport::Order(Box::new(report))
         } else {

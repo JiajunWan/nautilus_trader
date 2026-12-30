@@ -134,6 +134,7 @@ struct TrackedOrder {
     active_venue_id: Option<VenueOrderId>,
     status: OrderStatus,
     accepted: bool,
+    pending_cancel: bool,
     last_update: UnixNanos,
     fills: HashSet<TradeId>,
     filled_qty: Decimal,
@@ -266,6 +267,7 @@ impl TrackedOrder {
 
     fn set_status(&mut self, status: OrderStatus, index: &mut OrderIndex) {
         if status.is_closed() {
+            self.pending_cancel = false;
             index.current.remove(&self.order.client_order_id());
         }
         self.status = status;
@@ -458,8 +460,10 @@ impl OrderState {
                 self.bind_predecessor(*previous, client_id);
             }
         }
+        let pending_cancel = order.has_pending_cancel_command();
         let entry = self.tracked.entry(client_id).and_modify(|tracked| {
             tracked.accepted |= order.ts_accepted().is_some();
+            tracked.pending_cancel = pending_cancel;
             if tracked.active_venue_id.is_none()
                 && let Some(venue) = venue_id
             {
@@ -493,6 +497,7 @@ impl OrderState {
             entry.insert(TrackedOrder {
                 status: order.status(),
                 accepted: order.ts_accepted().is_some(),
+                pending_cancel,
                 active_venue_id: venue_id,
                 last_update: order.ts_last(),
                 fills,
@@ -882,7 +887,7 @@ impl OrderState {
                 || self.startup_updates.iter().any(|(_, pending)| {
                     pending.client_order_id == client_id && pending.venue_order_id == Some(active)
                 }));
-        let update = OrderUpdated::new(
+        let mut update = OrderUpdated::new(
             emitter.trader_id(),
             tracked.order.strategy_id(),
             report.instrument_id,
@@ -899,6 +904,7 @@ impl OrderState {
             None,
             false,
         );
+        update.causation_id = self.cancels.replacement_command_id(client_id, order);
         self.external_replacements.remove(&active);
         tracked.set_venue_id(venue_id, &mut self.index);
         if startup {
@@ -1241,6 +1247,18 @@ impl OrderState {
         {
             tracked.accept(report.venue_order_id, report.ts_accepted, emitter);
         }
+    }
+
+    pub(super) fn partial_fill_during_cancel(&self, report: &OrderStatusReport) -> bool {
+        report.order_status == OrderStatus::PartiallyFilled
+            && report
+                .client_order_id
+                .and_then(|id| self.tracked.get(&id))
+                .is_some_and(|tracked| {
+                    tracked.pending_cancel
+                        && tracked.accepted
+                        && tracked.active_venue_id == Some(report.venue_order_id)
+                })
     }
 
     // Confirmed working reports handed to reconciliation cover acceptance too.
@@ -3903,6 +3921,7 @@ mod tests {
             rx.try_recv().unwrap(),
             ExecutionEvent::Order(OrderEventAny::Updated(event))
             if event.venue_order_id == Some("venue-b".into()) && event.quantity == Quantity::from(2)
+                && event.causation_id.is_none()
         ));
         state.handle(&quantity, &emitter).unwrap();
 

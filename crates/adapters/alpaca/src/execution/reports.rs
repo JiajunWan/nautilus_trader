@@ -222,6 +222,10 @@ impl BrokerOrder {
         self.is_combo() && self.order_type.is_empty() && self.status.is_empty()
     }
 
+    pub(super) fn matches_replacement(&self, predecessor: VenueOrderId, alias: &str) -> bool {
+        self.replaces.as_deref() == Some(predecessor.as_str()) && self.client_order_id == alias
+    }
+
     pub(super) fn links_to(&self, next: &Self) -> bool {
         self.replaced_by.as_deref() == Some(&next.id)
             && next.replaces.as_deref() == Some(&self.id)

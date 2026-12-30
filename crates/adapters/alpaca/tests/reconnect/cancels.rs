@@ -257,7 +257,7 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
                 ))
                 .unwrap();
         };
-        let modify_id = UUID4::new();
+        let mut modify_id = UUID4::new();
         modify("499.00", modify_id);
         let (alias, reply) = patch.recv().await.unwrap();
         let refusal = || {
@@ -290,7 +290,8 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
                 assert_eq!(rejected.venue_order_id, Some(original_id));
                 assert_eq!(rejected.reason.as_str(), expected_reason);
 
-                modify("498.00", UUID4::new());
+                modify_id = UUID4::new();
+                modify("498.00", modify_id);
                 let (current_alias, current_reply) = patch.recv().await.unwrap();
                 assert_ne!(current_alias, alias);
                 request_cancel(Some(original_id), command_id);
@@ -391,7 +392,9 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
                 respond.await;
                 assert!(matches!(
                     events.recv().await,
-                    Some(ExecutionEvent::Order(OrderEventAny::Updated(event))) if event.venue_order_id == Some(VenueOrderId::from("SUCCESSOR"))
+                    Some(ExecutionEvent::Order(OrderEventAny::Updated(event)))
+                        if event.venue_order_id == Some(VenueOrderId::from("SUCCESSOR"))
+                            && event.causation_id == Some(modify_id)
                 ));
                 assert!(matches!(
                     events.recv().await,
@@ -474,6 +477,7 @@ async fn exercise_cancel(scenario: &str, expected_target: Option<&str>) {
                         event,
                         ExecutionEvent::Order(OrderEventAny::Updated(updated))
                             if updated.venue_order_id == Some(VenueOrderId::from("SUCCESSOR"))
+                                && updated.causation_id == Some(modify_id)
                     ));
                 }
                 "replace-fill-first" => {
@@ -722,6 +726,7 @@ async fn exercise_delayed_snapshot(stream_first: bool, pending_patch: bool) {
         connect(app, cache, CancellationToken::new()).await;
 
     let modify = |price: &str| {
+        let command_id = UUID4::new();
         client
             .modify_order(ModifyOrder::new(
                 trader,
@@ -733,19 +738,20 @@ async fn exercise_delayed_snapshot(stream_first: bool, pending_patch: bool) {
                 None,
                 Some(Price::from(price)),
                 None,
-                UUID4::new(),
+                command_id,
                 0.into(),
                 None,
                 None,
             ))
             .unwrap();
+        command_id
     };
     // The order and its fill have been read before the positions response completes the mass snapshot.
     armed.store(true, Ordering::Relaxed);
     let replace = async {
         let release = positions.recv().await.unwrap();
         let before_replace = get_atomic_clock_realtime().get_time_ns();
-        modify("499");
+        let command_id = modify("499");
         let b = patched.recv().await.unwrap();
         assert_eq!(b["replaces"], "A");
         if stream_first {
@@ -755,6 +761,7 @@ async fn exercise_delayed_snapshot(stream_first: bool, pending_patch: bool) {
             panic!("Expected replacement confirmation");
         };
         let expected: UnixNanos = if stream_first { TS } else { UPDATED }.parse().unwrap();
+        assert_eq!(ev.causation_id, Some(command_id));
         assert_eq!(ev.ts_event, expected);
         assert!((before_replace..=get_atomic_clock_realtime().get_time_ns()).contains(&ev.ts_init));
         stream_confirmed.notify_one();

@@ -13,12 +13,15 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_common::actor::registry::ActorEntry;
+use nautilus_live::testing::ExecutionHarness;
 use nautilus_model::{
     enums::PositionSide,
     events::{OrderEventType, order::spec::OrderReleasedSpec},
     identifiers::new_generic_spread_id,
     instruments::stubs::{option_contract_appl, option_spread},
 };
+use nautilus_trading::Strategy;
 
 use super::*;
 
@@ -79,6 +82,317 @@ async fn order_query_reports_cancellation_while_private_stream_reconnects() {
         if report.venue_order_id.as_str() == "TARGET" && report.order_status == OrderStatus::Canceled)
     );
     client.disconnect().await.unwrap();
+    server.abort();
+}
+
+fn partial_order(now: UnixNanos) -> Value {
+    let mut row = order("TARGET", false);
+    row["qty"] = json!("2");
+    row["status"] = json!("partially_filled");
+    row["filled_qty"] = json!("1");
+    row["filled_avg_price"] = json!("500");
+    row["created_at"] = json!(now.to_rfc3339());
+    row
+}
+
+fn execution(now: UnixNanos, n: u64) -> Value {
+    json!({
+        "id": format!("trade-{n}"), "order_id": "TARGET", "symbol": "SPY",
+        "side": "buy", "qty": "1", "cum_qty": n.to_string(), "price": "500",
+        "transaction_time": (now + DurationNanos::from_millis(n)).to_rfc3339()
+    })
+}
+
+#[tokio::test]
+async fn reconnect_reports_partial_status_only_after_cancel_rejection() {
+    let harness = ExecutionHarness::new(
+        "TEST-001".into(),
+        "ALPACA".into(),
+        "ALPACA-001".into(),
+        InstrumentAny::Equity(Equity {
+            id: "SPY.ALPACA".into(),
+            raw_symbol: "SPY".into(),
+            ..equity_aapl()
+        }),
+    );
+    let local = startup::accepted_order(
+        harness.trader_id(),
+        "PERIODIC-001".into(),
+        harness.account_id(),
+        harness.instrument_id(),
+        "TARGET",
+        OrderSide::Buy,
+    );
+    let id = local.client_order_id();
+    let cache = harness.cache();
+    cache
+        .borrow_mut()
+        .add_order(local.clone(), None, Some(harness.client_id()), false)
+        .unwrap();
+    harness.mark_pending_cancel(&local, Some(UUID4::new()));
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let row = partial_order(now);
+    let detail = row.clone();
+    let app = periodic_broker(json!([]))
+        .route("/v2/orders", closed_order(row.clone()))
+        .route("/v2/orders/TARGET", get(async move || Json(detail)))
+        .route(
+            "/v2/account/activities/FILL",
+            get(async move || Json(vec![execution(now, 1)])),
+        );
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut client, socket, mut events, server) =
+        connect_with_listener(app, cache.clone(), CancellationToken::new(), &ws).await;
+    let query = GenerateOrderStatusReport::new(
+        UUID4::new(),
+        0.into(),
+        Some(local.instrument_id()),
+        Some(id),
+        local.venue_order_id(),
+        None,
+        None,
+    );
+    let report = client
+        .generate_order_status_report(&query)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        drop(socket);
+        let mut socket = accept_private(&ws).await;
+        let Some(ExecutionEvent::Report(ExecutionReport::Fill(fill))) = events.recv().await else {
+            panic!("Expected a standalone fill during cancellation");
+        };
+        harness
+            .exec_engine()
+            .borrow_mut()
+            .reconcile_fill_report(&fill);
+        let current = || cache.borrow().order_owned(&id).unwrap();
+        assert_eq!(current().filled_qty(), Quantity::from(1));
+        assert_eq!(current().status(), OrderStatus::PendingCancel);
+        assert!(matches!(
+            events.recv().await,
+            Some(ExecutionEvent::Account(_))
+        ));
+
+        cancels::update(&mut socket, "order_cancel_rejected", &row).await;
+        let Some(ExecutionEvent::Order(event @ OrderEventAny::CancelRejected(_))) =
+            events.recv().await
+        else {
+            panic!("Expected a broker cancel rejection");
+        };
+        harness.exec_engine().borrow_mut().process(&event);
+        assert_eq!(current().status(), OrderStatus::PartiallyFilled);
+        drop(socket);
+        let _socket = accept_private(&ws).await;
+        assert!(matches!(events.recv().await,
+            Some(ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)))
+            if report.order_status == OrderStatus::PartiallyFilled && fills.is_empty()
+        ));
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[rstest]
+#[case::cancel(StatusCode::NO_CONTENT, "canceled", OrderStatus::Canceled)]
+#[case::fill(StatusCode::NO_CONTENT, "filled", OrderStatus::Filled)]
+#[case::timeout(
+    StatusCode::GATEWAY_TIMEOUT,
+    "partially_filled",
+    OrderStatus::PartiallyFilled
+)]
+#[tokio::test]
+async fn replacement_and_partial_fill_preserve_cancel_queries(
+    #[case] delete_status: StatusCode,
+    #[case] status: &'static str,
+    #[case] expected: OrderStatus,
+) {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let strategy = StrategyId::from("PERIODIC-001");
+    let checks = LiveExecutionEngineConfig {
+        reconciliation: false,
+        inflight_check_interval_ms: 50,
+        inflight_check_threshold_ms: 200,
+        inflight_check_retries: 5,
+        ..Default::default()
+    };
+    let (mut node, account, mut events) = periodic_node(&http, &ws, strategy, checks);
+    let cache = node.kernel().cache();
+    let id = ClientOrderId::from("TARGET");
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let local = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(node.kernel().trader_id())
+        .strategy_id(strategy)
+        .instrument_id(cache_spy(&cache))
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(2))
+        .price(Price::from("499.00"))
+        .build();
+    cache_accepted_order(&cache, local, account, "ORIGINAL".into(), now);
+
+    let (patches, mut patched) = mpsc::unbounded_channel();
+    let (deletes, mut deleted) = mpsc::unbounded_channel();
+    let (queries, mut queried) = mpsc::unbounded_channel::<oneshot::Sender<Value>>();
+    let filled = Arc::new(AtomicBool::new(false));
+    let complete = filled.clone();
+    let app = periodic_broker(json!([]))
+        .route("/v2/orders", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/orders/ORIGINAL",
+            get(async move || {
+                let mut original = order("ORIGINAL", false);
+                original["client_order_id"] = json!("TARGET");
+                original["type"] = json!("limit");
+                original["limit_price"] = json!("499.00");
+                original["qty"] = json!("2");
+                original["status"] = json!("replaced");
+                original["replaced_by"] = json!("TARGET");
+                original["created_at"] = json!(now.to_rfc3339());
+                Json(original)
+            })
+            .patch(async move |Json(body): Json<Value>| {
+                let mut successor = order("TARGET", false);
+                successor["client_order_id"] = body["client_order_id"].clone();
+                successor["type"] = json!("limit");
+                successor["limit_price"] = body["limit_price"].clone();
+                successor["qty"] = json!("2");
+                successor["replaces"] = json!("ORIGINAL");
+                successor["created_at"] = json!(now.to_rfc3339());
+                hold_response(&patches, successor.clone()).await;
+                Json(successor)
+            }),
+        )
+        .route(
+            "/v2/orders/TARGET",
+            get(async move || {
+                let (tx, rx) = oneshot::channel();
+                queries.send(tx).unwrap();
+                Json(rx.await.unwrap())
+            })
+            .delete(async move || {
+                deletes.send(()).unwrap();
+                delete_status
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                assert_eq!(q["order_id"], "TARGET");
+                let qty = if complete.load(Ordering::SeqCst) {
+                    2
+                } else {
+                    1
+                };
+                Json((1..=qty).map(|n| execution(now, n)).collect::<Vec<_>>())
+            }),
+        );
+    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let handle = node.handle();
+    let fixture = async {
+        let socket = accept_private(&ws).await;
+        wait_until_async(|| async { handle.is_running() }, Duration::from_secs(5)).await;
+        let actor = ActorEntry::<OrderObserver>::find(&strategy.inner()).unwrap();
+        let cancel = || {
+            actor
+                .step(|s| s.cancel_order(id, None, None).unwrap())
+                .unwrap();
+        };
+        actor
+            .step(|s| {
+                s.modify_order(id, None, Some(Price::from("500.00")), None, None, None)
+                    .unwrap();
+            })
+            .unwrap();
+        let (mut row, confirm) = patched.recv().await.unwrap();
+        cancel();
+        let current = || cache.borrow().order_owned(&id).unwrap();
+        wait_until_async(
+            || async { current().has_pending_cancel_command() },
+            Duration::from_secs(2),
+        )
+        .await;
+        confirm.send(()).unwrap();
+        deleted.recv().await.unwrap();
+        row["status"] = json!("partially_filled");
+        row["filled_qty"] = json!("1");
+        row["filled_avg_price"] = json!("500");
+        queried.recv().await.unwrap().send(row.clone()).unwrap();
+        assert_eq!(
+            events.fills.recv().await.unwrap().last_qty,
+            Quantity::from(1)
+        );
+        assert_eq!(current().venue_order_id(), Some("TARGET".into()));
+        assert_eq!(current().price(), Some(Price::from("500.00")));
+        assert_eq!(current().status(), OrderStatus::PendingCancel);
+
+        // Repeated partial snapshots must allow another lookup without another DELETE
+        queried.recv().await.unwrap().send(row.clone()).unwrap();
+        let reply = queried.recv().await.unwrap();
+        assert!(deleted.try_recv().is_err());
+        row["status"] = json!(status);
+        if expected == OrderStatus::Filled {
+            filled.store(true, Ordering::SeqCst);
+            row["filled_qty"] = json!("2");
+            row["filled_at"] = json!(get_atomic_clock_realtime().get_time_ns().to_rfc3339());
+        }
+        reply.send(row.clone()).unwrap();
+        if expected == OrderStatus::PartiallyFilled {
+            queried.recv().await.unwrap().send(row.clone()).unwrap();
+        }
+        wait_until_async(
+            || async { current().status() == expected },
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(!current().has_pending_cancel_command());
+        assert!(deleted.try_recv().is_err());
+        if expected == OrderStatus::PartiallyFilled {
+            assert!(
+                matches!(current().last_event(), OrderEventAny::CancelRejected(e)
+                if e.reconciliation && e.reason == "INFLIGHT_TIMEOUT")
+            );
+            cancel();
+            deleted.recv().await.unwrap();
+            row["status"] = json!("canceled");
+            queried.recv().await.unwrap().send(row).unwrap();
+        }
+        if expected == OrderStatus::Filled {
+            assert_eq!(
+                events.fills.recv().await.unwrap().last_qty,
+                Quantity::from(1)
+            );
+        } else {
+            assert_eq!(events.cancels.recv().await.unwrap().client_order_id, id);
+        }
+        assert!(events.fills.try_recv().is_err());
+        assert!(deleted.try_recv().is_err());
+        let qty = Quantity::from(if expected == OrderStatus::Filled {
+            2
+        } else {
+            1
+        });
+        assert_eq!(current().filled_qty(), qty);
+        let cache = cache.borrow();
+        let positions = cache.positions_open(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, qty);
+        handle.stop();
+        socket
+    };
+    let (result, _socket) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(node.run(), fixture)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    node.dispose();
     server.abort();
 }
 

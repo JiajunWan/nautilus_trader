@@ -202,7 +202,7 @@ impl AlpacaExecutionClient {
         })
     }
 
-    fn subscribe_reconciled_orders(&mut self) {
+    fn subscribe_order_events(&mut self) {
         if self.order_event_subscription.is_some() {
             return;
         }
@@ -210,15 +210,19 @@ impl AlpacaExecutionClient {
         let core = self.core.clone();
         let state = Arc::clone(&self.orders);
         let handler = TypedHandler::from(move |event: &OrderEventAny| {
-            let reconciled = match event {
+            // Cancel tracking follows the logical order even when its broker UUID changes.
+            let reconcile_order = match event {
                 OrderEventAny::Accepted(event) => event.reconciliation,
-                OrderEventAny::Filled(event) => event.reconciliation,
-                OrderEventAny::Canceled(event) => event.reconciliation,
-                OrderEventAny::Expired(event) => event.reconciliation,
-                OrderEventAny::Rejected(event) => event.reconciliation,
+                OrderEventAny::Filled(event) if event.reconciliation => true,
+                OrderEventAny::Canceled(event) if event.reconciliation => true,
+                OrderEventAny::Expired(event) if event.reconciliation => true,
+                OrderEventAny::Rejected(event) if event.reconciliation => true,
+                OrderEventAny::PendingCancel(_)
+                | OrderEventAny::CancelDenied(_)
+                | OrderEventAny::CancelRejected(_) => false,
                 _ => return,
             };
-            if !reconciled || event.account_id() != Some(core.account_id) {
+            if event.account_id() != Some(core.account_id) {
                 return;
             }
 
@@ -235,7 +239,8 @@ impl AlpacaExecutionClient {
             // Keep the first stream replay of a predecessor on the report path.
             let current = event.venue_order_id() == order.venue_order_id();
 
-            if !current
+            if reconcile_order
+                && !current
                 && !matches!(
                     order.events_ref().first(),
                     Some(OrderEventAny::Initialized(init)) if init.reconciliation
@@ -245,8 +250,9 @@ impl AlpacaExecutionClient {
             }
 
             match lock_state(&state) {
-                Ok(mut state) => state.observe_reconciled_order(&order, event),
-                Err(e) => log::error!("Tracking reconciled Alpaca order {id}: {e:#}"),
+                Ok(mut state) if reconcile_order => state.observe_reconciled_order(&order, event),
+                Ok(mut state) => state.sync_pending_cancel(&order),
+                Err(e) => log::error!("Tracking Alpaca order {id}: {e:#}"),
             }
         });
         msgbus::subscribe_order_events(ORDER_EVENTS_PATTERN.into(), handler.clone(), Some(10));
@@ -822,7 +828,7 @@ impl ExecutionClient for AlpacaExecutionClient {
             accounts: Arc::clone(&self.accounts),
         });
         let (settlement_tx, settlement_rx) = watch::channel(epoch);
-        self.subscribe_reconciled_orders();
+        self.subscribe_order_events();
         if let Err(error) = self.tasks.spawn_named(
             "trade_updates",
             Arc::clone(&task).run(
@@ -1692,9 +1698,7 @@ async fn lookup_replacement(
     }
 
     let matches_request = |row: &BrokerOrder| {
-        row.client_order_id == alias
-            && row.replaces.as_deref() == Some(predecessor.as_str())
-            && row.id != predecessor.as_str()
+        row.matches_replacement(predecessor, alias) && row.id != predecessor.as_str()
     };
     let successor = match linked.filter(matches_request) {
         Some(row) => Some(row),
