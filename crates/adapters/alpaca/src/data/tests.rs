@@ -1004,6 +1004,55 @@ async fn historical_bar_windows_match_a_single_request(#[case] symbol: &str) {
     assert_eq!(parts, whole);
 }
 
+#[rstest]
+#[case::stock("SPY.ALPACA-1-HOUR-LAST-EXTERNAL")]
+#[case::option("SPY261127C00690000.ALPACA-1-HOUR-LAST-EXTERNAL")]
+#[case::index("SPX.ALPACA-1-HOUR-INDEX-EXTERNAL")]
+#[tokio::test]
+async fn historical_bars_exclude_the_open_period(
+    #[case] bar_type: BarType,
+    #[values(false, true)] future_end: bool,
+) {
+    let (mut cfg, mut requests, mut events) = fixture().await;
+    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
+    cfg.index_symbols = vec!["SPX".into()];
+    let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    let hour = jiff::SignedDuration::from_hours(1);
+    let current_open = Timestamp::now() - jiff::SignedDuration::from_mins(30);
+    let end = future_end.then_some(current_open + hour);
+    let request = RequestBars::new(
+        bar_type,
+        None,
+        end,
+        None,
+        None,
+        UUID4::new(),
+        0.into(),
+        None,
+    );
+    client.request_bars(request).unwrap();
+
+    let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let bar = |time: Timestamp| json!({"t":time.to_string(),"o":1,"h":1,"l":1,"c":1,"v":1});
+    let rows = [bar(current_open - hour), bar(current_open)];
+    let body = match uri.path() {
+        "/v2/stocks/SPY/bars" => json!({"bars": rows}),
+        "/v1beta1/options/bars" | "/v1beta1/indices/bars" => {
+            json!({"bars": {(bar_type.instrument_id().symbol.as_str()): rows}})
+        }
+        path => panic!("unexpected path {path}"),
+    };
+    reply.send((StatusCode::OK, Json(body))).unwrap();
+    let Some(DataEvent::Response(DataResponse::Bars(response))) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("expected historical bars");
+    };
+    assert_eq!(response.end, end.map(UnixNanos::from));
+    assert_eq!(response.data.len(), 1);
+    assert_eq!(response.data[0].ts_init, UnixNanos::from(current_open));
+}
+
 #[tokio::test]
 async fn historical_bars_clip_each_page_before_counting_the_limit() {
     let (mut cfg, mut requests, mut events) = fixture().await;

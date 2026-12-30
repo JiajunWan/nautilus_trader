@@ -830,6 +830,9 @@ impl DataClient for AlpacaDataClient {
 
         let start = datetime_to_unix_nanos(request.start);
         let end = datetime_to_unix_nanos(request.end);
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let closed_by = end.unwrap_or(now).min(now);
+
         // Include the first bar's open and keep the full last aggregation period
         let spec = self.history(
             request
@@ -854,8 +857,8 @@ impl DataClient for AlpacaDataClient {
             };
             let parse = |row: StockBar| {
                 let bar = row.bar(bar_type, precision, None)?;
-                let in_window = start.is_none_or(|ts| bar.ts_init >= ts)
-                    && end.is_none_or(|ts| bar.ts_init <= ts);
+                let in_window =
+                    start.is_none_or(|ts| bar.ts_init >= ts) && bar.ts_init <= closed_by;
                 Ok(in_window.then_some(bar))
             };
             let runs = if option || index {
