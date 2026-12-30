@@ -123,11 +123,12 @@ use super::{
 use crate::{
     common::{
         consts::{
-            OKX_FIELD_SCODE, OKX_FIELD_SMSG, OKX_HTTP_URL, OKX_NAUTILUS_BROKER_ID,
-            OKX_POST_ONLY_CANCEL_REASON, OKX_POST_ONLY_CANCEL_SOURCE, OKX_SUPPORTED_ORDER_TYPES,
-            okx_algo_target_currency, okx_market_target_currency, okx_reduce_only_wire_value,
-            spot_trade_quote_ccy_wire_value, validate_algo_trigger_type,
-            validate_order_time_in_force, validate_regular_order_params,
+            OKX_FIELD_SCODE, OKX_FIELD_SMSG, OKX_HTTP_CANCEL_BATCH_SIZE, OKX_HTTP_URL,
+            OKX_NAUTILUS_BROKER_ID, OKX_POST_ONLY_CANCEL_REASON, OKX_POST_ONLY_CANCEL_SOURCE,
+            OKX_SUPPORTED_ORDER_TYPES, okx_algo_target_currency, okx_market_target_currency,
+            okx_reduce_only_wire_value, spot_trade_quote_ccy_wire_value,
+            validate_algo_trigger_type, validate_order_time_in_force,
+            validate_regular_order_params,
         },
         credential::Credential,
         enums::{
@@ -382,6 +383,7 @@ fn retry_after(headers: &HashMap<String, String>, now: Timestamp) -> Option<Dura
     if delay.is_none() {
         log::warn!("Invalid OKX response header {RETRY_AFTER_HEADER}={value:?}");
     }
+
     delay
 }
 
@@ -869,6 +871,7 @@ mod tests {
     ) {
         // One trade a millisecond: three pages reach 300 ms back, the start is a day back
         let now_ms = Timestamp::now().as_millisecond();
+
         let router = axum::Router::new().route(
             "/api/v5/market/history-trades",
             axum::routing::get(
@@ -879,6 +882,7 @@ mod tests {
                         .get("after")
                         .and_then(|s| s.parse::<i64>().ok())
                         .unwrap_or(1_000_001);
+
                     let data: Vec<serde_json::Value> = (1..=100)
                         .map(|i| below - i)
                         .map(|id| {
@@ -892,10 +896,12 @@ mod tests {
                             })
                         })
                         .collect();
+
                     axum::Json(serde_json::json!({"code": "0", "msg": "", "data": data}))
                 },
             ),
         );
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -974,15 +980,18 @@ mod tests {
                 ])
             })
             .collect();
+
         let route = axum::routing::get(
             move |axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>| {
                 let candles = candles.clone();
+
                 async move {
                     let after = params.get("after").map(|v| v.parse::<i64>().unwrap());
                     let before = params.get("before").map(|v| v.parse::<i64>().unwrap());
                     let limit = params
                         .get("limit")
                         .map_or(100, |v| v.parse::<usize>().unwrap());
+
                     let data: Vec<serde_json::Value> = candles
                         .into_iter()
                         .filter(|c| {
@@ -991,10 +1000,12 @@ mod tests {
                         })
                         .take(limit)
                         .collect();
+
                     axum::Json(serde_json::json!({"code": "0", "msg": "", "data": data}))
                 }
             },
         );
+
         let router = axum::Router::new()
             .route("/api/v5/market/candles", route.clone())
             .route("/api/v5/market/history-candles", route);
@@ -1045,6 +1056,9 @@ pub static OKX_REST_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
 });
 
 const OKX_GLOBAL_RATE_KEY: &str = "okx:global";
+
+const OKX_HTTP_CANCEL_BATCHES_PER_WINDOW: usize = 300 / OKX_HTTP_CANCEL_BATCH_SIZE;
+const OKX_HTTP_CANCEL_WINDOW: Duration = Duration::from_secs(2);
 
 // OKX returns at most 100 records per page for order, fill, and algo endpoints
 const OKX_PAGE_SIZE: usize = 100;
@@ -1621,11 +1635,13 @@ impl OKXRawHttpClient {
                 OKXHttpError::RequestSerialization(format!("Failed to serialize params: {e}"))
             })?
             .unwrap_or_default();
+
         let full_path = if query_string.is_empty() {
             path.to_string()
         } else {
             format!("{path}?{query_string}")
         };
+
         let url = format!("{}{full_path}", self.base_url);
         // Pre-compute rate limit keys once outside the retry closure
         let rate_keys: Vec<String> = Self::rate_limit_keys(path)
@@ -1700,6 +1716,7 @@ impl OKXRawHttpClient {
                     | "/api/v5/trade/amend-order"
                     | "/api/v5/trade/amend-batch-orders"
                     | "/api/v5/trade/amend-algos"
+                    | "/api/v5/trade/cancel-batch-orders"
                     | "/api/v5/trade/cancel-algos"
                     | "/api/v5/trade/cancel-advance-algos"
                     | "/api/v5/sprd/order"
@@ -3053,6 +3070,7 @@ impl OKXHttpClient {
                 m.insert(inst.raw_symbol().inner(), inst.clone());
             }
         });
+
         self.cache_initialized.store(true, Ordering::Release);
     }
 
@@ -3247,7 +3265,6 @@ impl OKXHttpClient {
         let mut params = SetPositionModeParamsBuilder::default();
         params.pos_mode(position_mode);
         let params = params.build().map_err(|e| anyhow::anyhow!(e))?;
-
         match self.inner.set_position_mode(params).await {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -3262,6 +3279,7 @@ impl OKXHttpClient {
                     );
                     return Ok(()); // Gracefully handle this case
                 }
+
                 anyhow::bail!(e)
             }
         }
@@ -3399,11 +3417,11 @@ impl OKXHttpClient {
                     .map_err(|e| anyhow::anyhow!(e))?;
                 event_instruments.append(&mut page);
             }
+
             event_instruments
         } else {
             let mut params = GetInstrumentsParamsBuilder::default();
             params.inst_type(instrument_type);
-
             if let Some(family) = instrument_family.clone() {
                 params.inst_family(family);
             }
@@ -3722,6 +3740,7 @@ impl OKXHttpClient {
         let symbol = instrument_id.symbol.inner().as_str();
         let inst_family = extract_inst_family(symbol)?.to_string();
         let exp_time = Self::option_summary_exp_time(symbol)?;
+
         let summaries = self
             .inner
             .get_option_summary(GetOptionSummaryParams {
@@ -3744,6 +3763,7 @@ impl OKXHttpClient {
                     return Ok(None);
                 }
             };
+
             return Price::from_decimal(decimal).map(Some).map_err(Into::into);
         }
 
@@ -3922,10 +3942,12 @@ impl OKXHttpClient {
         let inst = self.instrument_from_cache_by_id(instrument_id)?;
         let price_precision = inst.price_precision();
         let size_precision = inst.size_precision();
+
         let params = GetRpiOrderBookParams {
             inst_id: instrument_id.symbol.to_string(),
             sz: depth,
         };
+
         let resp = self
             .inner
             .get_rpi_order_book(params)
@@ -3945,6 +3967,7 @@ impl OKXHttpClient {
         }
 
         let bids_len = snapshot.bids.len();
+
         for (i, level) in snapshot.asks.iter().enumerate() {
             let price = Price::from_decimal_dp(level.0, price_precision)?;
             let size = Quantity::from_decimal_dp(level.1, size_precision)?;
@@ -3997,10 +4020,10 @@ impl OKXHttpClient {
         let mut deltas = Vec::with_capacity(total_levels + 1);
 
         let mut clear = OrderBookDelta::clear(instrument_id, 0, ts_event, ts_event);
-
         if total_levels == 0 {
             clear.flags |= RecordFlag::F_LAST as u8;
         }
+
         deltas.push(clear);
 
         let mut processed = 0_usize;
@@ -4011,10 +4034,10 @@ impl OKXHttpClient {
             let order = BookOrder::new(OrderSide::Buy, price, size, i as u64);
             processed += 1;
             let mut flags = RecordFlag::F_SNAPSHOT as u8;
-
             if processed == total_levels {
                 flags |= RecordFlag::F_LAST as u8;
             }
+
             deltas.push(OrderBookDelta::new(
                 instrument_id,
                 BookAction::Add,
@@ -4034,10 +4057,10 @@ impl OKXHttpClient {
             let order = BookOrder::new(OrderSide::Sell, price, size, (bids_len + i) as u64);
             processed += 1;
             let mut flags = RecordFlag::F_SNAPSHOT as u8;
-
             if processed == total_levels {
                 flags |= RecordFlag::F_LAST as u8;
             }
+
             deltas.push(OrderBookDelta::new(
                 instrument_id,
                 BookAction::Add,
@@ -4150,7 +4173,6 @@ impl OKXHttpClient {
             (Some(start), Some(oldest)) if limit.is_none() => {
                 let start_ns = start.as_nanosecond();
                 let oldest_ns = i128::from(oldest.ts_event.as_u64());
-
                 if resp.len() >= OKX_FUNDING_PAGE_SIZE && oldest_ns > start_ns {
                     OKXHistoryCoverage::Truncated
                 } else if let Some(interval_mins) = rates.get(1).and_then(|rate| rate.interval)
@@ -4416,6 +4438,7 @@ impl OKXHttpClient {
                     // This allows historical backfills to paginate through empty prelude
                     if unique_count > 0 {
                         consecutive_empty_pages += 1;
+
                         if consecutive_empty_pages >= MAX_CONSECUTIVE_EMPTY {
                             log::debug!(
                                 "Stopping: {consecutive_empty_pages} consecutive pages with no trades in range after collecting {unique_count} trades"
@@ -4423,6 +4446,7 @@ impl OKXHttpClient {
                             break;
                         }
                     }
+
                     // No unique trades on page, use raw response for cursor
                     raw.last().map(|t| {
                         let id = t.trade_id.to_string();
@@ -4442,6 +4466,7 @@ impl OKXHttpClient {
                         );
                         id
                     });
+
                     page_trades.reverse();
                     page_results.push(page_trades);
                     consecutive_empty_pages = 0;
@@ -4472,7 +4497,6 @@ impl OKXHttpClient {
             );
 
             let mut out: Vec<TradeTick> = Vec::new();
-
             for page in page_results.into_iter().rev() {
                 out.extend(page);
             }
@@ -4527,7 +4551,6 @@ impl OKXHttpClient {
 
         // OKX returns newest-first, reverse to oldest-first
         trades.reverse();
-
         if let Some(lim) = limit
             && lim > 0
             && trades.len() > lim as usize
@@ -4668,6 +4691,7 @@ impl OKXHttpClient {
 
         let spec = bar_type.spec();
         let step = spec.step.get();
+
         let bar_param = match spec.aggregation {
             BarAggregation::Second => format!("{step}s"),
             BarAggregation::Minute => format!("{step}m"),
@@ -4687,6 +4711,7 @@ impl OKXHttpClient {
             BarAggregation::Month => (step as i64) * 30 * 86_400_000,
             _ => unreachable!("Unsupported aggregation should have been caught above"),
         };
+
         let slot_ns: i64 = slot_ms * 1_000_000;
 
         let mode = match (start, end) {
@@ -4705,15 +4730,16 @@ impl OKXHttpClient {
         // an approximate 30 days, so months step back two slots to cover 31-day months
         let is_month = spec.aggregation == BarAggregation::Month;
         let lookback_ms = if is_month { 2 * slot_ms } else { slot_ms };
+
         // The shortest bar length: the earliest bar in the window closes within it of the start
         let min_slot_ns = if is_month {
             (step as i64) * 28 * 86_400_000 * 1_000_000
         } else {
             slot_ns
         };
+
         let start_ms = start.map(|s| {
             let ms = s.as_millisecond();
-
             if slot_ms > 0 {
                 ((ms / slot_ms) * slot_ms)
                     .saturating_sub(lookback_ms)
@@ -4741,6 +4767,7 @@ impl OKXHttpClient {
             Mode::Range => end_ms.or(Some(now_ms)), // Upper bound: bars < end
             _ => None,
         };
+
         let mut before_ms: Option<i64> = match mode {
             Mode::Backward => end_ms.map(|v| v.saturating_sub(1)),
             Mode::Range => start_ms.map(|v| v.saturating_sub(1)),
@@ -4793,6 +4820,7 @@ impl OKXHttpClient {
             } else {
                 now_ms
             };
+
             // Choose endpoint based on how old the data is:
             // - Use regular endpoint for recent data (< 1 hour old)
             // - Use history endpoint for older data (> 1 hour old)
@@ -4801,7 +4829,6 @@ impl OKXHttpClient {
             let age_ms = now_ms.saturating_sub(pivot_ms);
             let age_hours = age_ms / (60 * 60 * 1000);
             let using_history = age_hours > 1; // Use history if data is > 1 hour old
-
             let page_ceiling = if using_history { 100 } else { 300 };
             let remaining = limit
                 .filter(|&l| l > 0) // Treat limit=0 as no limit
@@ -4884,6 +4911,7 @@ impl OKXHttpClient {
                         if progressless_loops >= 3 {
                             break;
                         }
+
                         continue;
                     } else {
                         raw = raw2;
@@ -4912,6 +4940,7 @@ impl OKXHttpClient {
 
             // Parse, oldest → newest
             let mut page: Vec<Bar> = Vec::with_capacity(raw.len());
+
             for r in &raw {
                 let bar = parse_historical_candlestick(
                     r,
@@ -4923,8 +4952,10 @@ impl OKXHttpClient {
                 if r.8 != "1" {
                     unconfirmed.push(bar.ts_event);
                 }
+
                 page.push(bar);
             }
+
             page.reverse();
 
             let page_oldest_ms = page.first().map(|b| b.ts_event.as_i64() / 1_000_000);
@@ -4955,7 +4986,6 @@ impl OKXHttpClient {
 
             // Track contribution for progress guard
             let contribution;
-
             if out.is_empty() {
                 contribution = filtered.len();
                 out = filtered;
@@ -4965,6 +4995,7 @@ impl OKXHttpClient {
                         if let Some(first) = out.first() {
                             filtered.retain(|b| b.ts_event < first.ts_event);
                         }
+
                         contribution = filtered.len();
                         if contribution != 0 {
                             let mut new_out = Vec::with_capacity(out.len() + filtered.len());
@@ -4979,6 +5010,7 @@ impl OKXHttpClient {
                             if let Some(first) = out.first() {
                                 filtered.retain(|b| b.ts_event < first.ts_event);
                             }
+
                             contribution = filtered.len();
                             if contribution != 0 {
                                 let mut new_out = Vec::with_capacity(out.len() + filtered.len());
@@ -4991,6 +5023,7 @@ impl OKXHttpClient {
                             if let Some(last) = out.last() {
                                 filtered.retain(|b| b.ts_event > last.ts_event);
                             }
+
                             contribution = filtered.len();
                             out.extend(filtered);
                         }
@@ -5091,6 +5124,7 @@ impl OKXHttpClient {
 
             if !raw.is_empty() {
                 let mut page: Vec<Bar> = Vec::with_capacity(raw.len());
+
                 for r in &raw {
                     let bar = parse_historical_candlestick(
                         r,
@@ -5102,8 +5136,10 @@ impl OKXHttpClient {
                     if r.8 != "1" {
                         unconfirmed.push(bar.ts_event);
                     }
+
                     page.push(bar);
                 }
+
                 page.reverse();
                 out = page
                     .into_iter()
@@ -5130,6 +5166,7 @@ impl OKXHttpClient {
             && let Some(sns) = start_ns
         {
             let lower = sns.saturating_sub(slot_ns);
+
             while out.first().is_some_and(|b| b.ts_event.as_i64() < lower) {
                 out.remove(0);
             }
@@ -5145,6 +5182,7 @@ impl OKXHttpClient {
         }
 
         let limited = limit.is_some_and(|lim| lim > 0 && out.len() >= lim as usize);
+
         let coverage = if truncated {
             OKXHistoryCoverage::Truncated
         } else if !limited
@@ -5250,18 +5288,18 @@ impl OKXHttpClient {
 
         let mut history_base = GetOrderHistoryParamsBuilder::default();
         history_base.inst_type(instrument_type);
-
         if let Some(instrument_id) = instrument_id.as_ref() {
             history_base.inst_id(instrument_id.symbol.inner().to_string());
         }
+
         let history_base = history_base.build().map_err(|e| anyhow::anyhow!(e))?;
 
         let mut pending_base = GetOrderListParamsBuilder::default();
         pending_base.inst_type(instrument_type);
-
         if let Some(instrument_id) = instrument_id.as_ref() {
             pending_base.inst_id(instrument_id.symbol.inner().to_string());
         }
+
         let pending_base = pending_base.build().map_err(|e| anyhow::anyhow!(e))?;
 
         let (pending, history) = if open_only {
@@ -5443,11 +5481,13 @@ impl OKXHttpClient {
         let params = params_builder
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to build order detail params: {e}"))?;
+
         let orders = match self.inner.get_order(params).await {
             Ok(orders) => orders,
             Err(e) if e.is_order_not_found() => return Ok(None),
             Err(e) => return Err(e.into()),
         };
+
         let order = match orders.as_slice() {
             [] => return Ok(None),
             [order] => order,
@@ -5904,7 +5944,6 @@ impl OKXHttpClient {
         for _ in 0..max_pages {
             let mut params = base.clone();
             params.after = cursor.take();
-
             let page = match history {
                 FillHistory::Recent => self.inner.get_fills(params).await,
                 FillHistory::Extended => self.inner.get_fills_history(params).await,
@@ -6773,7 +6812,6 @@ impl OKXHttpClient {
     ) -> Result<OKXPlaceOrderResponse, OKXHttpError> {
         let resp = self.inner.place_spread_order(request).await?;
         let item = resp.into_iter().next().ok_or(OKXHttpError::EmptyResponse)?;
-
         if let Some(ref code) = item.s_code
             && code != OKX_SUCCESS_CODE
         {
@@ -6795,7 +6833,6 @@ impl OKXHttpClient {
     ) -> Result<OKXCancelOrderResponse, OKXHttpError> {
         let resp = self.inner.cancel_spread_order(request).await?;
         let item = resp.into_iter().next().ok_or(OKXHttpError::EmptyResponse)?;
-
         if let Some(ref code) = item.s_code
             && code != OKX_SUCCESS_CODE
         {
@@ -6840,6 +6877,7 @@ impl OKXHttpClient {
         }
 
         let ord_id = venue_order_id.as_ref().map(ToString::to_string);
+
         let cl_ord_id = if venue_order_id.is_none() {
             client_order_id.as_ref().map(|id| id.as_str().to_string())
         } else {
@@ -6858,9 +6896,9 @@ impl OKXHttpClient {
             ord_id,
             cl_ord_id,
         };
+
         let mut resp = self.cancel_orders(vec![request]).await?;
         let item = resp.pop().ok_or(OKXHttpError::EmptyResponse)?;
-
         if let Some(ref code) = item.s_code
             && code != OKX_SUCCESS_CODE
         {
@@ -6871,11 +6909,24 @@ impl OKXHttpClient {
         Ok(item)
     }
 
-    /// Cancels all open orders for an instrument via HTTP.
+    /// Submits HTTP cancellation requests for pending regular or spread orders on an instrument.
+    ///
+    /// Routes spread instruments to [`Self::cancel_all_spread_orders`]. For other
+    /// instruments, looks up the cached instrument and reads its pending regular orders
+    /// in one paginated pass before sending sequential batches of up to 20.
+    /// After each full group of 300 orders, waits two seconds from the last acknowledgment
+    /// before sending the next batch.
+    ///
+    /// Returns per-order responses in batch response order, including rejected items
+    /// from partially successful batches. Check each `s_code` for its request outcome
+    /// and query order state to confirm cancellation.
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails.
+    /// Returns an error if instrument validation or a request fails.
+    ///
+    /// Stops at the first request error and discards accumulated responses. Any batch
+    /// already attempted, including the batch that returned the error, may have reached OKX.
     pub async fn cancel_all_orders(
         &self,
         instrument_id: InstrumentId,
@@ -6901,26 +6952,37 @@ impl OKXHttpClient {
             .paginate_orders_pending(&pending_base, None)
             .await
             .map_err(|e| OKXHttpError::ValidationError(e.to_string()))?;
-        let requests = pending
-            .items
-            .into_iter()
-            .map(|order| OKXCancelOrderRequest {
-                inst_id: order.inst_id.to_string(),
-                inst_id_code: None,
-                ord_id: if order.ord_id.is_empty() {
-                    None
-                } else {
-                    Some(order.ord_id.to_string())
-                },
-                cl_ord_id: if order.ord_id.is_empty() && !order.cl_ord_id.is_empty() {
-                    Some(order.cl_ord_id.to_string())
-                } else {
-                    None
-                },
-            })
-            .collect();
 
-        self.cancel_orders(requests).await
+        let mut responses = Vec::with_capacity(pending.items.len());
+
+        for (index, chunk) in pending.items.chunks(OKX_HTTP_CANCEL_BATCH_SIZE).enumerate() {
+            if index > 0 && index.is_multiple_of(OKX_HTTP_CANCEL_BATCHES_PER_WINDOW) {
+                tokio::select! {
+                    biased;
+                    () = self.cancellation_token().cancelled() => {}
+                    () = time::sleep(OKX_HTTP_CANCEL_WINDOW) => {}
+                }
+            }
+
+            let requests = chunk
+                .iter()
+                .map(|order| {
+                    let has_venue_order_id = !order.ord_id.is_empty();
+
+                    OKXCancelOrderRequest {
+                        inst_id: order.inst_id.to_string(),
+                        inst_id_code: None,
+                        ord_id: has_venue_order_id.then(|| order.ord_id.to_string()),
+                        cl_ord_id: (!has_venue_order_id && !order.cl_ord_id.is_empty())
+                            .then(|| order.cl_ord_id.to_string()),
+                    }
+                })
+                .collect();
+
+            responses.extend(self.cancel_orders(requests).await?);
+        }
+
+        Ok(responses)
     }
 
     /// Cancels multiple regular orders via HTTP in a single request.
@@ -7039,7 +7101,6 @@ impl OKXHttpClient {
             .await?;
 
         let item = resp.into_iter().next().ok_or(OKXHttpError::EmptyResponse)?;
-
         if let Some(ref code) = item.s_code
             && code != "0"
         {
@@ -7335,6 +7396,7 @@ impl OKXHttpClient {
         }
 
         let side = OKXSide::from(order_side);
+
         let pos_side = position_side.map(Into::into).or({
             if matches!(
                 instrument_type,
@@ -7892,7 +7954,6 @@ impl OKXHttpClient {
 
         if has_specific_lookup {
             let mut params_builder = GetAlgoOrderParamsBuilder::default();
-
             if let Some(algo_id) = algo_id {
                 params_builder.algo_id(algo_id);
             }
@@ -7904,6 +7965,7 @@ impl OKXHttpClient {
             let params = params_builder
                 .build()
                 .map_err(|e| anyhow::anyhow!(format!("Failed to build algo order params: {e}")))?;
+
             let mut orders = match self.inner.get_algo_order(params).await {
                 Ok(orders) => orders,
                 Err(e) if e.is_order_not_found() => {
@@ -7966,6 +8028,7 @@ impl OKXHttpClient {
                 state,
                 Some(OKXAlgoOrderStatus::Live | OKXAlgoOrderStatus::Pause)
             );
+
         let history_states: &[OKXAlgoOrderStatus] = match state {
             None => &[
                 OKXAlgoOrderStatus::Effective,
@@ -7996,7 +8059,6 @@ impl OKXHttpClient {
             let mut params_builder = GetAlgoOrdersParamsBuilder::default();
             params_builder.inst_type(inst_type);
             params_builder.ord_type(ord_type);
-
             if let Some(inst_id) = instrument_id {
                 params_builder.inst_id(inst_id.symbol.inner().to_string());
             }
@@ -8007,6 +8069,7 @@ impl OKXHttpClient {
 
             if query_pending {
                 let remaining = limit.map(|l| (l as usize).saturating_sub(reports.len()));
+
                 let pending_sweep = match self
                     .paginate_algo_pending(&params, remaining, require_complete_active_coverage)
                     .await
@@ -8024,9 +8087,9 @@ impl OKXHttpClient {
                     ))
                     .into());
                 }
+
                 complete &= pending_sweep.complete;
                 let mut pending = pending_sweep.items;
-
                 if let Some(state) = state {
                     pending.retain(|order| order.state == state);
                 }
@@ -8066,6 +8129,7 @@ impl OKXHttpClient {
                     ))
                     .into());
                 }
+
                 complete &= pending_reports_complete;
 
                 if let Some(lim) = limit
@@ -8104,9 +8168,9 @@ impl OKXHttpClient {
                     }
                     Err(e) => return Err(e),
                 };
+
                 complete &= history_sweep.complete;
                 let mut history = history_sweep.items;
-
                 if let Some(state) = state {
                     history.retain(|order| order.state == state);
                 }
@@ -8263,6 +8327,7 @@ impl OKXHttpClient {
             // An unknown pending state cannot establish that the order is terminal
             let may_be_open =
                 active || (from_pending_source && order.state == OKXAlgoOrderStatus::Unknown);
+
             if !may_be_open && report_ts_outside_window(order.u_time, start_ns, end_ns) {
                 continue;
             }
@@ -8656,14 +8721,17 @@ impl OKXHttpClient {
         let params = params_builder
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to build spread order detail params: {e}"))?;
+
         let orders = match self.inner.get_spread_order(params).await {
             Ok(orders) => orders,
             Err(e) if e.is_order_not_found() => return Ok(None),
             Err(e) => return Err(e.into()),
         };
+
         let Some(order) = orders.into_iter().next() else {
             return Ok(None);
         };
+
         let ts_init = self.generate_ts_init();
         let report = parse_spread_order_status_report(
             &order,
@@ -8951,6 +9019,7 @@ fn parse_http_algo_order(
     } else {
         order.ord_id.clone()
     };
+
     let ord_px = if order.ord_px.is_empty() {
         "-1".to_string()
     } else {

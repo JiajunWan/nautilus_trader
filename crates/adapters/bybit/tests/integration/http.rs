@@ -29,7 +29,7 @@ use ahash::AHashMap;
 use axum::{
     Router,
     extract::{Query, State},
-    http::StatusCode,
+    http::{Method, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
 };
@@ -1454,47 +1454,188 @@ async fn start_test_server()
 #[case::orderbook_snapshot(RequiredInstrumentCachePath::OrderbookSnapshot)]
 #[case::bars(RequiredInstrumentCachePath::Bars)]
 #[tokio::test]
-async fn test_public_market_data_request_missing_cached_instrument_returns_lookup_error(
+async fn test_public_market_data_request_requires_exact_cached_instrument(
     #[case] path: RequiredInstrumentCachePath,
+    #[values("missing", "foreign_cache", "foreign_request", "wrong_product")] request_case: &str,
 ) {
-    let client = BybitHttpClient::new(
-        Some("http://127.0.0.1:9".to_string()),
-        1,
-        0,
-        1,
-        1,
-        5_000,
-        None,
-    )
-    .unwrap();
-    let instrument_id = InstrumentId::new(Symbol::from("BTCUSDT-LINEAR"), *BYBIT_VENUE);
+    let (addr, _state) = start_test_server().await.unwrap();
+    let client =
+        BybitHttpClient::new(Some(format!("http://{addr}")), 2, 0, 1, 1, 5_000, None).unwrap();
+    let bybit_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+    let foreign_id = InstrumentId::from("BTCUSDT-LINEAR.OTHER");
+
+    if request_case != "missing" {
+        let mut instruments = client
+            .request_instruments(BybitProductType::Linear, Some("BTCUSDT".to_string()), None)
+            .await
+            .unwrap();
+
+        let InstrumentAny::CryptoPerpetual(instrument) = &mut instruments[0] else {
+            panic!("expected a perpetual fixture");
+        };
+
+        assert_eq!(instrument.id(), bybit_id);
+
+        if request_case != "wrong_product" {
+            instrument.id = foreign_id;
+        }
+
+        client.cache_instruments(&instruments);
+    }
+
+    let instrument_id = if request_case == "foreign_request" {
+        foreign_id
+    } else {
+        bybit_id
+    };
+
+    let product = if request_case == "wrong_product" {
+        BybitProductType::Spot
+    } else {
+        BybitProductType::Linear
+    };
 
     let result = match path {
         RequiredInstrumentCachePath::Trades => client
-            .request_trades(BybitProductType::Linear, instrument_id, None)
+            .request_trades(product, instrument_id, None)
             .await
             .map(|_| ()),
         RequiredInstrumentCachePath::FundingRates => client
-            .request_funding_rates(BybitProductType::Linear, instrument_id, None, None, None)
+            .request_funding_rates(product, instrument_id, None, None, None)
             .await
             .map(|_| ()),
         RequiredInstrumentCachePath::OrderbookSnapshot => client
-            .request_orderbook_snapshot(BybitProductType::Linear, instrument_id, None)
+            .request_orderbook_snapshot(product, instrument_id, None)
             .await
             .map(|_| ()),
         RequiredInstrumentCachePath::Bars => {
-            let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+            let bar_type =
+                BarType::from(format!("{instrument_id}-1-MINUTE-LAST-EXTERNAL").as_str());
             client
-                .request_bars(BybitProductType::Linear, bar_type, None, None, None, true)
+                .request_bars(product, bar_type, None, None, Some(1), true)
                 .await
                 .map(|_| ())
         }
     };
 
-    assert_eq!(
-        result.unwrap_err().to_string(),
+    let expected = if request_case == "wrong_product" {
+        "Bybit instrument BTCUSDT-LINEAR.BYBIT does not match requested category 'spot'".to_string()
+    } else {
         InstrumentLookupError::not_found(instrument_id).to_string()
-    );
+    };
+
+    assert_eq!(result.unwrap_err().to_string(), expected);
+}
+
+#[rstest]
+#[case::spot(
+    BybitProductType::Spot,
+    "spot",
+    "BTCUSDT",
+    &[
+        (None, None),
+        (Some(200), Some(200)),
+        (Some(201), Some(201)),
+        (Some(1_000), Some(1_000)),
+        (Some(1_001), Some(1_000)),
+    ]
+)]
+#[case::linear(
+    BybitProductType::Linear,
+    "linear",
+    "BTCUSDT",
+    &[
+        (None, None),
+        (Some(500), Some(500)),
+        (Some(501), Some(501)),
+        (Some(1_000), Some(1_000)),
+        (Some(1_001), Some(1_000)),
+    ]
+)]
+#[case::inverse(
+    BybitProductType::Inverse,
+    "inverse",
+    "BTCUSD",
+    &[
+        (None, None),
+        (Some(500), Some(500)),
+        (Some(501), Some(501)),
+        (Some(1_000), Some(1_000)),
+        (Some(1_001), Some(1_000)),
+    ]
+)]
+#[case::option(
+    BybitProductType::Option,
+    "option",
+    "ETH-26JUN26-16000-P",
+    &[(None, None), (Some(25), Some(25)), (Some(26), Some(25))]
+)]
+#[tokio::test]
+async fn test_request_orderbook_snapshot_depth_limits(
+    #[case] product_type: BybitProductType,
+    #[case] category: &'static str,
+    #[case] symbol: &'static str,
+    #[case] limits: &[(Option<u32>, Option<u32>)],
+) {
+    let queries = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let app = Router::new()
+        .route("/v5/market/instruments-info", get(handle_get_instruments))
+        .route(
+            "/v5/market/orderbook",
+            get({
+                let queries = queries.clone();
+                move |method: Method, Query(params): Query<HashMap<String, String>>| {
+                    let queries = queries.clone();
+                    async move {
+                        queries.lock().await.push((method, params));
+                        StatusCode::BAD_REQUEST
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = BybitHttpClient::new(Some(base_url), 5, 0, 1, 1, 5_000, None).unwrap();
+    let instruments = client
+        .request_instruments(product_type, Some(symbol.to_string()), None)
+        .await
+        .unwrap();
+    let instrument_id = instruments
+        .iter()
+        .find(|instrument| instrument.raw_symbol().as_str() == symbol)
+        .unwrap()
+        .id();
+
+    let mut expected = Vec::new();
+
+    for &(limit, expected_limit) in limits {
+        let error = client
+            .request_orderbook_snapshot(product_type, instrument_id, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<BybitHttpError>(),
+            Some(BybitHttpError::UnexpectedStatus { status: 400, .. })
+        ));
+
+        let mut params = HashMap::from([
+            ("category".to_string(), category.to_string()),
+            ("symbol".to_string(), symbol.to_string()),
+        ]);
+
+        if let Some(expected_limit) = expected_limit {
+            params.insert("limit".to_string(), expected_limit.to_string());
+        }
+
+        expected.push((Method::GET, params));
+    }
+
+    server.abort();
+    assert_eq!(*queries.lock().await, expected);
 }
 
 #[rstest]

@@ -101,6 +101,19 @@ When Bybit provides a `tags` array for a linear or inverse instrument, the adapt
 as `instrument.info["tags"]`. The metadata preserves tag values, their order, and empty arrays.
 When the data client accepts a definition with changed tags, it publishes an instrument update.
 
+## Market data requests
+
+Recent trade requests return a sample of up to 60 trades for Spot and 1,000 for other products.
+NautilusTrader applies any requested time bounds to that sample.
+[Bybit recent trades](https://bybit-exchange.github.io/docs/v5/market/recent-trade)
+
+Historical bar requests require the `LAST` price type. The adapter rejects unsupported price types
+before sending a request to Bybit. The [Bybit trade kline endpoint](https://bybit-exchange.github.io/docs/v5/market/kline)
+returns aggregated candles over a time range for Spot, Linear, and Inverse.
+
+The data client completes an accepted request with its original ID. Failed instrument list,
+trade, bar, and funding rate requests can include validated rows in the failure response.
+
 ## Reconciliation
 
 `BybitExecutionClientConfig.load_ids` limits reconciliation to the listed instrument IDs.

@@ -246,8 +246,8 @@ ownership; the manager can conservatively skip position reconciliation when thei
 reconciliation sweeps to the default perp dex plus the listed HIP-3 builder dexes:
 
 - `None` (default): keeps all builder dexes in scope. Periodic checks query the builder dexes of
-  cached instruments, and startup reconciliation falls back to querying every listed builder dex
-  (`perpDexs`) once `historicalOrders` or `userFills` reaches the 2,000-record venue cap.
+  cached instruments. [Startup reconciliation](#startup-mass-status) selects dexes from recent
+  account activity and the venue's dex list.
 - `[]`: restricts perp coverage and unfiltered reconciliation sweeps to the default dex only.
 - `["xyz", ...]`: covers the default dex plus the named builder dexes. Match the case of the
   names in `perpDexs`. The client trims surrounding whitespace from configured names.
@@ -422,25 +422,31 @@ instruments = await client.load_instrument_definitions(
 
 #### Startup mass status
 
-At `LiveNode` startup, unfiltered open-order and position reconciliation queries the default perp dex
-and each unique HIP-3 dex named by the wallet's recent historical orders or fills:
+When `PERP` is enabled, [`perp_dexes`](#builder-dex-scope-perp_dexes) selects which dexes
+`LiveNode` reconciles at startup.
 
-- Cached dexes without wallet activity do not generate startup requests.
-- If either history response reaches its 2,000-record limit, reconciliation instead queries every
-  dex returned by the venue's current perp dex list so bounded history cannot hide older open
-  orders or positions.
-- With [`perp_dexes`](#builder-dex-scope-perp_dexes) set, reconciliation queries the default dex and
-  the listed builder dexes instead, including when history reaches the limit.
-- Position reconciliation also includes spot holdings.
+- When unset, startup covers the default perp dex and the builder dexes named by the wallet's
+  recent orders or fills. If `historicalOrders` or `userFills` reaches 2,000 records, startup covers
+  every dex in `perpDexs` to recover open orders and positions absent from that history.
+- When set, startup reads the default perp dex and any named builder dexes through REST, including
+  at the history cap. An empty list covers the default perp dex only.
+
+When a capped perp sweep covers builder dexes with `perp_dexes` unset, a temporary WebSocket
+reads each builder dex's open orders and one clearinghouse snapshot for all perp positions.
+The client requests closure before returning the mass status and keeps the shared
+[WebSocket reservations](#websocket-limits) through transport teardown. REST supplies default-dex
+open orders and, for products in scope, spot and outcome orders and holdings. This sweep fails
+if the WebSocket snapshots lack complete coverage or if an open order or perp position cannot be
+converted to a report.
 
 The returned mass status records its coverage under the
 [mass-status history contract](../concepts/execution/reconciliation.md#mass-status-history-contract). With a
 configured lookback, `lookback_start` carries its lower bound. Complete snapshots without one remain unbounded.
 If either history response reaches its record limit, an unbounded request instead declares the oldest
 raw fill timestamp as its lower bound when raw fills are available. This declaration preserves all valid
-fills and does not claim complete coverage. Without raw fills, no lower bound is declared.
+fills and marks the history incomplete. Without raw fills, no lower bound is declared.
 Unusable rows without a capped response do not add a time bound.
-`reports_complete` is `false` for either of these conditions:
+When startup returns a mass status, `reports_complete` is `false` for either of these conditions:
 
 - A history response reached its record limit and may be truncated.
 - A required venue row could not be decoded, resolved to an instrument, or converted into a report.
@@ -1281,12 +1287,41 @@ the entry alone and holds the TP/SL children locally until the entry's first fil
 - **Entry closed without a fill**: A canceled, rejected, or expired entry emits `OrderCanceled`
   for each held child.
 - **Cancel of a held child**: The adapter emits `OrderCanceled` without a venue request.
-- **Restart**: When the cache contains the order list, the adapter restores held children and
-  submits those whose entry already has a fill. It skips resubmission of held `FOK` market and
-  trigger-market children. A skipped child that already reached the venue can appear as an
-  external order under its CLOID.
 - **In-flight checks**: A live node tracks each held child as an unacknowledged submission. When
   its retries run out, it logs a `Submission recovery exhausted` warning and leaves the child unchanged.
+
+#### Bracket recovery after a restart
+
+When the cache contains an order list and all its orders, the adapter restores the held children on
+connect. It looks up each held child by CLOID. If unsent children remain and the cache holds no fill
+for the entry, it looks up the entry too. If a lookup fails, the connection fails.
+
+- **Child unknown to the venue**: The adapter submits it once the entry has a fill, including a fill
+  that happened while the adapter was disconnected.
+- **Child already at the venue**: The child becomes `SUBMITTED` and is not sent again.
+  [Startup reconciliation](#startup-mass-status) resolves it if it is open or has a fill. A child
+  that closed without a fill can stay `SUBMITTED`.
+- **Child no longer needed**: The adapter emits `OrderCanceled` for each unsent child when:
+  - a sibling closed at the venue, with or without a fill;
+  - the entry closed without a fill; or
+  - the entry closed and the cache shows that its position has since closed. The cache can miss a
+    close made outside the strategy, such as a manual close at the venue.
+- **Entry still open after its position closed**: The adapter submits the children at once. The venue
+  can reject or cancel them while there is no position, which leaves later entry fills without exits.
+- **Child quantity**: The adapter submits a child for its full quantity, even when a sibling at the
+  venue partially filled while the adapter was disconnected. The child is reduce-only, but it can
+  close part of a position that other orders opened in the same instrument.
+
+The adapter does not restore:
+
+- **Emulated or algorithm-routed lists**: A list where any order has an emulation trigger, or whose
+  entry uses an execution algorithm.
+- **Quote-denominated lists without a cached quote**: A list with a
+  [quote-denominated](#quote-denominated-quantities) order needs a cached quote, which is usually
+  absent after a process restart. The adapter logs a `Cannot restore staged bracket` warning and
+  neither sends nor cancels the held children.
+- **Held `FOK` market and trigger-market children**: A child that already reached the venue can
+  appear as an external order under its CLOID.
 
 ### Market-order pricing
 
@@ -1438,7 +1473,9 @@ position reconciliation.
 :::
 
 Bulk `HyperliquidHttpClient` order and fill reports retain the venue CLOID as `client_order_id` when present.
-Startup mass status passes them unchanged; reconciliation matches by venue order ID to preserve cached client order IDs.
+Startup mass status replaces the CLOID with the cached client order ID for an order that was sent or found at the
+venue but has no cached venue order ID yet. It passes other CLOIDs unchanged, and reconciliation matches those reports
+by venue order ID to preserve cached client order IDs.
 
 `GenerateFillReports` replaces the raw CLOID with the cached client order ID for the venue order ID.
 If no cached order maps that venue order ID, `GenerateFillReports` leaves `client_order_id` unset.
@@ -1960,8 +1997,14 @@ The client forwards `Reconnected` before replaying active subscriptions. Order b
 snapshots. Each waits up to `book_snapshot_timeout_secs` before [recovery](#order-book-recovery) starts.
 No manual intervention is required.
 
-An unsubscribe still queued at reconnect can run after replay. If replay includes an expired
-outcome, the venue can close the replacement socket before the unsubscribe takes effect.
+Hyperliquid closes a socket that subscribes to a delisted HIP-4 outcome. Replay therefore skips an outcome
+once its known expiry has passed, even if a strategy still holds the subscription. The client logs a warning
+for each skipped topic and stops book recovery and stream health checks for it. To request the data again,
+unsubscribe and then subscribe.
+
+Replay includes outcomes without a known expiry. An unsubscribe still queued at reconnect can run after
+replay. If replay includes a delisted outcome, the venue can close the replacement socket before the
+unsubscribe takes effect.
 
 A heartbeat ping is sent every 30 seconds to keep the connection alive (Hyperliquid closes
 idle connections after 60 seconds). The shared transport treats 90 seconds without any inbound
@@ -2148,6 +2191,14 @@ a vault address set through an environment variable. Signed exchange payloads st
 configured vault address.
 :::
 
+### Direct HTTP client
+
+- `HyperliquidHttpClient::with_credentials` in Rust and `HyperliquidHttpClient(...)` in Python
+  use the first nonblank value from `vault_address` or the vault environment variable for the
+  selected network. Signed exchange requests include that address in the signature payload and
+  the `vaultAddress` field.
+- Queries that use the client's resolved account follow the [execution account precedence](#agent-wallets).
+
 ## Funding rates
 
 Hyperliquid perpetual futures use a fixed 1-hour funding interval. The adapter sets
@@ -2298,7 +2349,7 @@ separate weights and request limits therefore remain outside this adapter's limi
 | `proxy_url`                              | `None`    | Optional HTTP and WebSocket proxy.                                                                   |
 | `environment`                            | `None`    | `MAINNET` or `TESTNET`; `None` resolves to `MAINNET`.                                                |
 | `http_timeout_secs`                      | `60`      | REST timeout in seconds.                                                                             |
-| `ws_timeout_secs`                        | `30`      | WebSocket connection timeout in seconds.                                                             |
+| `ws_timeout_secs`                        | `30`      | Data WebSocket connection timeout in seconds. Must be positive.                                      |
 | `stale_stream_receive_timeout_secs`      | `120`     | Stale receive threshold in seconds; `0` disables stream health monitoring.                           |
 | `stream_health_check_interval_secs`      | `15`      | Interval (seconds) between stream health checks. `0` disables monitoring.                            |
 | `stale_stream_warning_cooldown_secs`     | `60`      | Interval (seconds) between stale warnings for the same stream.                                       |
@@ -2310,6 +2361,11 @@ separate weights and request limits therefore remain outside this adapter's limi
 | `update_instruments_interval_mins`       | `60`      | Interval (minutes) between instrument refreshes. `0` disables periodic refresh.                      |
 | `transport_backend`                      | `Sockudo` | WebSocket transport backend.                                                                         |
 | `instrument_provider`                    | `None`    | Filters for the [instrument universe](#instrument-loading). `None` applies no filters.               |
+
+`ws_timeout_secs` covers transport setup through the WebSocket upgrade on each connection or reconnect
+attempt. At startup, the data client then allows up to 10 seconds for handler initialization.
+A `LiveNode` sets a separate [connection deadline](../how_to/configure_live_trading.md#core-configuration-parameters)
+before connecting its clients. That deadline defaults to 60 seconds and can end either startup wait early.
 
 For `request_instrument` and `request_instruments`, `http_timeout_secs` also bounds the entire
 request, including time waiting for another instrument refresh. Failed refreshes, missing requested

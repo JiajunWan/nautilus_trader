@@ -15,12 +15,12 @@
 
 //! Parsing functions for converting Coinbase API responses to Nautilus domain types.
 
-use std::str::FromStr;
+use std::{ops::RangeInclusive, str::FromStr};
 
 use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{
-    UUID4, UnixNanos,
+    DurationNanos, UUID4, UnixNanos,
     correctness::{CorrectnessError, check_valid_string_utf8},
     datetime::NANOSECONDS_IN_SECOND,
 };
@@ -495,7 +495,8 @@ pub(crate) fn parse_bars_response(
     price_precision: u8,
     size_precision: u8,
     limit: Option<usize>,
-    ts_init: UnixNanos,
+    interval: DurationNanos,
+    bounds: RangeInclusive<UnixNanos>,
 ) -> anyhow::Result<(Vec<Bar>, Option<anyhow::Error>)> {
     let mut newest_failure = None;
 
@@ -505,6 +506,13 @@ pub(crate) fn parse_bars_response(
             .and_then(Value::as_str)
             .with_context(|| format!("missing or invalid candles[{index}].start"))?;
         let ts_event = parse_epoch_secs_timestamp(start)?;
+
+        let Some(ts_init) = ts_event
+            .checked_add(interval)
+            .filter(|ts_init| bounds.contains(ts_init))
+        else {
+            return Ok(None);
+        };
 
         let parsed = serde_json::from_value::<Candle>(row)
             .with_context(|| format!("failed to decode candles[{index}]"))
@@ -525,9 +533,9 @@ pub(crate) fn parse_bars_response(
             Err(e) => {
                 if newest_failure
                     .as_ref()
-                    .is_none_or(|(time, _)| ts_event > *time)
+                    .is_none_or(|(time, _)| ts_init > *time)
                 {
-                    newest_failure = Some((ts_event, e));
+                    newest_failure = Some((ts_init, e));
                 }
 
                 Ok(None)
@@ -537,7 +545,7 @@ pub(crate) fn parse_bars_response(
     .context("failed to decode candles response")?;
 
     let (mut bars, error) = collect_response_rows(rows);
-    bars.sort_by_key(|bar| bar.ts_event);
+    bars.sort_by_key(|bar| bar.ts_init);
     if let Some(limit) = limit
         && bars.len() > limit
     {
@@ -548,7 +556,7 @@ pub(crate) fn parse_bars_response(
         let (time, e) = newest_failure?;
 
         // A full result excludes failures strictly older than its first retained bar
-        if limit == Some(bars.len()) && bars.first().is_some_and(|bar| time < bar.ts_event) {
+        if limit == Some(bars.len()) && bars.first().is_some_and(|bar| time < bar.ts_init) {
             return None;
         }
 
@@ -911,16 +919,19 @@ pub fn parse_fill_report(
 
 /// Parses a list of Coinbase [`Account`] entries into a Nautilus [`AccountState`].
 ///
-/// Builds one [`AccountBalance`] per currency where
-/// `total = available_balance + hold`, `free = available_balance`, and
-/// `locked = hold`. Accounts with invalid balances are skipped with a debug
-/// log. Always emits at least one balance so the resulting
-/// [`AccountState`] is valid.
+/// Sums available balances and holds by currency. Builds one [`AccountBalance`]
+/// per currency from the combined total and the summed hold using
+/// [`AccountBalance::from_total_and_locked`]. A missing hold counts as zero.
+///
+/// Logs a debug message and skips wallets with a blank currency code or amounts
+/// that cannot be represented as [`Money`]. An empty wallet list produces one
+/// zero USD balance.
 ///
 /// # Errors
 ///
-/// Returns an error if building a balance fails after all accounts have been exhausted (i.e. every
-/// entry was malformed).
+/// Returns an error if:
+/// - A non-empty wallet list contains no usable wallets.
+/// - An aggregated balance cannot be built.
 pub fn parse_account_state(
     accounts: &[Account],
     account_id: AccountId,
@@ -956,10 +967,12 @@ pub fn parse_account_state(
         };
 
         let locked = match account.hold.as_ref() {
-            Some(hold) => {
-                parse_money_field(hold.value, "hold", currency).unwrap_or(Money::zero(currency))
-            }
-            None => Money::zero(currency),
+            Some(hold) => parse_money_field(hold.value, "hold", currency),
+            None => Some(Money::zero(currency)),
+        };
+
+        let Some(locked) = locked else {
+            continue;
         };
 
         aggregated
@@ -981,6 +994,10 @@ pub fn parse_account_state(
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     if balances.is_empty() {
+        anyhow::ensure!(
+            accounts.is_empty(),
+            "Coinbase Cash wallet response contains no usable balances"
+        );
         let fallback_currency = Currency::USD();
         let zero = Money::zero(fallback_currency);
         balances.push(AccountBalance::new(zero, zero, zero));
@@ -1400,6 +1417,7 @@ mod tests {
         instruments::Instrument,
     };
     use rstest::rstest;
+    use rust_decimal_macros::dec;
     use ustr::Ustr;
 
     use super::*;
@@ -2085,6 +2103,8 @@ mod tests {
         assert_eq!(state.balances.len(), 1);
         let balance = &state.balances[0];
         assert_eq!(balance.currency.code, "USD");
+        assert_eq!(balance.free.as_decimal(), Decimal::ZERO);
+        assert_eq!(balance.locked.as_decimal(), Decimal::ZERO);
         assert_eq!(balance.total.as_decimal(), Decimal::ZERO);
     }
 
@@ -2374,7 +2394,12 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_account_state_skips_entry_with_out_of_range_money() {
+    #[case::available(dec!(9999999999999999999999999999), dec!(3.25))]
+    #[case::hold(dec!(25.75), dec!(9999999999999999999999999999))]
+    fn test_parse_account_state_skips_entry_with_out_of_range_money(
+        #[case] available: Decimal,
+        #[case] hold: Decimal,
+    ) {
         let valid = Account {
             uuid: "uuid-valid".to_string(),
             name: "USD Wallet".to_string(),
@@ -2390,29 +2415,25 @@ mod tests {
             deleted_at: None,
             account_type: crate::common::enums::CoinbaseAccountType::Fiat,
             ready: true,
-            hold: Some(Balance {
-                value: Decimal::from_str("50.00").unwrap(),
-                currency: Ustr::from("USD"),
-            }),
+            hold: None,
             retail_portfolio_id: String::new(),
         };
 
-        let over_precision = Account {
+        let out_of_range = Account {
             available_balance: Balance {
-                value: Decimal::from_str("9999999999999999999999999999").unwrap(),
-                currency: Ustr::from("USD"),
+                value: available,
+                currency: valid.currency,
             },
             hold: Some(Balance {
-                value: Decimal::ZERO,
-                currency: Ustr::from("USD"),
+                value: hold,
+                currency: valid.currency,
             }),
-            currency: Ustr::from("USD"),
-            uuid: "uuid-over-precision".to_string(),
+            uuid: "uuid-out-of-range".to_string(),
             ..valid.clone()
         };
 
         let state = parse_account_state(
-            &[over_precision, valid],
+            &[out_of_range, valid],
             AccountId::new("COINBASE-001"),
             true,
             UnixNanos::from(1),
@@ -2420,13 +2441,12 @@ mod tests {
         )
         .unwrap();
 
-        // Out-of-range entry was skipped; only the valid USD row survives.
         assert_eq!(state.balances.len(), 1);
-        assert_eq!(state.balances[0].currency.code, "USD");
-        assert_eq!(
-            state.balances[0].free.as_decimal(),
-            Decimal::from_str("1000.00").unwrap()
-        );
+        let balance = &state.balances[0];
+        assert_eq!(balance.currency.code, "USD");
+        assert_eq!(balance.free.as_decimal(), dec!(1000.00));
+        assert_eq!(balance.locked.as_decimal(), Decimal::ZERO);
+        assert_eq!(balance.total.as_decimal(), dec!(1000.00));
     }
 
     #[rstest]

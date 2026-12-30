@@ -432,10 +432,16 @@ to that range, so filtering can leave fewer trades within the original bounds. S
   buckets and takes no granularity parameter. Subscribe with a `5-MINUTE-LAST-EXTERNAL` bar type
   such as `BTC-USD.COINBASE-5-MINUTE-LAST-EXTERNAL`. The adapter rejects other bar types. See
   [Coinbase WebSocket candles](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/websocket/candles).
-- **Historical requests (REST).** Request `EXTERNAL` bars at 1m, 5m, 15m, 30m, 1h, 2h, 4h, 6h,
-  or 1d. For 4h, use a standard `4-HOUR-LAST-EXTERNAL` bar type. The adapter rejects other steps
-  or aggregations. See
+- **Historical requests (REST).** The adapter uses
   [Coinbase's public product candles endpoint](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/public/get-public-product-candles).
+  - **Bar types.** Request `LAST` bars with `EXTERNAL` aggregation at 1m, 5m, 15m, 30m, 1h, 2h,
+    4h, 6h, or 1d. For 4h, use a standard `4-HOUR-LAST-EXTERNAL` bar type. The adapter rejects
+    unsupported bar types before sending a REST request.
+  - **Timestamps.** Each bar uses the candle open time for `ts_event` and the exact close time for
+    `ts_init`.
+  - **Bounds and ordering.** Inclusive `start` and `end` bounds apply to `ts_init`. The adapter
+    caps the upper bound at request time to exclude candles still in progress. It returns bars in
+    ascending `ts_init` order and keeps the newest matching bars when you set `limit`.
 
 ### Funding rates
 
@@ -865,11 +871,14 @@ command lost a race with the shutdown signal.
 | `proxy_url`                        | `None`    | Optional proxy URL for HTTP and WebSocket transports.                           |
 | `environment`                      | `Live`    | `Live` or `Sandbox`.                                                            |
 | `http_timeout_secs`                | `10`      | HTTP request timeout (seconds).                                                 |
-| `ws_timeout_secs`                  | `30`      | WebSocket timeout (seconds).                                                    |
+| `ws_timeout_secs`                  | `30`      | Market-data WebSocket connection timeout (positive seconds).                    |
 | `update_instruments_interval_mins` | `60`      | Interval (minutes) between instrument refreshes. `0` disables periodic refresh. |
 | `derivatives_poll_interval_secs`   | `15`      | Interval (seconds) to poll REST for `IndexPriceUpdate` and `FundingRateUpdate`. |
 | `book_snapshot_timeout_secs`       | `10`      | Initial, reconnect, and recovery snapshot wait; `0` disables the deadlines.     |
 | `transport_backend`                | `Sockudo` | WebSocket transport backend.                                                    |
+
+`ws_timeout_secs` limits the initial WebSocket dial and each reconnect dial, including the handshake.
+It also limits how long a subscription command waits for an active connection during a reconnect.
 
 ### Execution client configuration options
 

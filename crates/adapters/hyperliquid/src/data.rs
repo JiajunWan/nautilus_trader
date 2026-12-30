@@ -175,8 +175,9 @@ impl HyperliquidDataClient {
             config.transport_backend,
             proxy_url,
             config.book_feed,
-        );
-        let ws_client = ws_client.with_socket_control(SocketControl::new(
+        )
+        .with_connect_timeout(config.ws_timeout_secs)
+        .with_socket_control(SocketControl::new(
             client_id,
             Some(*HYPERLIQUID_VENUE),
             DATA_STREAMS_ENDPOINT,
@@ -838,6 +839,20 @@ impl HyperliquidDataClient {
                                 }
                                 NautilusWsMessage::Reconnected => {
                                     log::info!("WebSocket reconnected");
+                                    book_sync.retain(|instrument_id| {
+                                        !ws_client.is_skipped_expired_book(instrument_id)
+                                    });
+                                    stream_health.lock().retain(|channel, instrument_id| {
+                                        match channel {
+                                            MarketDataChannel::Deltas
+                                            | MarketDataChannel::Depth => {
+                                                !ws_client.is_skipped_expired_book(&instrument_id)
+                                            }
+                                            MarketDataChannel::Quote => {
+                                                !ws_client.is_skipped_expired_quote(&instrument_id)
+                                            }
+                                        }
+                                    });
                                     book::recovery::reset_on_reconnect(
                                         &book_sync,
                                         &ws_client,
@@ -2271,6 +2286,11 @@ impl MarketDataStreamHealthMonitor {
 
     fn clear(&mut self) {
         self.streams.clear();
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(MarketDataChannel, InstrumentId) -> bool) {
+        self.streams
+            .retain(|(channel, instrument_id), _| keep(*channel, *instrument_id));
     }
 
     fn record_receive(
