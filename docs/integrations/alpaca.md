@@ -332,6 +332,12 @@ Each accepted instrument, quote, trade, or bar request produces one terminal res
 Stopping the client completes outstanding requests with their original request IDs and a
 failure reason. A late response cannot publish definitions into the next session.
 
+If a historical quote, trade, or bar request fails partway through, the client keeps usable
+rows from earlier pages and other symbols or feeds. A row conversion error skips only that
+row. Historical callbacks and registered indicators receive the usable data before
+`on_data_response` reports the first error in request order. Check `failure_reason` before
+treating [historical warmup](../concepts/actors.md#historical-completion) as complete.
+
 ### Option market data
 
 Set `option_feed` to `AlpacaOptionFeed::Opra` in Rust or

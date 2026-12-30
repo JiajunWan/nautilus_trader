@@ -550,6 +550,9 @@ pub(crate) struct HistoryRequest {
     pub(crate) feeds: Vec<&'static str>,
 }
 
+// A failed source can still supply usable rows from the same or earlier pages
+pub(crate) type History<T> = (Vec<T>, Option<anyhow::Error>);
+
 pub(crate) async fn historical<W: DeserializeOwned, T>(
     http: &AlpacaHttpClient,
     id: InstrumentId,
@@ -558,28 +561,20 @@ pub(crate) async fn historical<W: DeserializeOwned, T>(
     feed: &'static str,
     event_time: impl Fn(&W) -> anyhow::Result<UnixNanos>,
     parse: impl Fn(W) -> anyhow::Result<Option<T>>,
-) -> anyhow::Result<Vec<T>> {
+) -> History<T> {
     let sip_with_overnight = spec.feeds.contains(&"sip") && spec.feeds.contains(&"boats");
     let route = StockFeedRoute::for_feed(feed, sip_with_overnight);
     let symbol: String =
         url::form_urlencoded::byte_serialize(id.symbol.as_str().as_bytes()).collect();
     let path = format!("/v2/stocks/{symbol}/{}", kind.path());
-    history_pages(
-        http,
-        id,
-        kind,
-        spec,
-        &path,
-        &[("feed", feed)],
-        |rows: Vec<W>| {
-            rows.into_iter().map(|row| {
-                if route != StockFeedRoute::All && !route.accepts(event_time(&row)?) {
-                    return Ok(None);
-                }
-                parse(row)
-            })
-        },
-    )
+    history_pages(http, kind, spec, &path, ("feed", feed), |rows: Vec<W>| {
+        rows.into_iter().map(|row| {
+            if route != StockFeedRoute::All && !route.accepts(event_time(&row)?) {
+                return Ok(None);
+            }
+            parse(row)
+        })
+    })
     .await
 }
 
@@ -590,16 +585,15 @@ pub(crate) async fn symbol_history<W: DeserializeOwned, T>(
     kind: HistoryKind,
     spec: &HistoryRequest,
     parse: impl Fn(W) -> anyhow::Result<Option<T>>,
-) -> anyhow::Result<Vec<T>> {
+) -> History<T> {
     let path = format!("/v1beta1/{resource}/{}", kind.path());
     let symbol = id.symbol.as_str();
     history_pages(
         http,
-        id,
         kind,
         spec,
         &path,
-        &[("symbols", symbol)],
+        ("symbols", symbol),
         |mut rows: BTreeMap<String, Vec<W>>| {
             rows.remove(symbol)
                 .unwrap_or_default()
@@ -612,23 +606,24 @@ pub(crate) async fn symbol_history<W: DeserializeOwned, T>(
 
 async fn history_pages<T, Page: DeserializeOwned, Rows>(
     http: &AlpacaHttpClient,
-    id: InstrumentId,
     kind: HistoryKind,
     spec: &HistoryRequest,
     path: &str,
-    selectors: &[(&str, &str)],
+    selector: (&str, &str),
     rows_for_symbol: impl Fn(Page) -> Rows,
-) -> anyhow::Result<Vec<T>>
+) -> History<T>
 where
     Rows: IntoIterator<Item = anyhow::Result<Option<T>>>,
 {
     let mut data = Vec::new();
+    let mut first_error = None;
     let mut token: Option<String> = None;
     let mut seen = PageTokens::default();
     let mut filtered = false;
 
-    loop {
+    'pages: loop {
         let remaining = spec.limit.unwrap_or(usize::MAX).saturating_sub(data.len());
+
         if remaining == 0 {
             break;
         }
@@ -640,45 +635,62 @@ where
             remaining.min(MAX_PAGE)
         };
         let limit_string = limit.to_string();
-        let mut query = selectors.to_vec();
-        query.extend([("limit", limit_string.as_str()), ("sort", "asc")]);
+        let mut query = vec![selector, ("limit", limit_string.as_str()), ("sort", "asc")];
+
         if let Some(start) = &spec.start {
             query.push(("start", start));
         }
+
         if let Some(end) = &spec.end {
             query.push(("end", end));
         }
+
         if let Some(timeframe) = &spec.timeframe {
             query.push(("timeframe", timeframe));
         }
+
         if let Some(token) = &token {
-            seen.check(token, kind.path())
-                .with_context(|| format!("Fetching Alpaca history for {id} at {path}"))?;
+            if let Err(e) = seen.check(token, kind.path()) {
+                first_error.get_or_insert(e);
+                break;
+            }
             query.push(("page_token", token));
         }
-        let page: HistoricalPage<Page> = http
-            .get(path, &query)
-            .await
-            .with_context(|| format!("Fetching Alpaca history for {id} at {path}"))?;
+
+        let page: HistoricalPage<Page> = match http.get(path, &query).await {
+            Ok(page) => page,
+            Err(e) => {
+                first_error.get_or_insert(e);
+                break;
+            }
+        };
+
         let (rows, next_token) = kind.rows(page);
-        if let Some(rows) = rows {
-            for row in rows_for_symbol(rows) {
-                let Some(value) = row? else {
-                    filtered = true;
-                    continue;
-                };
-                data.push(value);
-                if spec.limit == Some(data.len()) {
-                    return Ok(data);
+
+        for row in rows.into_iter().flat_map(&rows_for_symbol) {
+            match row {
+                Ok(Some(value)) => data.push(value),
+                Ok(None) => filtered = true,
+                Err(e) => {
+                    first_error.get_or_insert(e);
                 }
             }
+
+            if spec.limit == Some(data.len()) {
+                break 'pages;
+            }
         }
+
         let Some(next_token) = next_token else {
             break;
         };
         token = Some(next_token);
     }
-    Ok(data)
+
+    let (key, value) = selector;
+    let error = first_error
+        .map(|e| e.context(format!("fetching Alpaca history at {path} ({key}={value})")));
+    (data, error)
 }
 
 pub(crate) fn merge_history<T, K: Ord>(

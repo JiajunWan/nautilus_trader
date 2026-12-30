@@ -332,6 +332,28 @@ async fn index_values_follow_page_tokens_and_stop_at_the_requested_limit() {
 }
 
 #[tokio::test]
+async fn standalone_index_values_return_an_error_after_a_successful_page() {
+    let (mut cfg, mut requests, _) = fixture().await;
+    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
+    let start: Timestamp = "2026-12-16T13:13:31Z".parse().unwrap();
+    let end: Timestamp = "2026-12-16T13:13:46Z".parse().unwrap();
+    let broker = async {
+        let (_, first) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        let page = json!({"values":{"VIX":[{"t":start,"v":24}]},"next_page_token":"p2"});
+        first.send((StatusCode::OK, Json(page))).unwrap();
+        let (_, second) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        second
+            .send((StatusCode::BAD_GATEWAY, Json(Value::Null)))
+            .unwrap();
+    };
+
+    let query = request_index_values(&cfg, "VIX", start, end, None);
+    let (result, ()) = tokio::join!(query, broker);
+    let e = result.unwrap_err();
+    assert!(format!("{e:#}").contains("502"), "{e:#}");
+}
+
+#[tokio::test]
 async fn missing_index_entitlement_releases_the_primary_connection() {
     let (mut cfg, mut requests, _events) = fixture().await;
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();

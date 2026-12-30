@@ -66,7 +66,7 @@ use nautilus_alpaca::{
     config::{AlpacaDataClientConfig, AlpacaExecutionClientConfig},
     factories::{AlpacaDataClientFactory, AlpacaExecutionClientFactory},
 };
-use nautilus_common::{actor::DataActor, enums::Environment};
+use nautilus_common::{actor::DataActor, enums::Environment, messages::data::DataResponseEnvelope};
 use nautilus_core::{Params, string::secret::SecretString};
 use nautilus_live::node::{LiveNode, LiveNodeHandle};
 use nautilus_model::{
@@ -313,6 +313,7 @@ struct Observation {
     trade: bool,
     bar: bool,
     historical_sessions: Option<[usize; 4]>,
+    history_failure: Option<String>,
     execution: Option<Result<(), String>>,
     regular_submissions: Vec<carryover::RegularSubmission>,
     carryover_id: Option<VenueOrderId>,
@@ -943,7 +944,15 @@ impl DataActor for PaperSmoke {
             counts[3],
         );
         self.observation.borrow_mut().historical_sessions = Some(counts);
-        self.node.stop();
+        Ok(())
+    }
+
+    fn on_data_response(&mut self, response: &DataResponseEnvelope) -> Result<()> {
+        if matches!(self.mode, Mode::History(_)) && response.completed() {
+            self.observation.borrow_mut().history_failure =
+                response.failure_reason().map(str::to_owned);
+            self.node.stop();
+        }
         Ok(())
     }
 }
@@ -1293,6 +1302,9 @@ async fn main() -> Result<()> {
 
     let observed = observation.borrow();
     if history {
+        if let Some(reason) = &observed.history_failure {
+            bail!("Historical SPY bar request failed: {reason}");
+        }
         let counts = observed
             .historical_sessions
             .ok_or_else(|| anyhow::anyhow!("Timed out waiting for historical SPY bars"))?;

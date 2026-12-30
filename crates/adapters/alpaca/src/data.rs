@@ -28,7 +28,7 @@ use std::{
 
 use anyhow::{Context, ensure};
 use definitions::{DefinitionRefresh, DefinitionStore, RefreshScope};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{StreamExt, stream};
 use jiff::Timestamp;
 use nautilus_common::{
     clients::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions},
@@ -69,7 +69,7 @@ use crate::{
     config::AlpacaDataClientConfig,
     http::AlpacaHttpClient,
     market_data::{
-        HistoricalOptionTrade, HistoryKind, HistoryRequest, INDEX_PRICE_PRECISION,
+        HistoricalOptionTrade, History, HistoryKind, HistoryRequest, INDEX_PRICE_PRECISION,
         OPTION_PRICE_PRECISION, STOCK_PRICE_PRECISION, StockBar, StockQuote, StockTrade,
         historical, historical_bar_open, merge_history, quote_has_two_sides, symbol_history,
         timeframe,
@@ -752,7 +752,7 @@ impl DataClient for AlpacaDataClient {
         let client_id = request.client_id.unwrap_or(self.client_id);
         let http = self.market.clone();
         self.spawn_request(request.request_id, async move {
-            let mut runs = stock_history(
+            let (mut runs, error) = stock_history(
                 &http,
                 &request.instrument_ids,
                 HistoryKind::Quotes,
@@ -760,14 +760,17 @@ impl DataClient for AlpacaDataClient {
                 StockQuote::event_time,
                 |row, id| row.tick(id, STOCK_PRICE_PRECISION, None).map(Some),
             )
-            .await?;
+            .await;
+
             for quotes in &mut runs {
                 quotes.retain(quote_has_two_sides);
             }
+
             let quotes = merge_history(runs, spec.limit, |quote| {
                 (quote.ts_event, quote.instrument_id)
             });
-            Ok(DataResponse::Quotes(QuotesResponse::new(
+
+            let response = QuotesResponse::new(
                 request.request_id,
                 client_id,
                 request.instrument_ids,
@@ -776,7 +779,8 @@ impl DataClient for AlpacaDataClient {
                 datetime_to_unix_nanos(request.end),
                 get_atomic_clock_realtime().get_time_ns(),
                 request.params,
-            )))
+            );
+            history_response(DataResponse::Quotes(response), error)
         })
     }
 
@@ -794,8 +798,9 @@ impl DataClient for AlpacaDataClient {
         let client_id = request.client_id.unwrap_or(self.client_id);
         let http = self.market.clone();
         self.spawn_request(request.request_id, async move {
-            let trades = trade_history(&http, &request.instrument_ids, &spec).await?;
-            Ok(DataResponse::Trades(TradesResponse::new(
+            let (trades, error) = trade_history(&http, &request.instrument_ids, &spec).await;
+
+            let response = TradesResponse::new(
                 request.request_id,
                 client_id,
                 request.instrument_ids,
@@ -804,7 +809,8 @@ impl DataClient for AlpacaDataClient {
                 datetime_to_unix_nanos(request.end),
                 get_atomic_clock_realtime().get_time_ns(),
                 request.params,
-            )))
+            );
+            history_response(DataResponse::Trades(response), error)
         })
     }
 
@@ -861,9 +867,12 @@ impl DataClient for AlpacaDataClient {
                     start.is_none_or(|ts| bar.ts_init >= ts) && bar.ts_init <= closed_by;
                 Ok(in_window.then_some(bar))
             };
-            let runs = if option || index {
+
+            let (runs, error) = if option || index {
                 let resource = if index { "indices" } else { "options" };
-                vec![symbol_history(&http, resource, id, HistoryKind::Bars, &spec, parse).await?]
+                let (bars, error) =
+                    symbol_history(&http, resource, id, HistoryKind::Bars, &spec, parse).await;
+                (vec![bars], error)
             } else {
                 stock_history(
                     &http,
@@ -873,10 +882,12 @@ impl DataClient for AlpacaDataClient {
                     StockBar::event_time,
                     |row, _| parse(row),
                 )
-                .await?
+                .await
             };
+
             let bars = merge_history(runs, spec.limit, |bar| bar.ts_event);
-            Ok(DataResponse::Bars(BarsResponse::new(
+
+            let response = BarsResponse::new(
                 request.request_id,
                 client_id,
                 bar_type,
@@ -885,7 +896,8 @@ impl DataClient for AlpacaDataClient {
                 end,
                 get_atomic_clock_realtime().get_time_ns(),
                 request.params,
-            )))
+            );
+            history_response(DataResponse::Bars(response), error)
         })
     }
 }
@@ -897,14 +909,42 @@ fn send_request_result(
 ) {
     let event = match result {
         Ok(response) => DataEvent::Response(response),
-        Err(e) => DataEvent::RequestFailed(DataRequestFailed {
-            request_id,
-            reason: format!("{e:#}"),
-            response: None,
-        }),
+        Err(e) => {
+            let (reason, response) = match e.downcast::<PartialResponse>() {
+                Ok(partial) => (format!("{:#}", partial.source), Some(partial.response)),
+                Err(e) => (format!("{e:#}"), None),
+            };
+
+            DataEvent::RequestFailed(DataRequestFailed {
+                request_id,
+                reason,
+                response,
+            })
+        }
     };
+
     if let Err(e) = sender.send(event) {
         log::error!("Sending Alpaca data response {request_id}: {e}");
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{source:#}")]
+struct PartialResponse {
+    source: anyhow::Error,
+    response: DataResponse,
+}
+
+fn history_response(
+    response: DataResponse,
+    error: Option<anyhow::Error>,
+) -> anyhow::Result<DataResponse> {
+    match error {
+        Some(source) if response.record_count().is_some_and(|count| count > 0) => {
+            Err(PartialResponse { source, response }.into())
+        }
+        Some(e) => Err(e),
+        None => Ok(response),
     }
 }
 
@@ -945,36 +985,38 @@ async fn stock_history<W: DeserializeOwned, T>(
     spec: &HistoryRequest,
     event_time: impl Fn(&W) -> anyhow::Result<UnixNanos> + Copy,
     parse: impl Fn(W, InstrumentId) -> anyhow::Result<Option<T>> + Copy,
-) -> anyhow::Result<Vec<Vec<T>>> {
+) -> History<Vec<T>> {
     struct Source {
         id: InstrumentId,
         feed: &'static str,
     }
-    let mut requests = Vec::with_capacity(ids.len() * spec.feeds.len());
+
+    let mut sources = Vec::with_capacity(ids.len() * spec.feeds.len());
+
     for &id in ids {
-        requests.extend(spec.feeds.iter().map(|&feed| Source { id, feed }));
+        sources.extend(spec.feeds.iter().map(|&feed| Source { id, feed }));
     }
-    stream::iter(requests)
-        .map(|Source { id, feed }| {
-            historical(http, id, kind, spec, feed, event_time, move |row| {
-                parse(row, id)
-            })
+
+    let requests = sources.into_iter().map(|Source { id, feed }| {
+        historical(http, id, kind, spec, feed, event_time, move |row| {
+            parse(row, id)
         })
-        .buffered(MAX_HISTORY_REQUESTS)
-        .try_collect()
-        .await
+    });
+
+    collect_history(requests).await
 }
 
 async fn trade_history(
     http: &AlpacaHttpClient,
     ids: &[InstrumentId],
     spec: &HistoryRequest,
-) -> anyhow::Result<Vec<TradeTick>> {
+) -> History<TradeTick> {
     enum Source {
         Stock(InstrumentId, &'static str),
         Option(InstrumentId),
     }
     let mut sources = Vec::new();
+
     for &id in ids {
         if is_option_symbol(id.symbol.as_str()) {
             sources.push(Source::Option(id));
@@ -982,38 +1024,58 @@ async fn trade_history(
             sources.extend(spec.feeds.iter().map(|&feed| Source::Stock(id, feed)));
         }
     }
-    let runs = stream::iter(sources)
-        .map(|source| async move {
-            match source {
-                Source::Stock(id, feed) => {
-                    historical(
-                        http,
-                        id,
-                        HistoryKind::Trades,
-                        spec,
-                        feed,
-                        StockTrade::event_time,
-                        |row| row.tick(id, None).map(Some),
-                    )
-                    .await
-                }
-                Source::Option(id) => {
-                    symbol_history(
-                        http,
-                        "options",
-                        id,
-                        HistoryKind::Trades,
-                        spec,
-                        |row: HistoricalOptionTrade| row.tick(id, None).map(Some),
-                    )
-                    .await
-                }
+
+    let requests = sources.into_iter().map(|source| async move {
+        match source {
+            Source::Stock(id, feed) => {
+                historical(
+                    http,
+                    id,
+                    HistoryKind::Trades,
+                    spec,
+                    feed,
+                    StockTrade::event_time,
+                    |row| row.tick(id, None).map(Some),
+                )
+                .await
             }
-        })
-        .buffered(MAX_HISTORY_REQUESTS)
-        .try_collect()
-        .await?;
-    Ok(merge_history(runs, spec.limit, |trade| {
+            Source::Option(id) => {
+                symbol_history(
+                    http,
+                    "options",
+                    id,
+                    HistoryKind::Trades,
+                    spec,
+                    |row: HistoricalOptionTrade| row.tick(id, None).map(Some),
+                )
+                .await
+            }
+        }
+    });
+
+    let (runs, error) = collect_history(requests).await;
+    let trades = merge_history(runs, spec.limit, |trade| {
         (trade.ts_event, trade.instrument_id)
-    }))
+    });
+
+    (trades, error)
+}
+
+async fn collect_history<T>(
+    requests: impl Iterator<Item = impl Future<Output = History<T>>>,
+) -> History<Vec<T>> {
+    // Preserve source order for both equal timestamps and the first failure
+    let mut first_error = None;
+    let runs = stream::iter(requests)
+        .buffered(MAX_HISTORY_REQUESTS)
+        .map(|(rows, error)| {
+            if first_error.is_none() {
+                first_error = error;
+            }
+            rows
+        })
+        .collect()
+        .await;
+
+    (runs, first_error)
 }

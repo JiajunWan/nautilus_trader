@@ -176,7 +176,7 @@ pub async fn request_index_values(
     };
 
     let http = AlpacaHttpClient::for_market_data(config)?;
-    symbol_history(
+    let (values, error) = symbol_history(
         &http,
         "indices",
         id,
@@ -184,5 +184,6 @@ pub async fn request_index_values(
         &spec,
         |row: IndexValue| row.update(id, None).map(Some),
     )
-    .await
+    .await;
+    error.map_or(Ok(values), Err)
 }

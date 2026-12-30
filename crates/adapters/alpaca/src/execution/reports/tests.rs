@@ -568,7 +568,7 @@ async fn history_checks_only_cursors_needed_to_serve_the_request(#[case] limit: 
         timeframe: None,
         feeds: vec!["sip"],
     };
-    let result = historical::<u8, _>(
+    let (rows, error) = historical::<u8, _>(
         &http,
         InstrumentId::from("SPY.ALPACA"),
         HistoryKind::Quotes,
@@ -578,11 +578,13 @@ async fn history_checks_only_cursors_needed_to_serve_the_request(#[case] limit: 
         |row| Ok(Some(row)),
     )
     .await;
+    assert_eq!(rows, [1, 2]);
+
     if limit.is_some() {
-        assert_eq!(result.unwrap(), [1, 2]);
+        assert!(error.is_none());
     } else {
         assert_eq!(
-            result.unwrap_err().root_cause().to_string(),
+            error.unwrap().root_cause().to_string(),
             "Alpaca quotes pagination repeated a token"
         );
     }

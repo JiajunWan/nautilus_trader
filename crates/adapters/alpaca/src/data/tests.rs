@@ -888,6 +888,69 @@ async fn reset_cancels_an_in_flight_periodic_refresh() {
     assert!(requests.try_recv().is_err());
 }
 
+async fn history_failure(
+    events: &mut mpsc::UnboundedReceiver<DataEvent>,
+    request_id: UUID4,
+) -> DataRequestFailed {
+    let Some(DataEvent::RequestFailed(failure)) = timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("Expected a failed history request");
+    };
+    assert_eq!(failure.request_id, request_id);
+    assert!(events.try_recv().is_err());
+    failure
+}
+
+#[rstest]
+#[case::valid_quote(5, true, Some(1))]
+#[case::withdrawal_only(0, true, None)]
+#[case::empty_success(0, false, Some(0))]
+#[tokio::test]
+async fn historical_quotes_distinguish_partial_failure_from_empty_success(
+    #[case] bid_size: u32,
+    #[case] fail: bool,
+    #[case] expected_rows: Option<usize>,
+) {
+    let (mut cfg, mut requests, mut events) = fixture().await;
+    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
+    let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    let spy = InstrumentId::from("SPY.ALPACA");
+    let request_id = UUID4::new();
+    let request = RequestQuotes::new(spy, None, None, None, None, request_id, 0.into(), None);
+    client.request_quotes(request).unwrap();
+
+    let (_, first) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let quote = json!({"bp":3,"bs":bid_size,"ap":3,"as":5,"t":"2026-11-25T15:00:00Z"});
+    let page = json!({"quotes":[quote],"next_page_token":fail.then_some("next")});
+    first.send((StatusCode::OK, Json(page))).unwrap();
+
+    let response = if fail {
+        let (_, second) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        second
+            .send((StatusCode::OK, Json(json!({"quotes":[{}]}))))
+            .unwrap();
+        let failure = history_failure(&mut events, request_id).await;
+        assert!(failure.reason.contains("Invalid Alpaca response"));
+        failure.response
+    } else {
+        let Some(DataEvent::Response(response)) = timeout(WAIT, events.recv()).await.unwrap()
+        else {
+            panic!("Expected a successful empty response");
+        };
+        Some(response)
+    };
+
+    match (response, expected_rows) {
+        (Some(DataResponse::Quotes(response)), Some(count)) => {
+            assert_eq!(response.correlation_id, request_id);
+            assert_eq!(response.instrument_ids, [spy]);
+            assert_eq!(response.data.len(), count);
+        }
+        (None, None) => {}
+        _ => panic!("Unexpected quotes payload"),
+    }
+}
+
 #[tokio::test]
 async fn historical_quotes_skip_withdrawals_before_the_global_limit() {
     let (mut cfg, mut requests, mut events) = fixture().await;
@@ -1169,6 +1232,126 @@ async fn historical_stock_bars_select_feeds_before_counting_the_limit(
         }
     );
     assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn historical_trades_keep_prior_pages_and_other_symbols_on_rate_limit() {
+    let (mut cfg, mut requests, mut events) = fixture().await;
+    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
+    let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    let stock = InstrumentId::from("SPY.ALPACA");
+    let option = InstrumentId::from("SPY261127C00690000.ALPACA");
+    let start: Timestamp = "2026-11-25T15:00:00Z".parse().unwrap();
+    let end: Timestamp = "2026-11-25T15:01:00Z".parse().unwrap();
+    let request_id = UUID4::new();
+    let client_id = ClientId::from("ALPACA-DATA");
+    let params = Params::new([("update_catalog".to_owned(), json!(true))].into());
+
+    client
+        .request_trades(RequestTrades::new(
+            [option, stock],
+            Some(start),
+            Some(end),
+            None,
+            Some(client_id),
+            request_id,
+            0.into(),
+            Some(params.clone()),
+        ))
+        .unwrap();
+
+    for _ in 0..3 {
+        let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        let (status, body) = match uri.path() {
+            "/v2/stocks/SPY/trades" => (
+                StatusCode::OK,
+                json!({"trades":[
+                    {"i":1,"x":"P","p":690.10,"s":2,"t":"2026-11-25T15:00:01Z"}
+                ]}),
+            ),
+            "/v1beta1/options/trades" if uri.query().unwrap().contains("page_token=next") => (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"message":"rate limit"}),
+            ),
+            "/v1beta1/options/trades" => (
+                StatusCode::OK,
+                json!({
+                    "trades":{(option.symbol.as_str()):[
+                        {"x":"I","c":"a","p":15.88,"s":1,"t":"2026-11-25T15:00:02Z"}
+                    ]},"next_page_token":"next"
+                }),
+            ),
+            path => panic!("Unexpected path {path}"),
+        };
+        reply.send((status, Json(body))).unwrap();
+    }
+
+    let failure = history_failure(&mut events, request_id).await;
+    let Some(DataResponse::Trades(response)) = failure.response else {
+        panic!("Expected both the option and stock trades");
+    };
+    assert!(failure.reason.contains("429"));
+    assert!(failure.reason.contains(option.symbol.as_str()));
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, client_id);
+    assert_eq!(response.instrument_ids, [option, stock]);
+    assert_eq!(response.start, Some(start.into()));
+    assert_eq!(response.end, Some(end.into()));
+    assert_eq!(response.params, Some(params));
+    assert_eq!(response.data.len(), 2);
+    assert_eq!(response.data[0].instrument_id, stock);
+    assert_eq!(response.data[1].instrument_id, option);
+    assert!(response.data[0].ts_event < response.data[1].ts_event);
+    drop(client);
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn historical_bars_keep_valid_rows_and_the_first_error_in_feed_order() {
+    let (mut cfg, mut requests, mut events) = fixture().await;
+    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
+    cfg.overnight_feed = Some(AlpacaOvernightFeed::Boats);
+    let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    let bar_type = BarType::from("SPY.ALPACA-1-MINUTE-LAST-EXTERNAL");
+    let request_id = UUID4::new();
+
+    let request = RequestBars::new(bar_type, None, None, None, None, request_id, 0.into(), None);
+    client.request_bars(request).unwrap();
+
+    // Reply to the second feed first
+    let mut sip = None;
+
+    for _ in 0..2 {
+        let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+
+        if uri.query().unwrap().contains("feed=sip") {
+            sip = Some(reply);
+        } else {
+            reply
+                .send((StatusCode::BAD_GATEWAY, Json(Value::Null)))
+                .unwrap();
+        }
+    }
+
+    let page = json!({"bars":[
+        {"t":"2026-12-15T15:00:00Z","o":1,"h":1,"l":1,"c":1,"v":2},
+        {"t":"2026-12-15T15:01:00Z","o":2,"h":2,"l":2,"c":2},
+        {"t":"2026-12-15T15:02:00Z","o":3,"h":3,"l":3,"c":3,"v":4}
+    ]});
+    sip.unwrap().send((StatusCode::OK, Json(page))).unwrap();
+
+    let failure = history_failure(&mut events, request_id).await;
+    let Some(DataResponse::Bars(response)) = failure.response else {
+        panic!("Expected the bars around the missing volume");
+    };
+    assert!(failure.reason.contains("feed=sip"));
+    assert!(failure.reason.contains("Missing Alpaca bar volume"));
+    assert!(!failure.reason.contains("502"));
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.bar_type, bar_type);
+    assert_eq!(response.data.len(), 2);
+    assert_eq!(response.data[0].close.to_string(), "1.0000");
+    assert_eq!(response.data[1].close.to_string(), "3.0000");
 }
 
 #[tokio::test]
