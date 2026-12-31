@@ -364,6 +364,7 @@ impl StockStream {
                     credential: &credential,
                     feed,
                     format,
+                    reconnecting: false,
                 },
             )
             .await?;
@@ -445,7 +446,12 @@ impl StockStream {
                         if message_epoch == self.authenticated_epoch || !self.session.is_current(message_epoch) {
                             continue;
                         }
-                        let protocol = MarketHandshake { credential: &self.credential, feed: self.feed, format: self.format };
+                        let protocol = MarketHandshake {
+                            credential: &self.credential,
+                            feed: self.feed,
+                            format: self.format,
+                            reconnecting: true,
+                        };
                         self.authenticated_epoch = tokio::select! {
                             () = cancel.cancelled() => return Ok(()),
                             result = self.session.authenticate(&mut self.input, &protocol) => result?,
@@ -506,6 +512,7 @@ struct MarketHandshake<'a> {
     credential: &'a AlpacaCredentials,
     feed: &'static str,
     format: WireFormat,
+    reconnecting: bool,
 }
 
 impl Handshake for MarketHandshake<'_> {
@@ -519,7 +526,8 @@ impl Handshake for MarketHandshake<'_> {
             credential,
             feed,
             format,
-        } = self;
+            reconnecting,
+        } = *self;
         format
             .send(
                 socket,
@@ -540,14 +548,21 @@ impl Handshake for MarketHandshake<'_> {
             }
             .with_context(|| format!("Invalid Alpaca {feed} authentication response"))?;
             for header in headers {
-                match (header.kind, header.msg) {
-                    ("success", Some("authenticated")) => return Ok(()),
-                    ("error", _) if header.code == Some(404) => {
+                match (header.kind, header.msg, header.code) {
+                    ("success", Some("authenticated"), _) => return Ok(()),
+                    ("error", _, Some(404)) => {
                         return Err(RetryHandshake::Timeout.into());
                     }
-                    ("error", _) => anyhow::bail!(
+                    // The previous connection can still occupy the feed's connection slot.
+                    ("error", _, Some(code @ (406 | 500))) if reconnecting => {
+                        log::warn!(
+                            "Alpaca {feed} reauthentication failed (code {code}), reconnecting"
+                        );
+                        return Err(RetryHandshake::Rejected(code).into());
+                    }
+                    ("error", _, code) => anyhow::bail!(
                         "Alpaca {feed} stream {}",
-                        with_broker_code("authentication rejected", header.code)
+                        with_broker_code("authentication rejected", code)
                     ),
                     _ => {}
                 }
@@ -1220,6 +1235,21 @@ mod tests {
             )
         }
 
+        async fn confirm_quotes(
+            &mut self,
+            peer: &mut WebSocketStream<TcpStream>,
+            format: WireFormat,
+            symbol: &str,
+        ) {
+            assert_eq!(
+                receive_market(peer, format).await,
+                subscribe_quotes(&[symbol])
+            );
+            send_market(peer, format, quote_subscriptions(&[symbol])).await;
+            send_market(peer, format, quote_update(symbol)).await;
+            expect_quote(&mut self.events, symbol).await;
+        }
+
         async fn stop(self) {
             self.cancel.cancel();
             self.task.await.unwrap();
@@ -1271,16 +1301,7 @@ mod tests {
             fixture.subscriptions.send_modify(|desired| {
                 desired.change(StockChannel::Quotes, [Symbol::from(symbol)], true);
             });
-            let mut confirm = async |peer: &mut WebSocketStream<TcpStream>| {
-                assert_eq!(
-                    receive_market(peer, format).await,
-                    subscribe_quotes(&[symbol])
-                );
-                send_market(peer, format, quote_subscriptions(&[symbol])).await;
-                send_market(peer, format, quote_update(symbol)).await;
-                expect_quote(&mut fixture.events, symbol).await;
-            };
-            confirm(&mut socket).await;
+            fixture.confirm_quotes(&mut socket, format, symbol).await;
 
             // Leave TCP open without reading Pings or sending any frames
             elapse(89).await;
@@ -1288,7 +1309,9 @@ mod tests {
             elapse(2).await;
             assert!(!fixture.session.is_ready());
             let mut replacement = accept_market(&fixture.listener, format).await;
-            confirm(&mut replacement).await;
+            fixture
+                .confirm_quotes(&mut replacement, format, symbol)
+                .await;
             assert!(fixture.session.is_ready_for(epoch + 1));
             fixture.stop().await;
 
@@ -1305,6 +1328,58 @@ mod tests {
         })
         .await
         .expect("Market did not recover from a silent peer");
+    }
+
+    #[rstest]
+    #[case::sip(WireFormat::Json, "sip", "SPY")]
+    #[case::opra(WireFormat::MsgPack, "opra", "SPY270115C00650000")]
+    #[tokio::test]
+    async fn restores_quotes_after_transient_reauthentication_error(
+        #[case] format: WireFormat,
+        #[case] feed: &'static str,
+        #[case] symbol: &str,
+        #[values(406, 500)] code: u16,
+    ) {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let (mut fixture, mut socket) = MarketFixture::start(format, feed).await;
+            fixture.subscriptions.send_modify(|desired| {
+                desired.change(StockChannel::Quotes, [Symbol::from(symbol)], true);
+            });
+            fixture.confirm_quotes(&mut socket, format, symbol).await;
+            drop(socket);
+
+            // Keep the rejecting socket open so only the protocol error triggers recovery.
+            let mut rejected = accept_market_socket(&fixture.listener, format).await;
+            reject_market_auth(&mut rejected, format, json!(code)).await;
+
+            let mut replacement = accept_market_socket(&fixture.listener, format).await;
+            assert!(!fixture.session.is_ready());
+            authenticate_market(&mut replacement, format).await;
+            fixture
+                .confirm_quotes(&mut replacement, format, symbol)
+                .await;
+            assert!(fixture.session.is_ready());
+            fixture.stop().await;
+        })
+        .await
+        .expect("Market stream did not recover from a temporary authentication error");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn reauthentication_reports_permanent_rejection(#[values(402, 409)] code: u16) {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let format = WireFormat::Json;
+            let (fixture, socket) = MarketFixture::start(format, "sip").await;
+            drop(socket);
+            let mut rejected = accept_market_socket(&fixture.listener, format).await;
+            reject_market_auth(&mut rejected, format, json!(code)).await;
+            fixture.task.await.unwrap();
+            let error = fixture.session.check_ready().unwrap_err();
+            assert!(error.to_string().contains(&format!("code {code}")));
+        })
+        .await
+        .expect("Market stream did not report authentication rejection");
     }
 
     fn subscribe_quotes(quotes: &[&str]) -> Value {
@@ -1367,6 +1442,20 @@ mod tests {
         .await;
     }
 
+    async fn reject_market_auth(
+        socket: &mut WebSocketStream<TcpStream>,
+        format: WireFormat,
+        code: Value,
+    ) {
+        assert_eq!(receive_market(socket, format).await["action"], "auth");
+        send_market(
+            socket,
+            format,
+            json!([{"T":"error","code":code,"msg":"peer-canary"}]),
+        )
+        .await;
+    }
+
     async fn receive_market(socket: &mut WebSocketStream<TcpStream>, format: WireFormat) -> Value {
         let message = socket.next().await.unwrap().unwrap();
         let bytes = &message.into_data();
@@ -1391,15 +1480,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case(WireFormat::Json, "sip", false)]
-    #[case(WireFormat::MsgPack, "opra", false)]
-    #[case(WireFormat::Json, "sip", true)]
-    #[case(WireFormat::MsgPack, "opra", true)]
+    #[case(WireFormat::Json, "sip")]
+    #[case(WireFormat::MsgPack, "opra")]
     #[tokio::test]
     async fn authentication_diagnostics_exclude_peer_text(
         #[case] format: WireFormat,
         #[case] feed: &'static str,
-        #[case] malformed: bool,
+        #[values(Some(402), Some(406), Some(500), None)] code: Option<u16>,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/endpoint-canary", listener.local_addr().unwrap());
@@ -1413,19 +1500,8 @@ mod tests {
             let mut socket = accept_async(listener.accept().await.unwrap().0)
                 .await
                 .unwrap();
-            let auth = receive_market(&mut socket, format).await;
-            assert_eq!(auth["action"], "auth");
-            let code = if malformed {
-                json!("peer-canary")
-            } else {
-                json!(402)
-            };
-            send_market(
-                &mut socket,
-                format,
-                json!([{"T":"error","code":code,"msg":"peer-canary"}]),
-            )
-            .await;
+            let code = code.map_or_else(|| json!("peer-canary"), |code| json!(code));
+            reject_market_auth(&mut socket, format, code).await;
         };
         let sockets = SocketControlFactory::new(*ALPACA_CLIENT_ID, Some(*ALPACA));
         let (result, ()) = tokio::join!(
@@ -1435,11 +1511,11 @@ mod tests {
         let error = result.unwrap_err();
         let diagnostic = format!("{error:#} {error:?}");
         assert!(diagnostic.contains(feed));
-        assert!(diagnostic.contains(if malformed {
-            "authentication response"
-        } else {
-            "code 402"
-        }));
+        let expected = code.map_or_else(
+            || "authentication response".to_string(),
+            |code| format!("code {code}"),
+        );
+        assert!(diagnostic.contains(&expected));
         assert!(!diagnostic.contains("canary"));
     }
 }

@@ -120,8 +120,11 @@ current WebSocket connection. The execution client also waits for the broker to
 confirm `trade_updates` and for the initial account to appear in the engine cache.
 If the private connection changes during startup, it reconciles the gap before
 reporting ready. Calling `connect()` during recovery waits for the existing session.
-A handshake timeout triggers authentication on a fresh connection. An explicit
-authentication rejection is reported to the caller waiting for readiness.
+A handshake timeout triggers authentication on a fresh connection. During
+reauthentication, market feeds also retry on a fresh connection after error
+`406` (connection limit) or `500` (internal error). Both errors fail the initial
+connection immediately. Other explicit authentication rejections are reported
+to the caller waiting for readiness.
 
 ### WebSocket heartbeats and recovery
 

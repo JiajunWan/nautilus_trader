@@ -46,6 +46,8 @@ pub(crate) enum RetryHandshake {
     Timeout,
     #[error("Alpaca WebSocket handshake send interrupted")]
     Interrupted,
+    #[error("Alpaca authentication temporarily rejected (code {0})")]
+    Rejected(u16),
 }
 
 pub(crate) trait Handshake: Sync {
