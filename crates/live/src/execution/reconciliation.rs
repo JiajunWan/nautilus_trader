@@ -44,7 +44,10 @@ use nautilus_execution::reconciliation::{
 };
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
-    events::{OrderCancelRejected, OrderCanceled, OrderEventAny, OrderFilled, OrderModifyRejected},
+    events::{
+        OrderCancelRejected, OrderCanceled, OrderEventAny, OrderFilled, OrderModifyRejected,
+        OrderUpdated,
+    },
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, Venue,
         VenueOrderId,
@@ -309,6 +312,20 @@ pub(super) struct InflightCheck {
     // `Instant` debug output is runtime-specific and intentionally only useful
     // as an opaque monotonic offset.
     pub last_query_at: Option<dst::time::Instant>,
+}
+
+impl InflightCheck {
+    // A resolution without a command ID retires the oldest tracked command
+    pub(super) fn remove_command(&mut self, command_id: Option<UUID4>) {
+        let index = match command_id {
+            Some(command_id) => self.command_ids.iter().position(|id| *id == command_id),
+            None => (!self.command_ids.is_empty()).then_some(0),
+        };
+
+        if let Some(index) = index {
+            self.command_ids.remove(index);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1069,6 +1086,31 @@ pub(super) fn create_position_reconciliation_report(
     report
 }
 
+/// Builds a terminal reconciliation update closing an open order whose fills already reached
+/// or exceeded its confirmed quantity without altering the confirmed terms.
+pub(super) fn create_reconciliation_filled_update(
+    order: &OrderAny,
+    ts_now: UnixNanos,
+) -> OrderEventAny {
+    OrderEventAny::Updated(OrderUpdated::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        order.quantity(),
+        UUID4::new(),
+        ts_now,
+        ts_now,
+        true, // reconciliation
+        order.venue_order_id(),
+        order.account_id(),
+        None, // price (preserve existing price / protection_price)
+        None, // trigger_price (preserve existing trigger_price)
+        None, // protection_price
+        order.is_quote_quantity(),
+    ))
+}
+
 /// Builds a reconciliation cancel for an order resolved without a venue status report.
 pub(super) fn create_reconciliation_canceled(
     order: &OrderAny,
@@ -1622,6 +1664,33 @@ pub(super) mod tests {
                 assert!(results[0].fills.is_empty());
             }
         }
+    }
+
+    #[rstest]
+    #[case::tracked(3, Some(1), vec![0, 2])]
+    #[case::untracked(3, Some(3), vec![0, 1, 2])]
+    #[case::uncorrelated(3, None, vec![1, 2])]
+    #[case::uncorrelated_empty(0, None, vec![])]
+    fn test_inflight_check_remove_command(
+        #[case] tracked: usize,
+        #[case] command: Option<usize>,
+        #[case] expected: Vec<usize>,
+    ) {
+        let ids: Vec<UUID4> = (0..4).map(|_| UUID4::new()).collect();
+
+        let mut check = InflightCheck {
+            command_ids: ids[..tracked].to_vec(),
+            submitted_at: dst::time::Instant::now(),
+            retry_count: 0,
+            last_query_at: None,
+        };
+
+        let command_id = command.map(|idx| ids[idx]);
+
+        check.remove_command(command_id);
+
+        let expected: Vec<UUID4> = expected.into_iter().map(|idx| ids[idx]).collect();
+        assert_eq!(check.command_ids, expected);
     }
 
     #[rstest]

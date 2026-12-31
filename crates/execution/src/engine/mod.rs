@@ -975,7 +975,11 @@ impl ExecutionEngine {
                 cache
                     .orders(None, None, None, None, None)
                     .into_iter()
-                    .filter(|o| !o.is_closed() && should_handle_own_book_order(o))
+                    .filter(|o| {
+                        !o.is_closed()
+                            && !o.leaves_qty().is_zero()
+                            && should_handle_own_book_order(o)
+                    })
                     .map(|o| (o.instrument_id(), o.to_own_book_order()))
                     .collect()
             } else {
@@ -3807,31 +3811,52 @@ impl ExecutionEngine {
             return Ok(());
         }
 
-        let potential_overfill = order.calculate_overfill(fill.last_qty);
+        let potential_filled = order
+            .filled_qty()
+            .checked_add(fill.last_qty)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Order fill quantity overflowed Quantity raw bounds for {}: {} + {}",
+                    order.client_order_id(),
+                    order.filled_qty(),
+                    fill.last_qty
+                )
+            })?;
 
-        if potential_overfill.is_positive() {
-            if self.config.allow_overfills {
-                log::warn!(
-                    "Order overfill detected: {} potential_overfill={}, current_filled={}, last_qty={}, quantity={}",
-                    order.client_order_id(),
-                    potential_overfill,
-                    order.filled_qty(),
-                    fill.last_qty,
-                    order.quantity()
-                );
-            } else {
-                let msg = format!(
-                    "Order overfill rejected: {} potential_overfill={}, current_filled={}, last_qty={}, quantity={}. \
+        if potential_filled <= order.quantity() {
+            return Ok(());
+        }
+
+        let quantity_limit = order.pending_fill_quantity_limit();
+
+        let Some(potential_overfill) = potential_filled
+            .checked_sub(quantity_limit)
+            .filter(|overfill| overfill.is_positive())
+        else {
+            return Ok(());
+        };
+
+        if self.config.allow_overfills {
+            log::warn!(
+                "Order overfill detected: {} potential_overfill={}, current_filled={}, last_qty={}, quantity={}",
+                order.client_order_id(),
+                potential_overfill,
+                order.filled_qty(),
+                fill.last_qty,
+                quantity_limit
+            );
+        } else {
+            let msg = format!(
+                "Order overfill rejected: {} potential_overfill={}, current_filled={}, last_qty={}, quantity={}. \
                 Set `allow_overfills=true` in ExecutionEngineConfig to allow overfills.",
-                    order.client_order_id(),
-                    potential_overfill,
-                    order.filled_qty(),
-                    fill.last_qty,
-                    order.quantity()
-                );
-                log::warn!("{msg}");
-                anyhow::bail!("{msg}");
-            }
+                order.client_order_id(),
+                potential_overfill,
+                order.filled_qty(),
+                fill.last_qty,
+                quantity_limit
+            );
+            log::warn!("{msg}");
+            anyhow::bail!("{msg}");
         }
 
         Ok(())
@@ -4244,6 +4269,16 @@ impl ExecutionEngine {
                 ts_init,
             })
         } else {
+            let unrealized_pnl = position
+                .unrealized_pnl(fill_voided.last_px)
+                .unwrap_or_else(|e| {
+                    log::error!(
+                        "Failed to calculate unrealized PnL for position {}: {e}",
+                        position.id,
+                    );
+                    Money::zero(position.settlement_currency)
+                });
+
             PositionEvent::PositionChanged(PositionChanged {
                 trader_id: position.trader_id,
                 strategy_id: position.strategy_id,
@@ -4263,7 +4298,7 @@ impl ExecutionEngine {
                 avg_px_close: position.avg_px_close,
                 realized_return: position.realized_return,
                 realized_pnl: position.realized_pnl,
-                unrealized_pnl: Money::zero(position.quote_currency),
+                unrealized_pnl,
                 event_id,
                 ts_opened: position.ts_opened,
                 ts_event: fill_voided.ts_event,
