@@ -76,7 +76,7 @@ use crate::{
     market_stream::{
         StockChannel, StockStream, StockSubscriptions, WireFormat, index_bar_type, live_bar_type,
     },
-    option_provider::{is_option_symbol, load_option_chain},
+    option_provider::{collect_option_chain, is_option_symbol},
     option_spread,
     provider::{index_instrument, load_equities, load_instrument},
 };
@@ -299,7 +299,7 @@ impl AlpacaDataClient {
         let book = self.definitions.clone();
         let sender = self.sender.clone();
         tasks.spawn(async move {
-            let result = tokio::select! {
+            let mut result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
                 result = fut => result,
@@ -313,10 +313,15 @@ impl AlpacaDataClient {
                 return;
             };
             book.pending_requests.remove(index);
-            let result = result.and_then(|mut response| {
-                book.apply_response(&mut response, &sender)?;
-                Ok(response)
-            });
+            let response = match &mut result {
+                Ok(response) => Some(response),
+                Err(e) => e.downcast_mut::<PartialResponse>().map(|p| &mut p.response),
+            };
+            if let Some(response) = response
+                && let Err(e) = book.apply_response(response, &sender)
+            {
+                result = Err(e);
+            }
             send_request_result(&sender, request_id, result);
         })?;
         state.pending_requests.push(request_id);
@@ -657,7 +662,7 @@ impl DataClient for AlpacaDataClient {
         self.spawn_request(request.request_id, async move {
             let clock = get_atomic_clock_realtime();
             let ts_init = clock.get_time_ns();
-            let instruments = match &request.params {
+            let (instruments, error) = match &request.params {
                 Some(params) if params.contains_key("option_underlying") => {
                     let underlying = params
                         .get_str("option_underlying")
@@ -672,7 +677,9 @@ impl DataClient for AlpacaDataClient {
                             })
                             .transpose()
                     };
-                    load_option_chain(
+                    let mut rows = Vec::new();
+                    let error = collect_option_chain(
+                        &mut rows,
                         &http,
                         underlying,
                         string_param("root_symbol")?,
@@ -680,7 +687,9 @@ impl DataClient for AlpacaDataClient {
                         string_param("expiration_date_lte")?,
                         ts_init,
                     )
-                    .await?
+                    .await
+                    .err();
+                    (rows, error)
                 }
                 _ => {
                     let mut rows = load_equities(&http, ts_init).await?;
@@ -690,10 +699,10 @@ impl DataClient for AlpacaDataClient {
                         rows.push(index_instrument(id, ts_init)?);
                     }
 
-                    rows
+                    (rows, None)
                 }
             };
-            Ok(DataResponse::Instruments(InstrumentsResponse::new(
+            let response = InstrumentsResponse::new(
                 request.request_id,
                 client_id,
                 *ALPACA,
@@ -702,7 +711,8 @@ impl DataClient for AlpacaDataClient {
                 datetime_to_unix_nanos(request.end),
                 ts_init,
                 request.params,
-            )))
+            );
+            complete_rows_response(DataResponse::Instruments(response), error)
         })
     }
 
@@ -780,7 +790,7 @@ impl DataClient for AlpacaDataClient {
                 get_atomic_clock_realtime().get_time_ns(),
                 request.params,
             );
-            history_response(DataResponse::Quotes(response), error)
+            complete_rows_response(DataResponse::Quotes(response), error)
         })
     }
 
@@ -810,7 +820,7 @@ impl DataClient for AlpacaDataClient {
                 get_atomic_clock_realtime().get_time_ns(),
                 request.params,
             );
-            history_response(DataResponse::Trades(response), error)
+            complete_rows_response(DataResponse::Trades(response), error)
         })
     }
 
@@ -899,7 +909,7 @@ impl DataClient for AlpacaDataClient {
                 get_atomic_clock_realtime().get_time_ns(),
                 request.params,
             );
-            history_response(DataResponse::Bars(response), error)
+            complete_rows_response(DataResponse::Bars(response), error)
         })
     }
 }
@@ -937,7 +947,7 @@ struct PartialResponse {
     response: DataResponse,
 }
 
-fn history_response(
+fn complete_rows_response(
     response: DataResponse,
     error: Option<anyhow::Error>,
 ) -> anyhow::Result<DataResponse> {

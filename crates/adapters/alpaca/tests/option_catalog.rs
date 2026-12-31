@@ -17,7 +17,7 @@
 
 use std::{collections::BTreeMap, process::Command, time::Duration};
 
-use axum::{Json, Router, extract::Query, routing::get};
+use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
 use jiff::Timestamp;
 use nautilus_alpaca::{
     common::ALPACA, config::AlpacaDataClientConfig, data::AlpacaDataClient, request_option_catalog,
@@ -31,7 +31,7 @@ use nautilus_common::{
     },
 };
 use nautilus_core::{UUID4, datetime::iso8601_to_unix_nanos};
-use nautilus_model::{identifiers::InstrumentId, instruments::Instrument};
+use nautilus_model::{data::Data, identifiers::InstrumentId, instruments::Instrument};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::{
@@ -68,6 +68,93 @@ fn dated_contract(root: &str, expiry: &str) -> Value {
             "delayed_settlement": false
         }]
     })
+}
+
+#[rstest]
+#[case::later_page(true, false, "Loading Alpaca option contracts")]
+#[case::bounded(true, true, "Loading Alpaca option contracts")]
+#[case::calendar(false, false, "Loading Alpaca trading calendar")]
+#[tokio::test]
+async fn incomplete_chain_retains_verified_contracts_and_first_error(
+    #[case] fail_page: bool,
+    #[case] bounded: bool,
+    #[case] reason: &str,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = AlpacaDataClientConfig::builder()
+        .api_key("fixture-key".into())
+        .api_secret("fixture-secret".into())
+        .base_url_http_trading(format!("http://{}", listener.local_addr().unwrap()))
+        .build();
+    let app = Router::new()
+        .route(
+            "/v2/options/contracts",
+            get(
+                move |Query(params): Query<BTreeMap<String, String>>| async move {
+                    if params.contains_key("page_token") {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    Ok(Json(json!({
+                        "option_contracts": [contract("SPXW"), contract("SPXO")],
+                        "next_page_token": fail_page.then_some("next")
+                    })))
+                },
+            ),
+        )
+        .route(
+            "/v2/calendar",
+            get(async || StatusCode::SERVICE_UNAVAILABLE),
+        );
+    tokio::spawn(axum::serve(listener, app).into_future());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let client = AlpacaDataClient::new("ALPACA".into(), &config).unwrap();
+    let id = UUID4::new();
+    let params = serde_json::from_value(json!({"option_underlying": "SPX"})).unwrap();
+    client
+        .request_instruments(RequestInstruments::new(
+            bounded.then_some(Timestamp::UNIX_EPOCH),
+            None,
+            None,
+            Some(*ALPACA),
+            id,
+            0.into(),
+            Some(params),
+        ))
+        .unwrap();
+
+    // SPXO settles in the morning and needs no calendar close
+    let expected = InstrumentId::from("SPXO261216C07350000.ALPACA");
+    let wait = Duration::from_secs(5);
+    if !bounded {
+        let Some(DataEvent::Data(Data::Instrument(row))) =
+            timeout(wait, events.recv()).await.unwrap()
+        else {
+            panic!("expected current definition");
+        };
+        assert_eq!(row.id(), expected);
+    }
+    let Some(DataEvent::RequestFailed(failure)) = timeout(wait, events.recv()).await.unwrap()
+    else {
+        panic!("expected failed chain request");
+    };
+    assert_eq!(failure.request_id, id);
+    assert!(failure.reason.contains(reason), "{}", failure.reason);
+    let Some(DataResponse::Instruments(response)) = failure.response else {
+        panic!("expected partial chain");
+    };
+    assert_eq!(response.correlation_id, id);
+    assert_eq!(response.start.is_some(), bounded);
+    assert_eq!(response.data.len(), 1);
+    assert_eq!(response.data[0].id(), expected);
+    assert!(events.try_recv().is_err());
+
+    if fail_page {
+        let error = request_option_catalog(&config, "SPX", None, None, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(reason));
+    }
 }
 
 #[tokio::test]

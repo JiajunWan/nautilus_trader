@@ -591,37 +591,54 @@ pub(crate) fn underlying_and_root(symbol: &str) -> (&str, Option<&str>) {
     (symbol, None)
 }
 
-pub(crate) async fn load_option_chain(
+pub(crate) async fn collect_option_chain(
+    instruments: &mut Vec<InstrumentAny>,
     http: &AlpacaHttpClient,
     underlying: &str,
     root: Option<&str>,
     expiration_date_gte: Option<&str>,
     expiration_date_lte: Option<&str>,
     ts_init: UnixNanos,
-) -> anyhow::Result<Vec<InstrumentAny>> {
+) -> anyhow::Result<()> {
     let (underlying, alias) = underlying_and_root(underlying);
     ensure!(
         root.is_none() || alias.is_none() || alias == root,
         "Conflicting Alpaca option root filters"
     );
-    let listings = load_listings(
+    let mut listings = Vec::new();
+    let mut error = collect_listings(
+        &mut listings,
         http,
         underlying,
         root.or(alias),
         expiration_date_gte,
         expiration_date_lte,
     )
-    .await?;
+    .await
+    .err();
+
     let contracts = qualified_contracts(&listings);
-    let closes = expiration_closes(http, &contracts).await?;
-    contracts
-        .into_iter()
-        .map(|(contract, kind)| {
-            contract
-                .instrument(kind, &closes, ts_init)
-                .with_context(|| format!("Parsing Alpaca option contract {}", contract.symbol))
-        })
-        .collect()
+
+    // Only PM-settled index contracts require a calendar close
+    let closes = expiration_closes(http, &contracts)
+        .await
+        .unwrap_or_else(|e| {
+            error.get_or_insert(e);
+            BTreeMap::new()
+        });
+    instruments.reserve(contracts.len());
+    for (contract, kind) in contracts {
+        match contract.instrument(kind, &closes, ts_init) {
+            Ok(instrument) => instruments.push(instrument),
+            Err(e) => {
+                let symbol = &contract.symbol;
+                error.get_or_insert_with(|| {
+                    e.context(format!("Parsing Alpaca option contract {symbol}"))
+                });
+            }
+        }
+    }
+    error.map_or(Ok(()), Err)
 }
 
 fn qualified_contracts(
@@ -640,7 +657,9 @@ pub(crate) async fn load_option_catalog(
     expiration_date_gte: Option<&str>,
     expiration_date_lte: Option<&str>,
 ) -> anyhow::Result<Vec<OptionCatalogEntry>> {
-    let listings = load_listings(
+    let mut listings = Vec::new();
+    collect_listings(
+        &mut listings,
         http,
         underlying,
         root_filter,
@@ -683,13 +702,14 @@ pub(crate) fn append_option_filters<'a>(
     Ok((start, end))
 }
 
-async fn load_listings(
+async fn collect_listings(
+    listings: &mut Vec<AlpacaOptionContract>,
     http: &AlpacaHttpClient,
     underlying: &str,
     root_filter: Option<&str>,
     expiration_date_gte: Option<&str>,
     expiration_date_lte: Option<&str>,
-) -> anyhow::Result<Vec<AlpacaOptionContract>> {
+) -> anyhow::Result<()> {
     ensure!(
         !underlying.is_empty() && !underlying.contains(','),
         "Expected one Alpaca option underlying, got {underlying:?}"
@@ -707,7 +727,6 @@ async fn load_listings(
         expiration_date_lte,
     )?;
 
-    let mut listings = Vec::new();
     let mut seen = PageTokens::default();
     let mut page_token = None::<String>;
     loop {
@@ -729,7 +748,7 @@ async fn load_listings(
             listings.push(contract);
         }
         let Some(token) = page.next_page_token else {
-            return Ok(listings);
+            return Ok(());
         };
         seen.check(&token, "option contracts")?;
         page_token = Some(token);

@@ -451,6 +451,12 @@ and the instrument chain accept explicit expiry bounds. The chain also accepts
 continue to select those roots. Set `params["force_instrument_update"]` to
 `true` when a Nautilus catalog is configured and fresh broker definitions are needed.
 
+A failed chain request can still deliver verified contracts through `on_instrument`.
+Check `failure_reason` in `on_data_response` before treating the chain as complete.
+For example, if the calendar lookup fails, the response can include AM-settled
+contracts while omitting PM-settled contracts that require a closing time.
+The standalone `request_option_catalog` query fails if any page fails.
+
 The instrument chain includes standard equity and ETF contracts and index
 contracts with verified specifications. A newly observed index root remains
 visible in the directory with its broker fields and a null expiration session
