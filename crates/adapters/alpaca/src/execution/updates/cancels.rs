@@ -23,6 +23,7 @@ use nautilus_model::{
     enums::OrderStatus,
     identifiers::{ClientOrderId, VenueOrderId},
     orders::{Order, OrderAny},
+    types::Quantity,
 };
 use tokio::sync::oneshot;
 
@@ -47,6 +48,7 @@ struct PendingReplacement {
     predecessor: VenueOrderId,
     alias: String,
     command_id: UUID4,
+    quantity: Option<Quantity>,
 }
 
 #[derive(Debug, Default)]
@@ -57,6 +59,14 @@ pub(super) struct CancelState {
 }
 
 impl CancelState {
+    pub(super) fn has_pending_upsize(&self, id: ClientOrderId, row: &BrokerOrder) -> bool {
+        self.replacing
+            .get(&id)
+            .filter(|pending| pending.predecessor.as_str() == row.id)
+            .and_then(|pending| pending.quantity)
+            .is_some_and(|qty| qty.as_decimal() > row.filled_qty)
+    }
+
     pub(super) fn replacement_command_id(
         &self,
         id: ClientOrderId,
@@ -206,6 +216,7 @@ impl OrderState {
         predecessor: VenueOrderId,
         alias: &str,
         command_id: UUID4,
+        quantity: Option<Quantity>,
     ) -> anyhow::Result<()> {
         ensure!(
             !self.cancels.waiting.contains_key(&id),
@@ -218,6 +229,7 @@ impl OrderState {
             predecessor,
             alias: alias.to_owned(),
             command_id,
+            quantity,
         });
         Ok(())
     }

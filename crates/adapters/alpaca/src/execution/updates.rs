@@ -1841,7 +1841,21 @@ impl OrderState {
             }
         }
         match update.event.as_str() {
-            "fill" => tracked.set_status(OrderStatus::Filled, &mut self.index),
+            "fill" => {
+                // An unresolved upsize keeps the order open even after the original fills
+                if update.order.status == "filled"
+                    && tracked.filled_qty == update.order.filled_qty
+                    && self.cancels.has_pending_upsize(client_id, &update.order)
+                {
+                    let report = update.order.to_report(
+                        emitter.account_id(),
+                        Some(client_id),
+                        super::now(),
+                    )?;
+                    emitter.send_order_status_report(report);
+                }
+                tracked.set_status(OrderStatus::Filled, &mut self.index);
+            }
             "canceled" if update.order.replaced_by.is_none() => {
                 emitter.emit_order_canceled(&tracked.order, Some(venue_id), ts_event);
                 tracked.set_status(OrderStatus::Canceled, &mut self.index);
@@ -3373,6 +3387,61 @@ mod tests {
             ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills))
                 if report.order_status == OrderStatus::Filled && fills.len() == 1));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn original_fill_during_upsize_waits_for_the_missing_trade() {
+        use super::super::reconnect_fills::PendingFills;
+
+        let (mut state, emitter, mut events) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        let venue = VenueOrderId::from("original");
+        let accepted = update("new", "new", venue.as_str(), id.as_str());
+        state.handle(&accepted, &emitter).unwrap();
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ));
+        state
+            .begin_replacement(id, venue, "alias", UUID4::new(), Some(Quantity::from(2)))
+            .unwrap();
+
+        let mut pending = PendingFills::default();
+        let mut last = update("fill", "filled", venue.as_str(), id.as_str());
+        last.qty = Some(Decimal::new(5, 1));
+        last.order.replaced_by = Some("proposal".into());
+        assert_eq!(
+            pending.handle_stream(&mut state, &emitter, &last).unwrap(),
+            Some(venue)
+        );
+        let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = events.try_recv().unwrap() else {
+            panic!("Expected the last trade");
+        };
+        assert_eq!(fill.last_qty, Quantity::from("0.5"));
+        assert!(events.is_empty());
+
+        let mut first = update(
+            "partial_fill",
+            "partially_filled",
+            venue.as_str(),
+            id.as_str(),
+        );
+        first.qty = last.qty;
+        first.order.filled_qty = Decimal::new(5, 1);
+        pending.handle_stream(&mut state, &emitter, &first).unwrap();
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) =
+            events.try_recv().unwrap()
+        else {
+            panic!("Expected the missing trade and the original terminal status");
+        };
+        assert_eq!(report.order_status, OrderStatus::Filled);
+        assert_eq!(report.venue_order_id, venue);
+        assert_eq!(fills.len(), 1);
+        assert_ne!(fills[0].trade_id, fill.trade_id);
+        assert_eq!(fills[0].last_qty, Quantity::from("0.5"));
+        assert!(pending.is_empty());
+        pending.handle_stream(&mut state, &emitter, &last).unwrap();
+        assert!(events.is_empty());
     }
 
     #[rstest]

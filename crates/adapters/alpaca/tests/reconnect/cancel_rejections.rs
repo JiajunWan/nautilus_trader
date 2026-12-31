@@ -13,13 +13,14 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use axum::response::IntoResponse;
+use axum::{response::IntoResponse, routing::patch};
 use nautilus_common::{
     messages::execution::TradingCommand,
     msgbus::{self, TypedHandler},
 };
 use nautilus_live::{
     execution::{config::ExecutionManagerConfig, manager::ExecutionManager},
+    runner::AsyncRunner,
     testing::ExecutionHarness,
 };
 use nautilus_model::{
@@ -57,7 +58,7 @@ async fn cancel_outcome_retains_its_source(#[case] reply: Reply, #[case] combo: 
 }
 
 async fn exercise_cancel_outcome(reply: Reply, combo: bool) {
-    let (harness, local) = working_order(combo);
+    let (harness, local) = working_order(combo, 1);
     let id = local.client_order_id();
     let venue = local.venue_order_id().unwrap();
 
@@ -95,7 +96,7 @@ async fn exercise_cancel_outcome(reply: Reply, combo: bool) {
     let modify_id = UUID4::new();
     if reply == Reply::Rejected {
         // A separate command is already in flight on this order when the DELETE is sent.
-        mark_pending_modify(&harness, &local, modify_id);
+        mark_pending_modify(&harness, &local, modify_id, None);
         manager.register_inflight(id, modify_id);
     }
     harness.mark_pending_cancel(&local, Some(cancel_id));
@@ -222,7 +223,159 @@ async fn exercise_cancel_outcome(reply: Reply, combo: bool) {
     }
 }
 
-fn working_order(combo: bool) -> (ExecutionHarness, OrderAny) {
+fn modify_api(orders: axum::routing::MethodRouter) -> Router {
+    Router::new()
+        .route(
+            "/v2/account",
+            get(|| async { Json(json!({"currency":"USD","cash":"10000"})) }),
+        )
+        .route("/v2/orders/{id}", orders)
+        .fallback(|| async { Json(json!([])) })
+}
+
+#[tokio::test]
+async fn original_fill_before_upsize_dispatch_denies_the_unsent_command() {
+    let (harness, local) = working_order(false, 1);
+    let id = local.client_order_id();
+    let venue = local.venue_order_id().unwrap();
+    let (patches, mut patched) = mpsc::unbounded_channel();
+    let app = modify_api(patch(async move || {
+        patches.send(()).unwrap();
+        StatusCode::UNPROCESSABLE_ENTITY
+    }));
+    let (mut client, mut socket, mut events, server) =
+        connect(app, harness.cache().clone(), CancellationToken::new()).await;
+    let command_id = UUID4::new();
+    let quantity = Some(Quantity::from(2));
+    mark_pending_modify(&harness, &local, command_id, quantity);
+
+    // The cache has the strategy's pending update while the command is still queued
+    let mut row = order(venue.as_str(), true);
+    row["client_order_id"] = json!(id.as_str());
+    row["type"] = json!("limit");
+    row["limit_price"] = json!("2.00");
+    socket
+        .send(Message::text(
+            json!({
+                "stream":"trade_updates",
+                "data":{"event":"fill","order":row,"timestamp":TS,"qty":"1","price":"2.00"}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let Some(ExecutionEvent::Order(fill @ OrderEventAny::Filled(_))) =
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("Expected the original fill");
+    };
+    harness.exec_engine().borrow_mut().process(&fill);
+    let current = || harness.cache().borrow().order_owned(&id).unwrap();
+    assert_eq!(current().status(), OrderStatus::PendingUpdate);
+
+    client
+        .modify_order(ModifyOrder::new(
+            local.trader_id(),
+            Some(harness.client_id()),
+            local.strategy_id(),
+            local.instrument_id(),
+            id,
+            Some(venue),
+            quantity,
+            None,
+            None,
+            command_id,
+            0.into(),
+            None,
+            None,
+        ))
+        .unwrap();
+    let Some(ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied))) =
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("Expected a local denial for the queued upsize");
+    };
+    assert_eq!(denied.causation_id, Some(command_id));
+    assert_eq!(
+        denied.reason.as_str(),
+        "Cannot modify a closed Alpaca order"
+    );
+    harness
+        .exec_engine()
+        .borrow_mut()
+        .process(&OrderEventAny::ModifyDenied(denied));
+    assert_eq!(current().status(), OrderStatus::Filled);
+    assert_eq!(current().filled_qty(), Quantity::from(1));
+    client.disconnect().await.unwrap();
+    assert!(patched.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn original_fill_after_downsize_uses_the_working_quantity() {
+    let (harness, local) = working_order(false, 3);
+    let id = local.client_order_id();
+    let current = || harness.cache().borrow().order_owned(&id).unwrap();
+    let (patches, mut patched) = mpsc::unbounded_channel();
+    let app = modify_api(patch(
+        async move |Path(previous): Path<String>, Json(body): Json<Value>| {
+            let (next, status) = if previous == "B" {
+                ("C", "pending_new")
+            } else {
+                ("B", "new")
+            };
+            let mut row = order(next, false);
+            row["status"] = json!(status);
+            row["replaces"] = json!(previous);
+            row["type"] = json!("limit");
+            row["client_order_id"] = body["client_order_id"].clone();
+            row["limit_price"] = body["limit_price"].clone();
+            row["qty"] = body["qty"].clone();
+            patches.send(row.clone()).unwrap();
+            Json(row)
+        },
+    ));
+    let (client, mut socket, mut events, server) =
+        connect(app, harness.cache().clone(), CancellationToken::new()).await;
+    harness.register_client(Box::new(client)).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        harness.modify_via_risk(&local, Some("500.00".into()), Some(Quantity::from(1)));
+        let mut working = patched.recv().await.unwrap();
+        let downsize = events.recv().await.unwrap();
+
+        // B is working for one share while the cache still shows three
+        assert_eq!(current().quantity(), Quantity::from(3));
+        harness.modify_via_risk(&local, Some("499.00".into()), Some(Quantity::from(2)));
+        let proposal = patched.recv().await.unwrap();
+        assert_eq!(proposal["replaces"], "B");
+        assert_eq!(proposal["qty"], "2");
+        AsyncRunner::handle_exec_event(downsize);
+        assert_eq!(current().quantity(), Quantity::from(1));
+        assert_eq!(current().pending_fill_quantity_limit(), Quantity::from(2));
+
+        working["status"] = json!("filled");
+        working["filled_qty"] = json!("1");
+        update(&mut socket, "fill", &working).await;
+        while !current().is_closed() {
+            AsyncRunner::handle_exec_event(events.recv().await.unwrap());
+        }
+    })
+    .await
+    .expect("The working order should close without a status query");
+    let cached = current();
+    assert_eq!(cached.status(), OrderStatus::Filled);
+    assert_eq!(cached.venue_order_id(), Some("B".into()));
+    assert_eq!(cached.filled_qty(), Quantity::from(1));
+    assert_eq!(cached.pending_fill_quantity_limit(), Quantity::from(1));
+    server.abort();
+}
+
+fn working_order(combo: bool, quantity: i64) -> (ExecutionHarness, OrderAny) {
     let trader = TraderId::from("TEST-001");
     let client_id = ClientId::from("ALPACA");
     let account = AccountId::from("ALPACA-001");
@@ -248,7 +401,7 @@ fn working_order(combo: bool) -> (ExecutionHarness, OrderAny) {
         .instrument_id(harness.instrument_id())
         .client_order_id(id)
         .side(OrderSide::Buy)
-        .quantity(Quantity::from(1))
+        .quantity(Quantity::from(quantity))
         .price(Price::from("2.00"))
         .build();
     local
@@ -266,7 +419,12 @@ fn working_order(combo: bool) -> (ExecutionHarness, OrderAny) {
     (harness, local)
 }
 
-fn mark_pending_modify(harness: &ExecutionHarness, local: &OrderAny, modify_id: UUID4) {
+fn mark_pending_modify(
+    harness: &ExecutionHarness,
+    local: &OrderAny,
+    modify_id: UUID4,
+    quantity: Option<Quantity>,
+) {
     let mut pending = OrderPendingUpdate::new(
         local.trader_id(),
         local.strategy_id(),
@@ -278,6 +436,7 @@ fn mark_pending_modify(harness: &ExecutionHarness, local: &OrderAny, modify_id: 
         0.into(),
         false,
         local.venue_order_id(),
+        quantity,
     );
     pending.causation_id = Some(modify_id);
     harness

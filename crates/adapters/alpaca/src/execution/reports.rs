@@ -480,11 +480,15 @@ impl BrokerOrder {
 
     /// A group member has its own executions once its broker UUID is bound.
     pub(super) fn supports_fill_recovery(&self, bound: Option<VenueOrderId>) -> bool {
-        let bound_member = self.asset_class == "us_equity"
-            && matches!(self.order_class.as_deref(), Some("bracket" | "oto" | "oco"))
-            && bound.is_some_and(|id| id.as_str() == self.id);
+        let current = bound.is_some_and(|id| id.as_str() == self.id);
+        let bound_member = current
+            && self.asset_class == "us_equity"
+            && matches!(self.order_class.as_deref(), Some("bracket" | "oto" | "oco"));
+
+        // A filled original can still name an unconfirmed successor in replaced_by
         (self.is_simple() || bound_member)
             && (self.awaiting_replacement()
+                || (current && self.status == "filled")
                 || (self.replaced_by.is_none()
                     && (self.replaces.is_none() || self.confirmed_predecessor().is_some())))
     }

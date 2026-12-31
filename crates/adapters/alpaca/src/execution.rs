@@ -512,6 +512,10 @@ impl AlpacaExecutionClient {
     ) -> anyhow::Result<(VenueOrderId, Value)> {
         self.ensure_trading_ready()?;
         let mut state = self.trading_state()?;
+        ensure!(
+            !order.is_closed() && !state.is_terminal(order.client_order_id()),
+            "Cannot modify a closed Alpaca order"
+        );
         let venue_id = state.active_order_id(order, cmd.venue_order_id)?;
         let existing = state.advanced_instructions(venue_id);
         let mut payload = replacement_request(order, cmd, venue_id, existing)?;
@@ -523,6 +527,7 @@ impl AlpacaExecutionClient {
             venue_id,
             replacement_client_id,
             cmd.command_id,
+            cmd.quantity,
         )?;
         state.register_alias(replacement_client_id.to_owned(), order.client_order_id());
         if let Some(instructions) = instructions {

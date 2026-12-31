@@ -199,6 +199,145 @@ async fn reconnect_reports_partial_status_only_after_cancel_rejection() {
 }
 
 #[rstest]
+#[case::pending(false, false)]
+#[case::cancel_pending(true, false)]
+#[case::timed_out(false, true)]
+#[tokio::test]
+async fn original_fill_settles_upsize_without_a_query(#[case] cancel: bool, #[case] timeout: bool) {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let strategy = StrategyId::from("PERIODIC-001");
+    let checks = LiveExecutionEngineConfig {
+        reconciliation: false,
+        inflight_check_interval_ms: if timeout { 50 } else { 0 },
+        inflight_check_threshold_ms: 100,
+        inflight_check_retries: 1,
+        ..Default::default()
+    };
+    let (mut node, account, mut events) = periodic_node(&http, &ws, strategy, checks);
+    let cache = node.kernel().cache();
+    let id = ClientOrderId::from("TARGET");
+    let venue = VenueOrderId::from("ORIGINAL");
+    let local = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(node.kernel().trader_id())
+        .strategy_id(strategy)
+        .instrument_id(cache_spy(&cache))
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .price(Price::from("500.00"))
+        .build();
+    cache_accepted_order(&cache, local, account, venue, TS.parse().unwrap());
+
+    let (patches, mut patched) = mpsc::unbounded_channel();
+    let app = periodic_broker(json!([]))
+        .route("/v2/orders", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/orders/ORIGINAL",
+            axum::routing::patch(async move |Json(body): Json<Value>| {
+                let mut next = order("NEXT", false);
+                next["client_order_id"] = body["client_order_id"].clone();
+                next["type"] = json!("limit");
+                next["limit_price"] = body["limit_price"].clone();
+                next["qty"] = body["qty"].clone();
+                next["replaces"] = json!("ORIGINAL");
+                next["status"] = json!("pending_new");
+                patches.send(next.clone()).unwrap();
+                Json(next)
+            }),
+        );
+
+    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let handle = node.handle();
+    let fixture = async {
+        let mut socket = accept_private(&ws).await;
+        wait_until_async(|| async { handle.is_running() }, Duration::from_secs(5)).await;
+        let actor = ActorEntry::<OrderObserver>::find(&strategy.inner()).unwrap();
+        actor
+            .step(|s| {
+                s.modify_order(id, Some(Quantity::from(2)), None, None, None, None)
+                    .unwrap();
+            })
+            .unwrap();
+        let mut next = patched.recv().await.unwrap();
+        assert_eq!(next["qty"], "2");
+        let current = || cache.borrow().order_owned(&id).unwrap();
+
+        if cancel {
+            actor
+                .step(|s| s.cancel_order(id, None, None).unwrap())
+                .unwrap();
+            wait_until_async(
+                || async { current().has_pending_cancel_command() },
+                Duration::from_secs(2),
+            )
+            .await;
+        }
+
+        if timeout {
+            wait_until_async(
+                || async { current().has_pending_quantity_upsizes() },
+                Duration::from_secs(2),
+            )
+            .await;
+        }
+
+        let mut original = order(venue.as_str(), true);
+        original["client_order_id"] = json!(id.as_str());
+        original["type"] = json!("limit");
+        original["limit_price"] = json!("500.00");
+
+        if cancel {
+            original["replaced_by"] = json!("NEXT");
+        }
+
+        cancels::update(&mut socket, "fill", &original).await;
+        let fill = events.fills.recv().await.unwrap();
+        assert_eq!(fill.venue_order_id, venue);
+        assert!(!fill.reconciliation);
+        wait_until_async(|| async { current().is_closed() }, Duration::from_secs(2)).await;
+        next["status"] = json!("rejected");
+        cancels::update(&mut socket, "order_replace_rejected", &next).await;
+        cancels::update(&mut socket, "fill", &original).await;
+
+        // Wait for the stream to consume both the late rejection and the duplicate fill
+        let marker = order("AFTER-REPLAY", false);
+        cancels::update(&mut socket, "new", &marker).await;
+        wait_until_async(
+            || async { cache.borrow().order_ref(&"AFTER-REPLAY".into()).is_some() },
+            Duration::from_secs(2),
+        )
+        .await;
+        handle.stop();
+        socket
+    };
+    let (result, _socket) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(node.run(), fixture)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    let cached = cache.borrow().order_owned(&id).unwrap();
+    assert_eq!(cached.status(), OrderStatus::Filled);
+    assert_eq!(cached.venue_order_id(), Some(venue));
+    assert_eq!(cached.quantity(), Quantity::from(1));
+    assert_eq!(cached.filled_qty(), Quantity::from(1));
+    assert_eq!(cached.pending_fill_quantity_limit(), Quantity::from(1));
+    assert!(
+        matches!(cached.last_event(), OrderEventAny::Updated(e) if e.reconciliation && e.causation_id.is_none())
+    );
+    assert!(events.fills.try_recv().is_err());
+    {
+        let cache = cache.borrow();
+        let positions = cache.positions_open(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, Quantity::from(1));
+    }
+    node.dispose();
+    server.abort();
+}
+
+#[rstest]
 #[case::cancel(StatusCode::NO_CONTENT, "canceled", OrderStatus::Canceled)]
 #[case::fill(StatusCode::NO_CONTENT, "filled", OrderStatus::Filled)]
 #[case::timeout(
