@@ -7,7 +7,7 @@ for example `SPY.ALPACA`. Option IDs use the full OCC contract symbol with the s
 | Product                                    | Market data                                                        | Order execution                                                                     |
 | ------------------------------------------ | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
 | [Equities](#market-data)                   | Live and historical quotes, trades, and bars.                      | [Whole shares](#orders), including eligible extended-hours orders.                  |
-| [Indices](#index-data)                    | Live and historical index values and bars.                         | Reference data only.                                                               |
+| [Indices](#index-data)                     | Live and historical index values and bars.                         | Reference data only.                                                                |
 | [Options](#option-market-data)             | Live quotes and trades, historical trades and bars, and snapshots. | [Whole contracts](#single-leg-options) on supported equity, ETF, and index options. |
 | [Option spreads](#multi-leg-option-orders) | Quotes for individual legs only.                                   | One-lot DAY limit orders with two to four legs.                                     |
 
@@ -205,9 +205,11 @@ Missing data from the selected source leaves a gap. The overnight source is
 `AlpacaOvernightFeed::Boats` for direct Blue Ocean data or
 `AlpacaOvernightFeed::Overnight` for Alpaca's derived live feed.
 
-Default historical equity quotes, trades and one-minute bars use the same
-selection, with BOATS providing the overnight history. Before the first 23/5
-session, historical requests retain coverage from both configured feeds.
+Historical equity quotes, trades and one-minute bars use the same selection.
+The client queries only BOATS for windows entirely within the 20:00 hour
+and only SIP for windows entirely outside that hour. A bar closing at 21:00
+belongs to BOATS because it opened at 20:59.
+Before the first 23/5 session, historical requests retain coverage from both feeds.
 A single configured feed and IEX configurations keep their existing behavior.
 To query an individual historical source directly, set `params["feed"]` to
 `"sip"`, `"iex"` or `"boats"`.
@@ -250,6 +252,49 @@ These calls use the market data credentials and need no active streaming client.
 - `await request_index_values(config, "VIX", "2026-12-16T14:30:00Z", "2026-12-16T15:00:00Z")`
   returns updates in ascending time order, optionally bounded by a positive `limit`.
 
+### Historical request windows
+
+The Alpaca data client returns historical bars, trades and quotes in chronological order.
+The bounds it receives determine which records count toward a positive `limit`.
+
+| Request                       | Selection                                                                |
+| ----------------------------- | ------------------------------------------------------------------------ |
+| With `start`                  | From `start` through `end`, keeping the earliest records if limited.     |
+| Without `start`, with `limit` | The most recent records through `end`, including earlier days as needed. |
+| Only `end`                    | From midnight in New York on the date of `end` through `end`.            |
+| No bounds or limit            | Alpaca's default window for the current day.                             |
+
+When `end` is omitted, Alpaca determines the latest available time for the feed.
+With SIP and overnight history enabled, the client uses the same request time
+for every symbol and checks each event against its feed's time window.
+For example, a BOATS quote timestamped just after 21:00 New York time is
+excluded even if the client sent the request just before 21:00.
+
+Both feeds share one limit. The client reads forward from `start` or backward
+from the latest eligible event when `start` is omitted. If SIP has one complete
+quote since 21:00, a request for the latest 20 quotes asks BOATS for the
+preceding 19. For limited quote and trade requests, the client reads one
+feed at a time per symbol.
+
+In a strategy, `request_quotes` and `request_trades` accept `limit` only for a
+single instrument. For multiple instruments, omit `limit` or send a separate
+request per instrument. When called directly, the Rust `AlpacaDataClient` can
+query up to four symbols concurrently with one `limit` shared across all symbols.
+
+After checking at most two sessions individually, the client pages the remaining
+range. Empty sessions follow the same rule, including weekends and holidays.
+For example, `self.request_bars(bar_type, limit=20)` can reach back across
+a weekend to return the latest 20 completed bars.
+
+For one-minute bars with a `start` and a `limit`, the client checks how many
+minutes remain in the first two sessions. If the requested count exceeds that
+capacity, it queries SIP and the first BOATS hour in parallel. It only requests
+later BOATS sessions that could contribute to the result. The merged bars
+still respect the shared limit.
+
+A failed request can still deliver partial history. Check `failure_reason` in
+`on_data_response` before relying on it.
+
 ### Timestamps and quote filtering
 
 External live equity bars use one-minute LAST aggregation. Historical bars retain the
@@ -264,9 +309,9 @@ Historical quotes and trades use the event timestamp for both fields.
 Streamed stock and option quotes and historical stock `QuoteTick` responses
 require a positive price and size on both sides. Valid locked quotes are
 published. When either side is withdrawn, the cache retains its last complete
-quote, so consumers should check its age. Historical requests with a limit can
-return fewer quotes after filtering the fetched rows. On-demand option snapshots
-retain the venue data.
+quote, so consumers should check its age. Only complete historical quotes count
+toward `limit`. The latest complete quote can predate a withdrawal. On-demand
+option snapshots retain the venue data.
 
 ### Price precision
 
@@ -349,8 +394,10 @@ Set `load_option_symbols` to publish selected contracts at startup.
 
 Use the standard history requests for option trades and externally aggregated
 LAST bars on individual OCC contracts. A trade request can include both stock
-and option contract IDs and returns one chronological batch. Request each bar
-type separately. Option historical trades and bars use Alpaca's account data
+and option contract IDs and returns one chronological batch. For option-only
+trade requests, the client queries up to four contracts concurrently, even
+with overnight equity data enabled. Request each bar type separately.
+Option historical trades and bars use Alpaca's account data
 entitlement and accept no feed override. For mixed stock and option trade
 requests, leave the feed parameter unset. Real-time `option_feed` selects the
 WebSocket feed. Alpaca currently has no supported historical option quote

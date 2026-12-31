@@ -13,6 +13,8 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::{borrow::Cow, collections::HashMap};
+
 use axum::{
     Json, Router,
     extract::Path,
@@ -21,7 +23,7 @@ use axum::{
 };
 use futures_util::SinkExt;
 use nautilus_common::{live::runner::set_data_event_sender, messages::data::SubscriptionError};
-use nautilus_core::datetime::iso8601_to_unix_nanos;
+use nautilus_core::{UnixNanos, datetime::iso8601_to_unix_nanos};
 use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
     data::Data,
@@ -888,6 +890,41 @@ async fn reset_cancels_an_in_flight_periodic_refresh() {
     assert!(requests.try_recv().is_err());
 }
 
+fn history_query(uri: &Uri) -> HashMap<Cow<'_, str>, Cow<'_, str>> {
+    url::form_urlencoded::parse(uri.query().unwrap().as_bytes()).collect()
+}
+
+fn stock_history_rows() -> Value {
+    serde_json::from_str(include_str!("../../test_data/stock_history.json")).unwrap()
+}
+
+// Wait for every concurrent request before replying to any of them
+async fn pending_history_requests(
+    requests: &mut mpsc::UnboundedReceiver<(Uri, Reply)>,
+    count: usize,
+) -> Vec<(Uri, Reply)> {
+    let mut pending = Vec::with_capacity(count);
+    for _ in 0..count {
+        pending.push(timeout(WAIT, requests.recv()).await.unwrap().unwrap());
+    }
+    pending
+}
+
+async fn dual_feed_fixture() -> (
+    AlpacaDataClient,
+    mpsc::UnboundedReceiver<(Uri, Reply)>,
+    mpsc::UnboundedReceiver<DataEvent>,
+) {
+    let (mut cfg, requests, events) = fixture().await;
+    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
+    cfg.overnight_feed = Some(AlpacaOvernightFeed::Boats);
+    (
+        AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap(),
+        requests,
+        events,
+    )
+}
+
 async fn history_failure(
     events: &mut mpsc::UnboundedReceiver<DataEvent>,
     request_id: UUID4,
@@ -970,18 +1007,28 @@ async fn historical_quotes_skip_withdrawals_before_the_global_limit() {
             None,
         ))
         .unwrap();
-    for _ in 0..2 {
+    for _ in 0..3 {
         let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
-        let quote = match uri.path() {
-            "/v2/stocks/AAPL/quotes" => {
-                json!({"bp":0,"bs":0,"ap":3.10,"as":5,"t":"2026-11-25T15:00:00Z"})
+        let query = uri.query().unwrap();
+        let (quote, token) = match uri.path() {
+            "/v2/stocks/AAPL/quotes" if query.contains("page_token=older") => {
+                assert!(!query.contains("limit=10000"));
+                (
+                    json!({"bp":3,"bs":1,"ap":3.10,"as":5,"t":"2026-11-25T14:59:59Z"}),
+                    "unused",
+                )
             }
-            "/v2/stocks/SPY/quotes" => {
-                json!({"bp":2.4,"bs":5,"ap":2.4,"as":5,"t":"2026-11-25T15:00:01Z"})
-            }
+            "/v2/stocks/AAPL/quotes" => (
+                json!({"bp":0,"bs":0,"ap":3.10,"as":5,"t":"2026-11-25T15:00:00Z"}),
+                "older",
+            ),
+            "/v2/stocks/SPY/quotes" => (
+                json!({"bp":2.4,"bs":5,"ap":2.4,"as":5,"t":"2026-11-25T15:00:01Z"}),
+                "unused",
+            ),
             path => panic!("unexpected path {path}"),
         };
-        let body = json!({"quotes":[quote], "next_page_token":"unused"});
+        let body = json!({"quotes":[quote], "next_page_token":token});
         reply.send((StatusCode::OK, Json(body))).unwrap();
     }
     let Some(DataEvent::Response(DataResponse::Quotes(response))) =
@@ -1026,8 +1073,7 @@ async fn historical_bar_windows_match_a_single_request(#[case] symbol: &str) {
             ))
             .unwrap();
         let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
-        let query: std::collections::HashMap<_, _> =
-            url::form_urlencoded::parse(uri.query().unwrap().as_bytes()).collect();
+        let query = history_query(&uri);
         let from = query["start"].parse::<Timestamp>().unwrap();
         let to = query["end"].parse::<Timestamp>().unwrap();
         let rows: Vec<_> = [open, first, last]
@@ -1083,9 +1129,11 @@ async fn historical_bars_exclude_the_open_period(
     let hour = jiff::SignedDuration::from_hours(1);
     let current_open = Timestamp::now() - jiff::SignedDuration::from_mins(30);
     let end = future_end.then_some(current_open + hour);
+
+    // A future end can fall on the next New York day
     let request = RequestBars::new(
         bar_type,
-        None,
+        future_end.then_some(current_open),
         end,
         None,
         None,
@@ -1114,6 +1162,806 @@ async fn historical_bars_exclude_the_open_period(
     assert_eq!(response.end, end.map(UnixNanos::from));
     assert_eq!(response.data.len(), 1);
     assert_eq!(response.data[0].ts_init, UnixNanos::from(current_open));
+}
+
+#[rstest]
+#[case::stock("SPY.ALPACA-1-MINUTE-LAST-EXTERNAL")]
+#[case::option("SPY261127C00690000.ALPACA-1-MINUTE-LAST-EXTERNAL")]
+#[case::index("SPX.ALPACA-1-MINUTE-INDEX-EXTERNAL")]
+#[tokio::test]
+async fn latest_bars_page_back_past_an_open_bar(#[case] bar_type: BarType) {
+    let (mut cfg, mut requests, mut events) = fixture().await;
+    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
+    cfg.index_symbols = vec!["SPX".into()];
+    let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    let end: Timestamp = "2026-11-25T14:32:00Z".parse().unwrap();
+    let symbol = bar_type.instrument_id().symbol.to_string();
+    client
+        .request_bars(RequestBars::new(
+            bar_type,
+            None,
+            Some(end),
+            NonZeroUsize::new(2),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        ))
+        .unwrap();
+
+    let bar = |time| json!({"t":time,"o":1,"h":1,"l":1,"c":1,"v":1});
+    for page in 0..2 {
+        let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        let query = history_query(&uri);
+        assert_eq!(query["start"], "1970-01-01T00:00:00Z");
+        assert_eq!(query["end"], end.to_string());
+        assert_eq!(query["sort"], "desc");
+        let rows = if page == 0 {
+            assert_eq!(query["limit"], "3");
+            vec![bar("2026-11-25T14:32:00Z"), bar("2026-11-25T14:31:00Z")]
+        } else {
+            assert_eq!(query["page_token"], "next");
+            assert_eq!(query["limit"], "1");
+            vec![bar("2026-11-25T14:30:00Z")]
+        };
+        let bars = if symbol == "SPY" {
+            json!(rows)
+        } else {
+            json!({(symbol.clone()):rows})
+        };
+        reply
+            .send((
+                StatusCode::OK,
+                Json(json!({"bars":bars,"next_page_token":(page == 0).then_some("next")})),
+            ))
+            .unwrap();
+    }
+    let Some(DataEvent::Response(DataResponse::Bars(response))) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("expected bars");
+    };
+    assert_eq!(response.start, None);
+    assert_eq!(response.end, Some(end.into()));
+    let [first, last] = response.data.as_ref() else {
+        panic!("expected two closed bars");
+    };
+    assert_eq!(
+        first.ts_init,
+        iso8601_to_unix_nanos("2026-11-25T14:31:00Z").unwrap()
+    );
+    assert_eq!(last.ts_init, UnixNanos::from(end));
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn latest_trades_preserve_equal_timestamps_across_pages_on_partial_failure() {
+    let (mut cfg, mut requests, mut events) = fixture().await;
+    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
+    let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    let request_id = UUID4::new();
+    client
+        .request_trades(RequestTrades::new(
+            InstrumentId::from("SPY.ALPACA"),
+            None,
+            None,
+            NonZeroUsize::new(3),
+            None,
+            request_id,
+            0.into(),
+            None,
+        ))
+        .unwrap();
+
+    for id in (0..=2).rev() {
+        let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        let query = history_query(&uri);
+        assert_eq!(query["sort"], "desc");
+        assert_eq!(query["start"], "1970-01-01T00:00:00Z");
+        assert!(!query.contains_key("end"));
+        if id == 0 {
+            reply
+                .send((StatusCode::TOO_MANY_REQUESTS, Json(Value::Null)))
+                .unwrap();
+        } else {
+            let trade = json!({"i":id,"x":"P","p":690.10,"s":id,"t":"2026-11-25T15:00:00Z"});
+            reply
+                .send((
+                    StatusCode::OK,
+                    Json(json!({"trades":[trade],"next_page_token":id.to_string()})),
+                ))
+                .unwrap();
+        }
+    }
+    let failure = history_failure(&mut events, request_id).await;
+    assert!(failure.reason.contains("429"));
+    let Some(DataResponse::Trades(response)) = failure.response else {
+        panic!("expected partial trades");
+    };
+    let [first, last] = response.data.as_ref() else {
+        panic!("expected both trades");
+    };
+    assert_eq!(first.size, nautilus_model::types::Quantity::from(1_u64));
+    assert_eq!(last.size, nautilus_model::types::Quantity::from(2_u64));
+}
+
+#[rstest]
+#[case::summer("2026-07-02T02:00:00Z", "2026-07-01T04:00:00Z")]
+#[case::fall_transition("2026-11-01T20:00:00Z", "2026-11-01T04:00:00Z")]
+#[case::winter("2026-11-25T20:00:00Z", "2026-11-25T05:00:00Z")]
+#[tokio::test]
+async fn end_only_quotes_start_at_new_york_midnight(
+    #[case] end: Timestamp,
+    #[case] midnight: &str,
+) {
+    let (mut cfg, mut requests, mut events) = fixture().await;
+    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
+    let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    client
+        .request_quotes(RequestQuotes::new(
+            InstrumentId::from("SPY.ALPACA"),
+            None,
+            Some(end),
+            None,
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        ))
+        .unwrap();
+    let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let query = history_query(&uri);
+    assert_eq!(query["start"], midnight);
+    assert_eq!(query["sort"], "asc");
+    reply
+        .send((StatusCode::OK, Json(json!({"quotes":[]}))))
+        .unwrap();
+    let Some(DataEvent::Response(DataResponse::Quotes(response))) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("expected quotes");
+    };
+    assert_eq!(response.start, None);
+    assert_eq!(response.end, Some(end.into()));
+}
+
+#[rstest]
+#[case::boats_only(1)]
+#[case::include_previous_sip(2)]
+#[tokio::test]
+async fn latest_quotes_page_across_a_withdrawal_within_the_ats_hour(#[case] limit: usize) {
+    let (client, mut requests, mut events) = dual_feed_fixture().await;
+    let end: Timestamp = "2026-12-29T01:00:02.736324491Z".parse().unwrap();
+    let previous = "2026-12-29T01:00:02.534810994Z";
+    client
+        .request_quotes(RequestQuotes::new(
+            InstrumentId::from("FDX.ALPACA"),
+            None,
+            Some(end),
+            NonZeroUsize::new(limit),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        ))
+        .unwrap();
+
+    for page in 0..2 {
+        let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        let query = history_query(&uri);
+        assert_eq!(query["feed"], "boats");
+        assert_eq!(query["start"], "2026-12-29T01:00:00Z");
+        assert_eq!(query["end"], end.to_string());
+        assert_eq!(query["sort"], "desc");
+        let quote = if page == 0 {
+            assert_eq!(query["limit"], limit.to_string());
+            json!({"bp":250,"bs":15,"ap":0,"as":0,"t":end.to_string()})
+        } else {
+            assert_eq!(query["page_token"], "older");
+            assert_eq!(query["limit"], (limit * 2).to_string());
+            json!({"bp":250,"bs":15,"ap":321.31,"as":11,"t":previous})
+        };
+        let body = json!({"quotes":[quote], "next_page_token":(page == 0).then_some("older")});
+        reply.send((StatusCode::OK, Json(body))).unwrap();
+    }
+    let earlier = "2026-12-29T00:59:56.068254479Z";
+    if limit == 2 {
+        let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        let query = history_query(&uri);
+        assert_eq!(query["feed"], "sip");
+        assert_eq!(query["end"], "2026-12-29T00:59:59.999999999Z");
+        assert_eq!(query["limit"], "1");
+        let quote = json!({"bp":315.86,"bs":40,"ap":316.90,"as":40,"t":earlier});
+        reply
+            .send((StatusCode::OK, Json(json!({"quotes":[quote]}))))
+            .unwrap();
+    }
+    let Some(DataEvent::Response(DataResponse::Quotes(response))) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("expected historical quotes");
+    };
+    assert_eq!(response.start, None);
+    assert_eq!(response.end, Some(end.into()));
+    assert_eq!(response.data.len(), limit);
+    if limit == 2 {
+        assert_eq!(
+            response.data[0].ts_event,
+            iso8601_to_unix_nanos(earlier).unwrap()
+        );
+    }
+    assert_eq!(
+        response.data[limit - 1].ts_event,
+        iso8601_to_unix_nanos(previous).unwrap()
+    );
+    assert!(requests.try_recv().is_err());
+}
+
+#[rstest]
+#[case::sip_to_boats("SPY.ALPACA", "sip", "2026-12-19T00:59:59.99Z")]
+#[case::boats_to_sip("TSLA.ALPACA", "boats", "2026-12-29T01:59:59.99Z")]
+#[tokio::test]
+async fn latest_trades_without_end_filter_the_next_session_before_counting(
+    #[case] id: InstrumentId,
+    #[case] feed: &str,
+    #[case] now: UnixNanos,
+) {
+    let (client, mut requests, _events) = dual_feed_fixture().await;
+    let mut spec = client
+        .history(None, None, NonZeroUsize::new(1), None, None)
+        .unwrap();
+    spec.now = now;
+    let rows = &stock_history_rows()[format!("{feed}_trades")];
+
+    // The first trade arrived after the switch. The SIP record also has zero size.
+    let respond = async {
+        for page in 0..2 {
+            let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+            let query = history_query(&uri);
+            assert_eq!(query["feed"], feed);
+            assert!(!query.contains_key("end"));
+            assert_eq!(
+                query.get("page_token").map(AsRef::as_ref),
+                (page == 1).then_some("older")
+            );
+            let body =
+                json!({"trades":[rows[page]], "next_page_token":(page == 0).then_some("older")});
+            reply.send((StatusCode::OK, Json(body))).unwrap();
+        }
+    };
+    let ids = [id];
+    let ((trades, error), ()) = tokio::join!(trade_history(&client.market, &ids, &spec), respond);
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(trades.len(), 1);
+    assert_eq!(
+        trades[0].ts_event,
+        rows[1]["t"].as_str().unwrap().parse::<UnixNanos>().unwrap()
+    );
+}
+
+#[rstest]
+#[case::friday_night("2026-12-19T01:30:00Z", &["boats", "sip"])]
+#[case::saturday("2026-12-19T16:00:00Z", &["sip", "boats", "sip"])]
+#[case::sunday_before_open("2026-12-21T00:59:59Z", &["sip", "boats", "sip", "boats"])]
+#[tokio::test]
+async fn latest_quotes_reach_friday_across_empty_sessions(
+    #[case] end: Timestamp,
+    #[case] feeds: &[&str],
+) {
+    let (client, mut requests, mut events) = dual_feed_fixture().await;
+    client
+        .request_quotes(RequestQuotes::new(
+            InstrumentId::from("SPY.ALPACA"),
+            None,
+            Some(end),
+            NonZeroUsize::new(1),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        ))
+        .unwrap();
+    let rows = &stock_history_rows()["sip_quotes"];
+    let friday: Timestamp = rows[0]["t"].as_str().unwrap().parse().unwrap();
+
+    for &feed in feeds {
+        let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        let query = history_query(&uri);
+        assert_eq!(query["feed"], feed);
+        assert_eq!(query["limit"], "1");
+        let quotes = if feed == "sip" && query["start"].parse::<Timestamp>().unwrap() <= friday {
+            rows.clone()
+        } else {
+            json!([])
+        };
+        reply
+            .send((StatusCode::OK, Json(json!({"quotes":quotes}))))
+            .unwrap();
+    }
+
+    let Some(DataEvent::Response(DataResponse::Quotes(response))) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("expected Friday's quote");
+    };
+    assert_eq!(response.data.len(), 1);
+    assert_eq!(response.data[0].ts_event, UnixNanos::from(friday));
+}
+
+#[rstest]
+#[case::same_session("2026-12-29T02:00:00.010Z", false)]
+#[case::across_maintenance("2026-12-29T00:59:59Z", true)]
+#[tokio::test]
+async fn latest_trades_only_request_overnight_data_that_can_displace_sip(
+    #[case] older: &str,
+    #[case] crosses: bool,
+) {
+    let (client, mut requests, mut events) = dual_feed_fixture().await;
+    let end: Timestamp = "2026-12-29T02:00:00.100Z".parse().unwrap();
+    client
+        .request_trades(RequestTrades::new(
+            InstrumentId::from("SPY.ALPACA"),
+            None,
+            Some(end),
+            NonZeroUsize::new(2),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        ))
+        .unwrap();
+    let trade = |id, time| json!({"i":id,"x":"P","p":738.10,"s":1,"t":time});
+    let newest = "2026-12-29T02:00:00.090Z";
+    let overnight = "2026-12-29T01:59:59.999999999Z";
+    let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let query = history_query(&uri);
+    assert_eq!(query["feed"], "sip");
+    assert_eq!(query["start"], "2026-12-29T02:00:00Z");
+    assert_eq!(query["end"], end.to_string());
+    let mut trades = vec![trade(3, newest)];
+    if older.parse::<Timestamp>().unwrap() >= query["start"].parse::<Timestamp>().unwrap() {
+        trades.push(trade(1, older));
+    }
+    let body = json!({"trades":trades});
+    reply.send((StatusCode::OK, Json(body))).unwrap();
+    if crosses {
+        let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        let query = history_query(&uri);
+        assert_eq!(query["feed"], "boats");
+        assert_eq!(query["start"], "2026-12-29T01:00:00Z");
+        assert_eq!(query["end"], overnight);
+        assert_eq!(query["limit"], "1");
+        assert_eq!(query["sort"], "desc");
+        reply
+            .send((StatusCode::OK, Json(json!({"trades":[trade(2,overnight)]}))))
+            .unwrap();
+    }
+    let Some(DataEvent::Response(DataResponse::Trades(response))) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("expected historical trades");
+    };
+    let [first, last] = response.data.as_ref() else {
+        panic!("expected two trades");
+    };
+    let expected = if crosses { overnight } else { older };
+    assert_eq!(first.ts_event, iso8601_to_unix_nanos(expected).unwrap());
+    assert_eq!(last.ts_event, iso8601_to_unix_nanos(newest).unwrap());
+    assert!(requests.try_recv().is_err());
+}
+
+#[rstest]
+#[case::from_start(false)]
+#[case::latest(true)]
+#[tokio::test]
+async fn limited_quotes_cross_sessions_with_only_the_remaining_count(#[case] latest: bool) {
+    let (client, mut requests, mut events) = dual_feed_fixture().await;
+    let start = (!latest).then(|| "2026-12-29T01:59:00Z".parse::<Timestamp>().unwrap());
+    let end: Timestamp = if latest {
+        "2026-12-29T02:00:00.1Z"
+    } else {
+        "2026-12-30T02:10:00Z"
+    }
+    .parse()
+    .unwrap();
+    client
+        .request_quotes(RequestQuotes::new(
+            InstrumentId::from("SPY.ALPACA"),
+            start,
+            Some(end),
+            NonZeroUsize::new(2),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        ))
+        .unwrap();
+
+    let before = "2026-12-29T01:59:59.999999999Z";
+    let after = "2026-12-29T02:00:00Z";
+    let quote = |time| json!({"bp":738,"bs":40,"ap":739,"as":80,"t":time});
+    let withdrawal = json!({"bp":738,"bs":40,"ap":0,"as":0,"t":"2026-12-29T02:00:00.010Z"});
+    let pages = if latest {
+        [
+            (
+                "sip",
+                after,
+                "2026-12-29T02:00:00.1Z",
+                vec![withdrawal, quote(after)],
+            ),
+            ("boats", "2026-12-29T01:00:00Z", before, vec![quote(before)]),
+        ]
+    } else {
+        [
+            ("boats", "2026-12-29T01:59:00Z", before, vec![quote(before)]),
+            (
+                "sip",
+                after,
+                "2026-12-30T00:59:59.999999999Z",
+                vec![quote(after)],
+            ),
+        ]
+    };
+    for (limit, (feed, from, to, quotes)) in ["2", "1"].into_iter().zip(pages) {
+        let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        let query = history_query(&uri);
+        assert_eq!(query["sort"], if latest { "desc" } else { "asc" });
+        assert_eq!(query["limit"], limit);
+        assert_eq!(query["feed"], feed);
+        assert_eq!(query["start"], from);
+        assert_eq!(query["end"], to);
+        reply
+            .send((StatusCode::OK, Json(json!({"quotes":quotes}))))
+            .unwrap();
+    }
+
+    let Some(DataEvent::Response(DataResponse::Quotes(response))) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("expected historical quotes");
+    };
+    assert_eq!(response.start, start.map(UnixNanos::from));
+    assert_eq!(response.end, Some(end.into()));
+    let [first, last] = response.data.as_ref() else {
+        panic!("expected both sessions");
+    };
+    assert_eq!(first.ts_event, iso8601_to_unix_nanos(before).unwrap());
+    assert_eq!(last.ts_event, iso8601_to_unix_nanos(after).unwrap());
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn limited_quotes_keep_the_completed_session_when_the_next_feed_fails() {
+    let (client, mut requests, mut events) = dual_feed_fixture().await;
+    let id = UUID4::new();
+    let start = "2026-12-29T01:59:00Z".parse().unwrap();
+    let end = "2026-12-29T02:01:00Z".parse().unwrap();
+    client
+        .request_quotes(RequestQuotes::new(
+            InstrumentId::from("SPY.ALPACA"),
+            Some(start),
+            Some(end),
+            NonZeroUsize::new(2),
+            None,
+            id,
+            0.into(),
+            None,
+        ))
+        .unwrap();
+    let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(history_query(&uri)["feed"], "boats");
+    let quote = json!({"bp":738,"bs":40,"ap":739,"as":80,"t":start.to_string()});
+    reply
+        .send((StatusCode::OK, Json(json!({"quotes":[quote]}))))
+        .unwrap();
+    let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(history_query(&uri)["feed"], "sip");
+    reply
+        .send((StatusCode::TOO_MANY_REQUESTS, Json(Value::Null)))
+        .unwrap();
+
+    let failure = history_failure(&mut events, id).await;
+    assert!(failure.reason.contains("429"));
+    let Some(DataResponse::Quotes(response)) = failure.response else {
+        panic!("expected partial quotes");
+    };
+    assert_eq!(response.data.len(), 1);
+    assert_eq!(response.data[0].ts_event, UnixNanos::from(start));
+    assert!(requests.try_recv().is_err());
+}
+
+#[rstest]
+#[case::quotes("quotes")]
+#[case::trades("trades")]
+#[tokio::test]
+async fn limited_dual_feed_ticks_request_four_stocks_concurrently(#[case] kind: &str) {
+    let (client, mut requests, mut events) = dual_feed_fixture().await;
+    let ids = ["AAPL.ALPACA", "MSFT.ALPACA", "SPY.ALPACA", "TSLA.ALPACA"].map(InstrumentId::from);
+    let start = Some("2026-12-16T17:10:00Z".parse().unwrap());
+    let end = Some("2026-12-16T17:11:00Z".parse().unwrap());
+    let limit = NonZeroUsize::new(20);
+    let id = UUID4::new();
+
+    if kind == "quotes" {
+        client
+            .request_quotes(RequestQuotes::new(
+                ids,
+                start,
+                end,
+                limit,
+                None,
+                id,
+                0.into(),
+                None,
+            ))
+            .unwrap();
+    } else {
+        client
+            .request_trades(RequestTrades::new(
+                ids,
+                start,
+                end,
+                limit,
+                None,
+                id,
+                0.into(),
+                None,
+            ))
+            .unwrap();
+    }
+
+    let mut paths = Vec::new();
+    for (uri, reply) in pending_history_requests(&mut requests, ids.len()).await {
+        assert_eq!(history_query(&uri)["feed"], "sip");
+        paths.push(uri.path().to_owned());
+        reply
+            .send((StatusCode::OK, Json(json!({(kind):[]}))))
+            .unwrap();
+    }
+    paths.sort();
+    assert_eq!(
+        paths,
+        ids.map(|id| format!("/v2/stocks/{}/{kind}", id.symbol))
+    );
+    let event = timeout(WAIT, events.recv()).await.unwrap().unwrap();
+    assert!(matches!(event, DataEvent::Response(_)));
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn overnight_equity_feed_does_not_reduce_option_trade_concurrency() {
+    let (client, mut requests, mut events) = dual_feed_fixture().await;
+    let ids = [715, 716, 717, 718]
+        .map(|strike| InstrumentId::from(format!("SPY261125C00{strike}000.ALPACA").as_str()));
+    client
+        .request_trades(RequestTrades::new(
+            ids,
+            Some("2026-11-25T18:00:00Z".parse().unwrap()),
+            Some("2026-11-25T18:00:30Z".parse().unwrap()),
+            None,
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        ))
+        .unwrap();
+
+    let mut replies = HashMap::new();
+    for (uri, reply) in pending_history_requests(&mut requests, ids.len()).await {
+        assert_eq!(uri.path(), "/v1beta1/options/trades");
+        let query = history_query(&uri);
+        assert!(!query.contains_key("feed"));
+        replies.insert(query["symbols"].to_string(), reply);
+    }
+    for id in ids {
+        let symbol = id.symbol.as_str();
+        let trade = json!({"x":"I","c":"a","p":2.25,"s":1,"t":"2026-11-25T18:00:01Z"});
+        let body = json!({"trades":{(symbol):[trade]}});
+        replies
+            .remove(symbol)
+            .unwrap()
+            .send((StatusCode::OK, Json(body)))
+            .unwrap();
+    }
+    let Some(DataEvent::Response(DataResponse::Trades(response))) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("expected historical trades");
+    };
+    assert_eq!(response.instrument_ids, ids);
+    assert_eq!(response.data.len(), 4);
+}
+
+#[rstest]
+#[case::before_maintenance("2026-12-29T01:00:00Z", "2026-12-29T00:59:00Z", "sip")]
+#[case::last_ats_bar("2026-12-29T02:00:00Z", "2026-12-29T01:59:00Z", "boats")]
+#[case::first_sip_bar("2026-12-29T02:01:00Z", "2026-12-29T02:00:00Z", "sip")]
+#[tokio::test]
+async fn single_close_bar_windows_query_only_the_opening_feed(
+    #[case] close: Timestamp,
+    #[case] open: &str,
+    #[case] feed: &str,
+) {
+    let (client, mut requests, mut events) = dual_feed_fixture().await;
+    let bar_type = BarType::from("SPY.ALPACA-1-MINUTE-LAST-EXTERNAL");
+    client
+        .request_bars(RequestBars::new(
+            bar_type,
+            Some(close),
+            Some(close),
+            None,
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        ))
+        .unwrap();
+    let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let query = history_query(&uri);
+    assert_eq!(query["feed"], feed);
+    assert_eq!(query["start"], open);
+    assert_eq!(query["end"], open);
+    let body = json!({"bars":[{"t":open,"o":1,"h":1,"l":1,"c":1,"v":1}]});
+    reply.send((StatusCode::OK, Json(body))).unwrap();
+    let Some(DataEvent::Response(DataResponse::Bars(response))) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("expected historical bars");
+    };
+    assert_eq!(response.start, Some(close.into()));
+    assert_eq!(response.end, Some(close.into()));
+    assert_eq!(response.data.len(), 1);
+    assert_eq!(response.data[0].ts_init, UnixNanos::from(close));
+    assert!(requests.try_recv().is_err());
+}
+
+#[rstest]
+#[case::first_overnight_suffices(61, 0, false, 64)]
+#[case::next_overnight_needed(0, 0, true, 4)]
+#[case::later_sip_bar_cannot_extend_the_cutoff(61, 1, false, 64)]
+#[case::next_overnight_displaces_a_sip_bar(60, 2, true, 64)]
+#[tokio::test]
+async fn minute_bars_read_sip_and_only_the_first_overnight_concurrently(
+    #[case] first_day: i64,
+    #[case] second_day: i64,
+    #[case] needs_second_overnight: bool,
+    #[case] expected_count: usize,
+) {
+    let (client, mut requests, mut events) = dual_feed_fixture().await;
+    client
+        .request_bars(RequestBars::new(
+            BarType::from("SPY.ALPACA-1-MINUTE-LAST-EXTERNAL"),
+            Some("2026-12-29T00:58:00Z".parse().unwrap()),
+            Some("2026-12-30T04:00:00Z".parse().unwrap()),
+            NonZeroUsize::new(64),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        ))
+        .unwrap();
+
+    // Add SIP bars after each overnight session to place the cutoff on either side of the second
+    let mut rows = stock_history_rows();
+    let sip = rows["sip_bars"].as_array_mut().unwrap();
+    for (open, count) in [
+        ("2026-12-29T02:00:00Z", first_day),
+        ("2026-12-30T02:00:00Z", second_day),
+    ] {
+        let first: Timestamp = open.parse().unwrap();
+        for minute in 0..count {
+            let mut bar = sip[0].clone();
+            bar["t"] = json!((first + jiff::SignedDuration::from_mins(minute)).to_string());
+            sip.push(bar);
+        }
+    }
+
+    for (uri, reply) in pending_history_requests(&mut requests, 2).await {
+        let query = history_query(&uri);
+        let feed = &query["feed"];
+        assert_eq!(query["limit"], "64");
+        let body = match feed.as_ref() {
+            "sip" => {
+                assert_eq!(query["start"], "2026-12-29T00:57:00Z");
+                assert_eq!(query["end"], "2026-12-30T03:59:00Z");
+                json!({"bars":rows["sip_bars"]})
+            }
+            "boats" => {
+                assert_eq!(query["start"], "2026-12-29T01:00:00Z");
+                assert_eq!(query["end"], "2026-12-29T01:59:59.999999999Z");
+                json!({"bars":[rows["boats_bars"][0]]})
+            }
+            _ => panic!("unexpected feed {feed}"),
+        };
+        reply.send((StatusCode::OK, Json(body))).unwrap();
+    }
+
+    if needs_second_overnight {
+        let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        let query = history_query(&uri);
+        assert_eq!(query["feed"], "boats");
+        assert_eq!(query["start"], "2026-12-30T01:00:00Z");
+        assert_eq!(query["end"], "2026-12-30T01:59:59.999999999Z");
+        assert_eq!(query["limit"], "63");
+        let mut next = rows["boats_bars"][0].clone();
+        next["t"] = json!("2026-12-30T01:56:00Z");
+        reply
+            .send((StatusCode::OK, Json(json!({"bars":[next]}))))
+            .unwrap();
+    }
+
+    let Some(DataEvent::Response(DataResponse::Bars(response))) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("expected historical bars");
+    };
+    let times: Vec<_> = response.data.iter().map(|bar| bar.ts_event).collect();
+    assert_eq!(times.len(), expected_count);
+    assert!(times.is_sorted());
+    assert_eq!(
+        times[..3],
+        [
+            "2026-12-29T00:57:00Z",
+            "2026-12-29T00:59:00Z",
+            "2026-12-29T01:56:00Z"
+        ]
+        .map(|t| iso8601_to_unix_nanos(t).unwrap())
+    );
+    let last = if needs_second_overnight {
+        "2026-12-30T01:56:00Z"
+    } else {
+        "2026-12-29T03:00:00Z"
+    };
+    assert_eq!(
+        times.last().copied(),
+        Some(iso8601_to_unix_nanos(last).unwrap())
+    );
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn multi_session_bars_exclude_boats_at_the_sip_boundary() {
+    let (client, mut requests, mut events) = dual_feed_fixture().await;
+    client
+        .request_bars(RequestBars::new(
+            BarType::from("SPY.ALPACA-1-MINUTE-LAST-EXTERNAL"),
+            Some("2026-12-29T01:01:00Z".parse().unwrap()),
+            Some("2026-12-30T01:01:00Z".parse().unwrap()),
+            None,
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        ))
+        .unwrap();
+
+    // Both BOATS bars are in the REST window, but the 02:00 UTC bar belongs to SIP
+    for (uri, reply) in pending_history_requests(&mut requests, 2).await {
+        let query = history_query(&uri);
+        let body = match query["feed"].as_ref() {
+            "boats" => {
+                assert_eq!(query["start"], "2026-12-29T01:00:00Z");
+                assert_eq!(query["end"], "2026-12-30T01:00:00Z");
+                json!({"bars":stock_history_rows()["boats_bars"]})
+            }
+            "sip" => json!({"bars":[]}),
+            feed => panic!("unexpected feed {feed}"),
+        };
+        reply.send((StatusCode::OK, Json(body))).unwrap();
+    }
+
+    let Some(DataEvent::Response(DataResponse::Bars(response))) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("expected historical bars");
+    };
+    let [bar] = response.data.as_ref() else {
+        panic!("expected only the BOATS bar before the switch");
+    };
+    assert_eq!(
+        bar.ts_event,
+        iso8601_to_unix_nanos("2026-12-29T01:56:00Z").unwrap()
+    );
 }
 
 #[tokio::test]
@@ -1162,17 +2010,14 @@ async fn historical_bars_clip_each_page_before_counting_the_limit() {
 async fn historical_stock_bars_select_feeds_before_counting_the_limit(
     #[case] explicit_feed: Option<&str>,
 ) {
-    let (mut cfg, mut requests, mut events) = fixture().await;
-    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
-    cfg.overnight_feed = Some(crate::common::enums::AlpacaOvernightFeed::Boats);
-    let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    let (client, mut requests, mut events) = dual_feed_fixture().await;
     let bar_type = nautilus_model::data::BarType::from("SPY.ALPACA-1-MINUTE-LAST-EXTERNAL");
     let params = explicit_feed.map(|feed| Params::new([("feed".to_owned(), json!(feed))].into()));
     client
         .request_bars(RequestBars::new(
             bar_type,
-            Some("2026-12-06T21:00:00-05:00".parse().unwrap()),
-            Some("2026-12-06T21:01:00-05:00".parse().unwrap()),
+            Some("2026-12-07T20:00:00-05:00".parse().unwrap()),
+            Some("2026-12-08T20:30:00-05:00".parse().unwrap()),
             NonZeroUsize::new(2),
             None,
             UUID4::new(),
@@ -1181,32 +2026,55 @@ async fn historical_stock_bars_select_feeds_before_counting_the_limit(
         ))
         .unwrap();
 
-    let ats_minute = "2026-12-06T20:59:00-05:00";
-    let overlap_minute = "2026-12-06T21:00:00-05:00";
+    let ats_minute = "2026-12-07T20:59:00-05:00";
+    let overlap_minute = "2026-12-07T21:00:00-05:00";
     let bar = |time, price| json!({"o":price,"h":price,"l":price,"c":price,"v":1,"t":time});
-    for _ in 0..if explicit_feed.is_some() { 1 } else { 3 } {
+
+    // The first SIP minute is empty, the next two sessions contribute one bar each
+    let pages = if explicit_feed.is_some() {
+        vec![(
+            "boats",
+            "2026-12-08T00:59:00Z",
+            "2026-12-09T01:30:00Z",
+            "2",
+            vec![bar(ats_minute, 101), bar(overlap_minute, 102)],
+        )]
+    } else {
+        vec![
+            (
+                "sip",
+                "2026-12-08T00:59:00Z",
+                "2026-12-08T00:59:59.999999999Z",
+                "2",
+                vec![],
+            ),
+            (
+                "boats",
+                "2026-12-08T01:00:00Z",
+                "2026-12-08T01:59:59.999999999Z",
+                "2",
+                vec![bar(ats_minute, 101)],
+            ),
+            (
+                "sip",
+                "2026-12-08T02:00:00Z",
+                "2026-12-09T00:59:59.999999999Z",
+                "1",
+                vec![bar(overlap_minute, 100)],
+            ),
+        ]
+    };
+    for (feed, start, end, limit, bars) in pages {
         let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
         assert_eq!(uri.path(), "/v2/stocks/SPY/bars");
-        let query: std::collections::HashMap<_, _> =
-            url::form_urlencoded::parse(uri.query().unwrap().as_bytes()).collect();
-        assert_eq!(query["start"], "2026-12-07T01:59:00Z");
-        assert_eq!(query["end"], "2026-12-07T02:01:00Z");
-        let expected_limit = if query.contains_key("page_token") {
-            "10000"
-        } else {
-            "2"
-        };
-        assert_eq!(query["limit"], expected_limit);
-        let body = match (
-            query["feed"].as_ref(),
-            query.get("page_token").map(AsRef::as_ref),
-        ) {
-            ("sip", None) => json!({"bars":[bar(ats_minute, 99)],"next_page_token":"overlap"}),
-            ("sip", Some("overlap")) => json!({"bars":[bar(overlap_minute, 100)]}),
-            ("boats", None) => json!({"bars":[bar(ats_minute, 101),bar(overlap_minute, 102)]}),
-            pair => panic!("Unexpected feed and cursor {pair:?}"),
-        };
-        reply.send((StatusCode::OK, Json(body))).unwrap();
+        let query = history_query(&uri);
+        assert_eq!(query["feed"], feed);
+        assert_eq!(query["start"], start);
+        assert_eq!(query["end"], end);
+        assert_eq!(query["limit"], limit);
+        reply
+            .send((StatusCode::OK, Json(json!({"bars":bars}))))
+            .unwrap();
     }
 
     let Some(DataEvent::Response(DataResponse::Bars(response))) =
@@ -1308,14 +2176,20 @@ async fn historical_trades_keep_prior_pages_and_other_symbols_on_rate_limit() {
 
 #[tokio::test]
 async fn historical_bars_keep_valid_rows_and_the_first_error_in_feed_order() {
-    let (mut cfg, mut requests, mut events) = fixture().await;
-    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
-    cfg.overnight_feed = Some(AlpacaOvernightFeed::Boats);
-    let client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    let (client, mut requests, mut events) = dual_feed_fixture().await;
     let bar_type = BarType::from("SPY.ALPACA-1-MINUTE-LAST-EXTERNAL");
     let request_id = UUID4::new();
 
-    let request = RequestBars::new(bar_type, None, None, None, None, request_id, 0.into(), None);
+    let request = RequestBars::new(
+        bar_type,
+        Some("2026-12-15T01:00:00Z".parse().unwrap()),
+        Some("2026-12-15T16:00:00Z".parse().unwrap()),
+        None,
+        None,
+        request_id,
+        0.into(),
+        None,
+    );
     client.request_bars(request).unwrap();
 
     // Reply to the second feed first
@@ -1379,8 +2253,7 @@ async fn merges_paginated_option_and_stock_trades_through_the_data_client() {
         .unwrap();
     for _ in 0..3 {
         let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
-        let query: std::collections::HashMap<_, _> =
-            url::form_urlencoded::parse(uri.query().unwrap().as_bytes()).collect();
+        let query = history_query(&uri);
         assert_eq!(query["start"], start);
         assert_eq!(query["end"], end);
         assert_eq!(query["sort"], "asc");
@@ -1478,8 +2351,7 @@ async fn retrieves_option_bars_and_rejects_historical_option_quotes_and_feed_ove
     client.request_bars(request(None)).unwrap();
     let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
     assert_eq!(uri.path(), "/v1beta1/options/bars");
-    let query: std::collections::HashMap<_, _> =
-        url::form_urlencoded::parse(uri.query().unwrap().as_bytes()).collect();
+    let query = history_query(&uri);
     assert_eq!(query["symbols"], id.symbol.as_str());
     assert_eq!(query["timeframe"], "1Min");
     assert!(!query.contains_key("feed"));

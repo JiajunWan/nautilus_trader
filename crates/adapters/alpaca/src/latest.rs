@@ -168,8 +168,9 @@ pub async fn request_index_values(
     let id = instrument_id(symbol)?;
 
     let spec = HistoryRequest {
-        start: Some(start.to_string()),
-        end: Some(end.to_string()),
+        now: get_atomic_clock_realtime().get_time_ns(),
+        start: Some(start),
+        end: Some(end),
         limit: limit.map(NonZeroUsize::get),
         timeframe: None,
         feeds: Vec::new(),

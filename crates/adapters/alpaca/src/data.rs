@@ -47,7 +47,7 @@ use nautilus_common::{
     },
 };
 use nautilus_core::{
-    Params, UUID4, UnixNanos, datetime::datetime_to_unix_nanos, string::secret::SecretString,
+    Params, UUID4, datetime::datetime_to_unix_nanos, string::secret::SecretString,
     time::get_atomic_clock_realtime,
 };
 use nautilus_live::{SocketControlFactory, task::TaskGroup};
@@ -57,7 +57,6 @@ use nautilus_model::{
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::Instrument,
 };
-use serde::de::DeserializeOwned;
 use tokio::sync::{Notify, watch};
 
 use crate::{
@@ -71,7 +70,7 @@ use crate::{
     market_data::{
         HistoricalOptionTrade, History, HistoryKind, HistoryRequest, INDEX_PRICE_PRECISION,
         OPTION_PRICE_PRECISION, STOCK_PRICE_PRECISION, StockBar, StockQuote, StockTrade,
-        historical, historical_bar_open, merge_history, quote_has_two_sides, symbol_history,
+        historical_bar_open, history_start, quote_has_two_sides, stock_history, symbol_history,
         timeframe,
     },
     market_stream::{
@@ -364,10 +363,12 @@ impl AlpacaDataClient {
                 feeds
             }
         };
+        let limit = limit.map(NonZeroUsize::get);
         Ok(HistoryRequest {
-            start: start.map(|value| value.to_string()),
-            end: end.map(|value| value.to_string()),
-            limit: limit.map(NonZeroUsize::get),
+            now: get_atomic_clock_realtime().get_time_ns(),
+            start: history_start(start, end, limit)?,
+            end,
+            limit,
             timeframe,
             feeds,
         })
@@ -752,23 +753,22 @@ impl DataClient for AlpacaDataClient {
         let client_id = request.client_id.unwrap_or(self.client_id);
         let http = self.market.clone();
         self.spawn_request(request.request_id, async move {
-            let (mut runs, error) = stock_history(
-                &http,
-                &request.instrument_ids,
-                HistoryKind::Quotes,
-                &spec,
-                StockQuote::event_time,
-                |row, id| row.tick(id, STOCK_PRICE_PRECISION, None).map(Some),
-            )
-            .await;
-
-            for quotes in &mut runs {
-                quotes.retain(quote_has_two_sides);
-            }
-
-            let quotes = merge_history(runs, spec.limit, |quote| {
-                (quote.ts_event, quote.instrument_id)
+            let requests = request.instrument_ids.iter().copied().map(|id| {
+                stock_history(
+                    &http,
+                    id,
+                    HistoryKind::Quotes,
+                    &spec,
+                    StockQuote::event_time,
+                    move |row| {
+                        let quote = row.tick(id, STOCK_PRICE_PRECISION, None)?;
+                        Ok(quote_has_two_sides(&quote).then_some(quote))
+                    },
+                    |quote| quote.ts_event,
+                )
             });
+            let (runs, error) = collect_history(spec.tick_fanout(), requests).await;
+            let quotes = spec.merge(runs, |quote| (quote.ts_event, quote.instrument_id));
 
             let response = QuotesResponse::new(
                 request.request_id,
@@ -836,20 +836,21 @@ impl DataClient for AlpacaDataClient {
 
         let start = datetime_to_unix_nanos(request.start);
         let end = datetime_to_unix_nanos(request.end);
-        let now = get_atomic_clock_realtime().get_time_ns();
-        let closed_by = end.unwrap_or(now).min(now);
-
-        // Include the first bar's open and keep the full last aggregation period
-        let spec = self.history(
-            request
-                .start
-                .map(|ts| historical_bar_open(ts, bar_type))
-                .transpose()?,
+        let mut spec = self.history(
+            request.start,
             request.end,
             request.limit,
             request.params.as_ref(),
             Some(timeframe),
         )?;
+
+        // Select by close, but include the first bar's open in the REST query
+        let closed_by = end.unwrap_or(spec.now).min(spec.now);
+        let first_close = datetime_to_unix_nanos(spec.start);
+        spec.start = spec
+            .start
+            .map(|ts| historical_bar_open(ts, bar_type))
+            .transpose()?;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let http = self.market.clone();
         self.spawn_request(request.request_id, async move {
@@ -864,7 +865,7 @@ impl DataClient for AlpacaDataClient {
             let parse = |row: StockBar| {
                 let bar = row.bar(bar_type, precision, None)?;
                 let in_window =
-                    start.is_none_or(|ts| bar.ts_init >= ts) && bar.ts_init <= closed_by;
+                    first_close.is_none_or(|ts| bar.ts_init >= ts) && bar.ts_init <= closed_by;
                 Ok(in_window.then_some(bar))
             };
 
@@ -876,16 +877,17 @@ impl DataClient for AlpacaDataClient {
             } else {
                 stock_history(
                     &http,
-                    &[id],
+                    id,
                     HistoryKind::Bars,
                     &spec,
                     StockBar::event_time,
-                    |row, _| parse(row),
+                    parse,
+                    |bar| bar.ts_event,
                 )
                 .await
             };
 
-            let bars = merge_history(runs, spec.limit, |bar| bar.ts_event);
+            let bars = spec.merge(runs, |bar| bar.ts_event);
 
             let response = BarsResponse::new(
                 request.request_id,
@@ -978,104 +980,62 @@ fn validate_instruments(ids: &[InstrumentId]) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn stock_history<W: DeserializeOwned, T>(
-    http: &AlpacaHttpClient,
-    ids: &[InstrumentId],
-    kind: HistoryKind,
-    spec: &HistoryRequest,
-    event_time: impl Fn(&W) -> anyhow::Result<UnixNanos> + Copy,
-    parse: impl Fn(W, InstrumentId) -> anyhow::Result<Option<T>> + Copy,
-) -> History<Vec<T>> {
-    struct Source {
-        id: InstrumentId,
-        feed: &'static str,
-    }
-
-    let mut sources = Vec::with_capacity(ids.len() * spec.feeds.len());
-
-    for &id in ids {
-        sources.extend(spec.feeds.iter().map(|&feed| Source { id, feed }));
-    }
-
-    let requests = sources.into_iter().map(|Source { id, feed }| {
-        historical(http, id, kind, spec, feed, event_time, move |row| {
-            parse(row, id)
-        })
-    });
-
-    collect_history(requests).await
-}
-
 async fn trade_history(
     http: &AlpacaHttpClient,
     ids: &[InstrumentId],
     spec: &HistoryRequest,
 ) -> History<TradeTick> {
-    enum Source {
-        Stock(InstrumentId, &'static str),
-        Option(InstrumentId),
-    }
-    let mut sources = Vec::new();
-
-    for &id in ids {
+    let requests = ids.iter().copied().map(|id| async move {
         if is_option_symbol(id.symbol.as_str()) {
-            sources.push(Source::Option(id));
+            let (trades, error) = symbol_history(
+                http,
+                "options",
+                id,
+                HistoryKind::Trades,
+                spec,
+                |row: HistoricalOptionTrade| row.tick(id, None).map(Some),
+            )
+            .await;
+            (vec![trades], error)
         } else {
-            sources.extend(spec.feeds.iter().map(|&feed| Source::Stock(id, feed)));
-        }
-    }
-
-    let requests = sources.into_iter().map(|source| async move {
-        match source {
-            Source::Stock(id, feed) => {
-                historical(
-                    http,
-                    id,
-                    HistoryKind::Trades,
-                    spec,
-                    feed,
-                    StockTrade::event_time,
-                    |row| row.tick(id, None).map(Some),
-                )
-                .await
-            }
-            Source::Option(id) => {
-                symbol_history(
-                    http,
-                    "options",
-                    id,
-                    HistoryKind::Trades,
-                    spec,
-                    |row: HistoricalOptionTrade| row.tick(id, None).map(Some),
-                )
-                .await
-            }
+            stock_history(
+                http,
+                id,
+                HistoryKind::Trades,
+                spec,
+                StockTrade::event_time,
+                |row| row.tick(id, None).map(Some),
+                |trade| trade.ts_event,
+            )
+            .await
         }
     });
 
-    let (runs, error) = collect_history(requests).await;
-    let trades = merge_history(runs, spec.limit, |trade| {
-        (trade.ts_event, trade.instrument_id)
-    });
+    // Option contracts each use one REST endpoint regardless of the equity feeds
+    let fanout = if ids.iter().all(|id| is_option_symbol(id.symbol.as_str())) {
+        1
+    } else {
+        spec.tick_fanout()
+    };
+    let (runs, error) = collect_history(fanout, requests).await;
+    let trades = spec.merge(runs, |trade| (trade.ts_event, trade.instrument_id));
 
     (trades, error)
 }
 
 async fn collect_history<T>(
-    requests: impl Iterator<Item = impl Future<Output = History<T>>>,
+    feeds_per_instrument: usize,
+    requests: impl Iterator<Item = impl Future<Output = History<Vec<T>>>>,
 ) -> History<Vec<T>> {
     // Preserve source order for both equal timestamps and the first failure
     let mut first_error = None;
-    let runs = stream::iter(requests)
-        .buffered(MAX_HISTORY_REQUESTS)
-        .map(|(rows, error)| {
-            if first_error.is_none() {
-                first_error = error;
-            }
-            rows
-        })
-        .collect()
-        .await;
+    let mut runs = Vec::new();
+    let requests = stream::iter(requests).buffered(MAX_HISTORY_REQUESTS / feeds_per_instrument);
+    tokio::pin!(requests);
+    while let Some((rows, error)) = requests.next().await {
+        first_error = first_error.or(error);
+        runs.extend(rows);
+    }
 
     (runs, first_error)
 }

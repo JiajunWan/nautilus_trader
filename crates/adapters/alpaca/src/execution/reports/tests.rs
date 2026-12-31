@@ -36,7 +36,7 @@ use tokio::net::TcpListener;
 use super::*;
 use crate::{
     config::AlpacaDataClientConfig,
-    market_data::{HistoryKind, HistoryRequest, historical},
+    market_data::{HistoryKind, HistoryRequest, stock_history},
     provider::load_instrument,
 };
 
@@ -562,23 +562,24 @@ async fn history_checks_only_cursors_needed_to_serve_the_request(#[case] limit: 
     ))
     .await;
     let spec = HistoryRequest {
+        now: 0.into(),
         start: None,
         end: None,
         limit,
         timeframe: None,
         feeds: vec!["sip"],
     };
-    let (rows, error) = historical::<u8, _>(
+    let (rows, error) = stock_history::<u8, _>(
         &http,
         InstrumentId::from("SPY.ALPACA"),
         HistoryKind::Quotes,
         &spec,
-        "sip",
         |_| unreachable!("Single-feed history does not inspect timestamps"),
         |row| Ok(Some(row)),
+        |_| unreachable!("Single-feed history does not inspect timestamps"),
     )
     .await;
-    assert_eq!(rows, [1, 2]);
+    assert_eq!(rows, [vec![1, 2]]);
 
     if limit.is_some() {
         assert!(error.is_none());

@@ -22,7 +22,7 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use jiff::{Span, Timestamp, civil, tz::TimeZone};
+use jiff::{SignedDuration, Span, Timestamp, civil, tz::TimeZone};
 use nautilus_core::{
     UnixNanos,
     datetime::{get_timezone, iso8601_to_unix_nanos},
@@ -53,7 +53,10 @@ pub(crate) const OPTION_PRICE_PRECISION: u32 = 2;
 pub(crate) const INDEX_PRICE_PRECISION: u32 = 2;
 
 const MAX_PAGE: usize = 10_000;
-const SIP_OVERNIGHT_LAUNCH: civil::DateTime = civil::datetime(2026, 12, 6, 20, 0, 0, 0);
+const BOATS_HOUR: i8 = 20;
+const SIP_RESUME_HOUR: i8 = BOATS_HOUR + 1;
+const SIP_OVERNIGHT_LAUNCH: civil::DateTime = civil::datetime(2026, 12, 6, BOATS_HOUR, 0, 0, 0);
+const ONE_NS: SignedDuration = SignedDuration::from_nanos(1);
 static NEW_YORK: LazyLock<TimeZone> =
     LazyLock::new(|| get_timezone("America/New_York").expect("Bundled New York time zone"));
 
@@ -80,18 +83,18 @@ impl StockFeedRoute {
             return true;
         }
 
-        let event_time = NEW_YORK.to_datetime(ts_event.into());
+        Self::selected(NEW_YORK.to_datetime(ts_event.into())).is_none_or(|route| self == route)
+    }
 
-        // Preserve historical coverage before the first 23/5 session.
-        if event_time < SIP_OVERNIGHT_LAUNCH {
-            return true;
-        }
-        let selected = if event_time.hour() == 20 {
-            Self::Overnight
+    // Both feeds retain their historical coverage before the first 23/5 session
+    fn selected(local: civil::DateTime) -> Option<Self> {
+        if local < SIP_OVERNIGHT_LAUNCH {
+            None
+        } else if local.hour() == BOATS_HOUR {
+            Some(Self::Overnight)
         } else {
-            Self::Sip
-        };
-        self == selected
+            Some(Self::Sip)
+        }
     }
 }
 
@@ -543,39 +546,355 @@ impl HistoryKind {
 
 #[derive(Clone, Debug)]
 pub(crate) struct HistoryRequest {
-    pub(crate) start: Option<String>,
-    pub(crate) end: Option<String>,
+    pub(crate) now: UnixNanos,
+    pub(crate) start: Option<Timestamp>,
+    pub(crate) end: Option<Timestamp>,
     pub(crate) limit: Option<usize>,
     pub(crate) timeframe: Option<String>,
     pub(crate) feeds: Vec<&'static str>,
 }
 
+impl HistoryRequest {
+    fn dual_feed(&self) -> bool {
+        self.feeds == ["sip", "boats"]
+    }
+
+    fn uses_sessions(&self) -> bool {
+        self.dual_feed() && self.limit.is_some()
+    }
+
+    // Limited quotes and trades read one feed at a time per symbol
+    pub(crate) fn tick_fanout(&self) -> usize {
+        if self.uses_sessions() {
+            1
+        } else {
+            self.feeds.len()
+        }
+    }
+
+    fn latest(&self) -> bool {
+        self.start.is_none() && self.limit.is_some()
+    }
+
+    fn window(&self) -> HistoryWindow {
+        HistoryWindow {
+            start: self
+                .start
+                .or_else(|| self.latest().then_some(Timestamp::UNIX_EPOCH)),
+            end: self.end,
+            limit: self.limit,
+        }
+    }
+
+    pub(crate) fn merge<T, K: Ord>(&self, mut runs: Vec<Vec<T>>, key: impl Fn(&T) -> K) -> Vec<T> {
+        if !self.latest() {
+            return merge_history(runs, self.limit, key);
+        }
+
+        // Reverse source precedence too, so ties match the tail of an ascending merge
+        runs.reverse();
+        let mut rows = merge_history(runs, self.limit, |row| Reverse(key(row)));
+        rows.reverse();
+        rows
+    }
+}
+
+pub(crate) fn history_start(
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+    limit: Option<usize>,
+) -> anyhow::Result<Option<Timestamp>> {
+    match (start, end, limit) {
+        (None, Some(end), None) => Ok(Some(
+            end.to_zoned(NEW_YORK.clone()).start_of_day()?.timestamp(),
+        )),
+        _ => Ok(start),
+    }
+}
+
+// A New York stock session, from its opening instant up to the next session
+struct StockSession {
+    route: StockFeedRoute,
+    start: Timestamp,
+    next: Timestamp,
+}
+
+impl StockSession {
+    fn feed(&self) -> &'static str {
+        if self.route == StockFeedRoute::Sip {
+            "sip"
+        } else {
+            "boats"
+        }
+    }
+
+    fn at(ts: Timestamp) -> anyhow::Result<Option<Self>> {
+        let local = NEW_YORK.to_datetime(ts);
+        let Some(route) = StockFeedRoute::selected(local) else {
+            return Ok(None);
+        };
+
+        let date = local.date();
+        let (start, next) = if route == StockFeedRoute::Overnight {
+            (
+                date.at(BOATS_HOUR, 0, 0, 0),
+                date.at(SIP_RESUME_HOUR, 0, 0, 0),
+            )
+        } else {
+            // Use local calendar days across daylight saving transitions
+            let open = if local.hour() < BOATS_HOUR {
+                date.yesterday()?
+            } else {
+                date
+            };
+            (
+                open.at(SIP_RESUME_HOUR, 0, 0, 0),
+                open.tomorrow()?.at(BOATS_HOUR, 0, 0, 0),
+            )
+        };
+        Ok(Some(Self {
+            route,
+            start: NEW_YORK.to_timestamp(start)?,
+            next: NEW_YORK.to_timestamp(next)?,
+        }))
+    }
+}
+
+// Per-feed REST bounds may narrow without changing the request direction
+#[derive(Clone, Copy, Debug)]
+struct HistoryWindow {
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+    limit: Option<usize>,
+}
+
+impl HistoryWindow {
+    fn consume(&mut self, count: usize) {
+        self.limit = self.limit.map(|remaining| remaining - count);
+    }
+
+    fn is_exhausted(self, default_end: Timestamp) -> bool {
+        self.limit == Some(0)
+            || self
+                .start
+                .is_some_and(|start| start > self.end.unwrap_or(default_end))
+    }
+
+    // Only BOATS rows that can displace one of the remaining SIP rows matter
+    fn clip_to_sip<T>(&mut self, sip: &[T], latest: bool, timestamp: impl Fn(&T) -> UnixNanos) {
+        if let Some(limit) = self.limit
+            && let Some(last) = sip.get(limit - 1)
+        {
+            let cutoff = Some(timestamp(last).into());
+            if latest {
+                self.start = cutoff;
+            } else {
+                self.end = cutoff;
+            }
+        }
+    }
+
+    // When the first two sessions cannot fill the minute bar count, fetch
+    // the first overnight session alongside SIP.
+    fn parallel_overnight_end(self, kind: HistoryKind) -> anyhow::Result<Option<Timestamp>> {
+        if let (HistoryKind::Bars, Some(start), Some(limit)) = (kind, self.start, self.limit)
+            && let Some(first) = StockSession::at(start)?
+            && let Some(second) = StockSession::at(first.next)?
+            && limit > start.duration_until(second.next).as_mins() as usize
+        {
+            let overnight = if first.route == StockFeedRoute::Overnight {
+                first
+            } else {
+                second
+            };
+            return Ok(Some(overnight.next));
+        }
+        Ok(None)
+    }
+
+    // Trim only the edges, the shared event filter handles intervening days
+    fn for_route(
+        mut self,
+        route: StockFeedRoute,
+        now: Timestamp,
+        default_end: Timestamp,
+    ) -> anyhow::Result<Option<Self>> {
+        if route == StockFeedRoute::All {
+            return Ok(Some(self));
+        }
+
+        let lower = match self.start {
+            Some(ts) => ts,
+            None => now.to_zoned(NEW_YORK.clone()).start_of_day()?.timestamp(),
+        };
+        let upper = self.end.unwrap_or(default_end);
+        if let Some(session) = StockSession::at(lower)?
+            && session.route != route
+        {
+            self.start = Some(session.next);
+        }
+        if let Some(session) = StockSession::at(upper)?
+            && session.route != route
+        {
+            self.end = Some(session.start - ONE_NS);
+        }
+        Ok((self.start.unwrap_or(lower) <= self.end.unwrap_or(upper)).then_some(self))
+    }
+
+    fn take_before(&mut self, next: Timestamp, default_end: Timestamp) -> Self {
+        let mut part = *self;
+        if next <= self.end.unwrap_or(default_end) {
+            part.end = Some(next - ONE_NS);
+        }
+        self.start = Some(next);
+        part
+    }
+
+    // Split at the next feed change in the requested direction
+    fn take_session(
+        &mut self,
+        latest: bool,
+        default_end: Timestamp,
+    ) -> anyhow::Result<Option<(&'static str, Self)>> {
+        let start = self
+            .start
+            .context("Missing start for limited Alpaca history")?;
+        let end = self.end.unwrap_or(default_end);
+        let Some(session) = StockSession::at(if latest { end } else { start })? else {
+            return Ok(None);
+        };
+
+        let part = if latest {
+            let mut part = *self;
+            part.start = Some(start.max(session.start));
+            self.end = Some(session.start - ONE_NS);
+            part
+        } else {
+            self.take_before(session.next, default_end)
+        };
+        Ok(Some((session.feed(), part)))
+    }
+}
+
 // A failed source can still supply usable rows from the same or earlier pages
 pub(crate) type History<T> = (Vec<T>, Option<anyhow::Error>);
 
-pub(crate) async fn historical<W: DeserializeOwned, T>(
+pub(crate) async fn stock_history<W: DeserializeOwned, T>(
     http: &AlpacaHttpClient,
     id: InstrumentId,
     kind: HistoryKind,
     spec: &HistoryRequest,
-    feed: &'static str,
     event_time: impl Fn(&W) -> anyhow::Result<UnixNanos>,
     parse: impl Fn(W) -> anyhow::Result<Option<T>>,
-) -> History<T> {
-    let sip_with_overnight = spec.feeds.contains(&"sip") && spec.feeds.contains(&"boats");
-    let route = StockFeedRoute::for_feed(feed, sip_with_overnight);
+    timestamp: impl Fn(&T) -> UnixNanos,
+) -> History<Vec<T>> {
+    let dual = spec.dual_feed();
+    let mut window = spec.window();
+    let now = Timestamp::from(spec.now);
+
+    // Only one-minute stock bars use both feeds, and Alpaca selects by open
+    let default_end = if dual && matches!(kind, HistoryKind::Bars) {
+        let minute = SignedDuration::from_mins(1);
+        window.end = window.end.map(|end| end.min(now) - minute);
+        now - minute
+    } else {
+        now
+    };
     let symbol: String =
         url::form_urlencoded::byte_serialize(id.symbol.as_str().as_bytes()).collect();
     let path = format!("/v2/stocks/{symbol}/{}", kind.path());
-    history_pages(http, kind, spec, &path, ("feed", feed), |rows: Vec<W>| {
-        rows.into_iter().map(|row| {
-            if route != StockFeedRoute::All && !route.accepts(event_time(&row)?) {
+
+    let range = async |feed, window: HistoryWindow| {
+        let route = StockFeedRoute::for_feed(feed, dual);
+        let window = match window.for_route(route, now, default_end) {
+            Ok(Some(window)) => window,
+            Ok(None) => return (Vec::new(), None),
+            Err(e) => return (Vec::new(), Some(e)),
+        };
+
+        // With no end, the feed can switch while the request is in flight
+        let parse_row = |row| {
+            if dual && !route.accepts(event_time(&row)?) {
                 return Ok(None);
             }
             parse(row)
-        })
-    })
-    .await
+        };
+
+        history_pages(
+            http,
+            kind,
+            spec,
+            window,
+            &path,
+            ("feed", feed),
+            |rows: Vec<W>| rows.into_iter().map(&parse_row),
+        )
+        .await
+    };
+
+    let primary = spec.feeds[0];
+
+    if spec.feeds.len() == 1 {
+        let (rows, error) = range(primary, window).await;
+        return (vec![rows], error);
+    }
+
+    if !spec.uses_sessions() {
+        let ((first, error), (second, other)) =
+            tokio::join!(range(primary, window), range("boats", window));
+        return (vec![first, second], error.or(other));
+    }
+
+    session_history(window, kind, spec.latest(), default_end, range, timestamp).await
+}
+
+async fn session_history<T, F: Future<Output = History<T>>>(
+    mut window: HistoryWindow,
+    kind: HistoryKind,
+    latest: bool,
+    default_end: Timestamp,
+    range: impl Fn(&'static str, HistoryWindow) -> F,
+    timestamp: impl Fn(&T) -> UnixNanos,
+) -> History<Vec<T>> {
+    let mut runs = Vec::new();
+    let mut first_error = None;
+
+    let (sip, error) = match window.parallel_overnight_end(kind) {
+        Ok(Some(next)) => {
+            let full = window;
+            let overnight = window.take_before(next, default_end);
+            let ((sip, error), (boats, other)) =
+                tokio::join!(range("sip", full), range("boats", overnight));
+            window.consume(boats.len());
+            runs.push(boats);
+            (sip, error.or(other))
+        }
+        Ok(None) => {
+            // Probe at most two sessions before paging the remaining range
+            for _ in 0..2 {
+                let (feed, part) = match window.take_session(latest, default_end) {
+                    Ok(Some(part)) => part,
+                    Ok(None) => break,
+                    Err(e) => return (runs, first_error.or(Some(e))),
+                };
+                let (rows, error) = range(feed, part).await;
+                first_error = first_error.or(error);
+                window.consume(rows.len());
+                runs.push(rows);
+                if window.is_exhausted(default_end) {
+                    return (runs, first_error);
+                }
+            }
+            range("sip", window).await
+        }
+        Err(e) => return (runs, Some(e)),
+    };
+
+    window.clip_to_sip(&sip, latest, timestamp);
+    runs.push(sip);
+    let (boats, other) = range("boats", window).await;
+    runs.push(boats);
+    (runs, first_error.or(error).or(other))
 }
 
 pub(crate) async fn symbol_history<W: DeserializeOwned, T>(
@@ -592,6 +911,7 @@ pub(crate) async fn symbol_history<W: DeserializeOwned, T>(
         http,
         kind,
         spec,
+        spec.window(),
         &path,
         ("symbols", symbol),
         |mut rows: BTreeMap<String, Vec<W>>| {
@@ -608,6 +928,7 @@ async fn history_pages<T, Page: DeserializeOwned, Rows>(
     http: &AlpacaHttpClient,
     kind: HistoryKind,
     spec: &HistoryRequest,
+    window: HistoryWindow,
     path: &str,
     selector: (&str, &str),
     rows_for_symbol: impl Fn(Page) -> Rows,
@@ -619,29 +940,38 @@ where
     let mut first_error = None;
     let mut token: Option<String> = None;
     let mut seen = PageTokens::default();
-    let mut filtered = false;
+    let mut page_size = 0;
+
+    let sort = if spec.latest() { "desc" } else { "asc" };
+    let start = window.start.map(|ts| ts.to_string());
+    let end = window.end.map(|ts| ts.to_string());
+    let allow_open_bar =
+        spec.latest() && matches!(kind, HistoryKind::Bars) && window.end == spec.end;
 
     'pages: loop {
-        let remaining = spec.limit.unwrap_or(usize::MAX).saturating_sub(data.len());
+        let remaining = window
+            .limit
+            .unwrap_or(usize::MAX)
+            .saturating_sub(data.len());
 
         if remaining == 0 {
             break;
         }
 
-        // Read full pages after filtering rows to avoid small requests across inactive hours.
-        let limit = if filtered {
-            MAX_PAGE
+        let limit = if token.is_none() && allow_open_bar {
+            remaining.saturating_add(1)
         } else {
-            remaining.min(MAX_PAGE)
-        };
+            remaining.max(page_size)
+        }
+        .min(MAX_PAGE);
         let limit_string = limit.to_string();
-        let mut query = vec![selector, ("limit", limit_string.as_str()), ("sort", "asc")];
+        let mut query = vec![selector, ("limit", limit_string.as_str()), ("sort", sort)];
 
-        if let Some(start) = &spec.start {
+        if let Some(start) = &start {
             query.push(("start", start));
         }
 
-        if let Some(end) = &spec.end {
+        if let Some(end) = &end {
             query.push(("end", end));
         }
 
@@ -667,16 +997,17 @@ where
 
         let (rows, next_token) = kind.rows(page);
 
+        let previous = data.len();
         for row in rows.into_iter().flat_map(&rows_for_symbol) {
             match row {
                 Ok(Some(value)) => data.push(value),
-                Ok(None) => filtered = true,
+                Ok(None) => {}
                 Err(e) => {
                     first_error.get_or_insert(e);
                 }
             }
 
-            if spec.limit == Some(data.len()) {
+            if window.limit == Some(data.len()) {
                 break 'pages;
             }
         }
@@ -684,6 +1015,9 @@ where
         let Some(next_token) = next_token else {
             break;
         };
+
+        // Grow only across empty pages, a single withdrawal should not trigger a full page
+        page_size = if data.len() == previous { limit * 2 } else { 0 };
         token = Some(next_token);
     }
 
@@ -693,7 +1027,7 @@ where
     (data, error)
 }
 
-pub(crate) fn merge_history<T, K: Ord>(
+fn merge_history<T, K: Ord>(
     mut runs: Vec<Vec<T>>,
     limit: Option<usize>,
     key: impl Fn(&T) -> K,
@@ -764,6 +1098,131 @@ mod tests {
             StockFeedRoute::for_feed(feed, sip_with_overnight)
                 .accepts(iso8601_to_unix_nanos(time).unwrap())
         );
+    }
+
+    #[rstest]
+    #[case::fits(61, Some(1_620), false)]
+    #[case::requires_more_sessions(62, Some(1_620), true)]
+    #[case::full_page(62, Some(9_999), true)]
+    #[case::larger_than_a_page(62, Some(10_000), true)]
+    #[case::open_end(62, None, true)]
+    fn forward_bar_count_uses_the_available_minute_slots(
+        #[case] limit: usize,
+        #[case] minutes: Option<i64>,
+        #[case] parallel: bool,
+    ) {
+        // One SIP minute before the maintenance hour and up to sixty BOATS minutes
+        let start: Timestamp = "2026-12-29T00:59:00Z".parse().unwrap();
+        let window = HistoryWindow {
+            start: Some(start),
+            end: minutes.map(|n| start + SignedDuration::from_mins(n)),
+            limit: Some(limit),
+        };
+        let next = "2026-12-29T02:00:00Z".parse().unwrap();
+        assert_eq!(
+            window.parallel_overnight_end(HistoryKind::Bars).unwrap(),
+            parallel.then_some(next)
+        );
+        assert!(
+            window
+                .parallel_overnight_end(HistoryKind::Quotes)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[rstest]
+    #[case::limited_sip_and_boats("sip", Some(20), 1)]
+    #[case::unlimited_sip_and_boats("sip", None, 2)]
+    #[case::iex_and_boats("iex", Some(20), 2)]
+    fn tick_fanout_counts_concurrent_feeds(
+        #[case] primary: &'static str,
+        #[case] limit: Option<usize>,
+        #[case] expected: usize,
+    ) {
+        let request = HistoryRequest {
+            now: 0.into(),
+            start: None,
+            end: None,
+            limit,
+            timeframe: None,
+            feeds: vec![primary, "boats"],
+        };
+        assert_eq!(request.tick_fanout(), expected);
+    }
+
+    #[rstest]
+    fn limited_history_keeps_the_full_range_before_launch() {
+        let end = "2026-12-04T03:00:00Z".parse().unwrap();
+        let mut window = HistoryWindow {
+            start: Some(Timestamp::UNIX_EPOCH),
+            end: Some(end),
+            limit: Some(20),
+        };
+        assert!(window.take_session(true, end).unwrap().is_none());
+        assert_eq!(window.start, Some(Timestamp::UNIX_EPOCH));
+        assert_eq!(window.end, Some(end));
+    }
+
+    #[rstest]
+    #[case::spring("2027-03-14T14:00:00Z", "2027-03-14T01:59:59.999999999Z")]
+    #[case::fall("2027-11-07T14:00:00Z", "2027-11-07T00:59:59.999999999Z")]
+    fn overnight_upper_bound_uses_the_previous_new_york_date(
+        #[case] now: Timestamp,
+        #[case] last: Timestamp,
+    ) {
+        let window = HistoryWindow {
+            start: Some(Timestamp::UNIX_EPOCH),
+            end: None,
+            limit: Some(20),
+        };
+        let boats = window
+            .for_route(StockFeedRoute::Overnight, now, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(boats.end, Some(last));
+        let sip = window
+            .for_route(StockFeedRoute::Sip, now, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sip.end, None);
+    }
+
+    #[rstest]
+    fn default_bar_window_stays_on_the_current_day_at_midnight() {
+        let now: Timestamp = "2026-12-29T05:00:10Z".parse().unwrap();
+        let window = HistoryWindow {
+            start: None,
+            end: None,
+            limit: None,
+        };
+        for route in [StockFeedRoute::Sip, StockFeedRoute::Overnight] {
+            assert!(
+                window
+                    .for_route(route, now, now - SignedDuration::from_mins(1))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[rstest]
+    #[case(1)]
+    #[case(3)]
+    #[case(6)]
+    fn latest_history_matches_the_tail_of_a_stable_merge(#[case] limit: usize) {
+        let spec = HistoryRequest {
+            now: 0.into(),
+            start: None,
+            end: None,
+            limit: Some(limit),
+            timeframe: None,
+            feeds: vec!["sip", "boats"],
+        };
+        let runs = vec![vec![(4, 3), (4, 2), (1, 1)], vec![(4, 5), (2, 4)]];
+        let expected = [(1, 1), (2, 4), (4, 2), (4, 3), (4, 5)];
+        let rows = spec.merge(runs, |row| row.0);
+        assert_eq!(rows, expected[expected.len().saturating_sub(limit)..]);
     }
 
     #[rstest]
