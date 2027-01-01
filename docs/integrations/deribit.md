@@ -363,6 +363,10 @@ The adapter completes each accepted request for instruments (single or bulk), tr
 rates, book snapshots, and book summaries once with its original request ID. If a lookup for a
 configured product type fails, the bulk instrument response carries any usable instruments in `data`
 along with `failure_reason`.
+
+A trade history request can return rows collected before a page fails or the request is canceled.
+When partial rows are available, `on_historical_trades()` receives them before `on_data_response()`
+reports `failure_reason`.
 See [Historical completion](../concepts/actors.md#historical-completion).
 
 ### Notification coalescing
@@ -1046,8 +1050,9 @@ high-load periods.
 :::
 
 :::note
-The adapter uses a 30 second heartbeat interval by default. Deribit requires WebSocket heartbeat
-intervals to be at least 10 seconds.
+The adapter rejects unsupported heartbeat intervals before connecting. See the
+[data client configuration options](#data-client-configuration-options) and
+[Deribit's heartbeat API](https://docs.deribit.com/api-reference/session-management/public-set_heartbeat).
 :::
 
 ## Authentication
@@ -1144,7 +1149,7 @@ for the testnet through the testnet interface at [test.deribit.com](https://test
 | `max_retries`                      | `3`        | Maximum retry attempts for recoverable errors.                     |
 | `retry_delay_initial_ms`           | `1,000`    | Initial delay in milliseconds before retrying.                     |
 | `retry_delay_max_ms`               | `10,000`   | Maximum delay in milliseconds between retries.                     |
-| `heartbeat_interval_secs`          | `30`       | Interval (seconds) between WebSocket heartbeats.                   |
+| `heartbeat_interval_secs`          | `30`       | WebSocket heartbeat interval in seconds, in the range [10, 300].   |
 | `auth_timeout_secs`                | `None`     | Seconds to await the WebSocket auth result; unset means 30.        |
 | `update_instruments_interval_mins` | `60`       | Interval (minutes) between instrument refreshes. `0` disables it.  |
 | `book_snapshot_timeout_secs`       | `10`       | Snapshot wait bound in seconds; `0` disables it.                   |

@@ -30,17 +30,33 @@ Released on TBD (UTC).
 - Fixed Binance historical trades to use the venue trade time for `ts_init`
 - Fixed Binance historical bars becoming available for replay before the candle closed
 - Fixed Binance Futures accepting oversized order book depths for snapshots and delta subscriptions
+- Fixed Bybit execution startup to wait for authentication on all required WebSocket connections
+- Fixed Bybit clients accepting official endpoints for the wrong environment, product, or stream
+- Fixed `bybit-flatten` falling back to Mainnet on invalid network flags or a malformed `.env` file
+- Fixed Bybit order book races that could keep canceled subscriptions or drop replacements
+- Fixed Bybit reconnect timeouts interrupting order books that had already recovered
 - Fixed Coinbase emitting `OrderSubmitted` instead of `OrderDenied` for unsupported time in force
 - Fixed Coinbase order and fill history requests looping on repeated cursors
 - Fixed Coinbase accepting order and fill history pages that require a proof token
 - Fixed Coinbase publishing book snapshots and updates with repeated or lower sequence numbers
 - Fixed Coinbase restarting order book recovery after a fresh snapshot restored the book
+- Fixed Hyperliquid order books resetting after accepting a snapshot on reconnect
+- Fixed Hyperliquid losing book subscriptions when unsubscribe and resubscribe overlap
+- Fixed Hyperliquid delta-only streams emitting depth snapshots after a rejected depth subscription
+- Fixed Hyperliquid leaving unsupported custom data requests pending
+- Fixed Hyperliquid weekly and monthly bar requests looking back only 1,000 minutes by default
 - Fixed Interactive Brokers sending a display size when `display_qty` is not below the order quantity
 - Fixed Kraken Spot sending `displayvol` when `display_qty` is not below the order quantity
+- Fixed OKX clients accepting blank credentials before authentication
+- Fixed OKX data and execution clients accepting `ANY` in `instrument_types` for discovery
+- Fixed OKX single instrument requests bypassing family and event series filters
+- Fixed OKX event contracts losing their series on partial WebSocket updates and REST lookups by ID
 
 ### Internal Improvements
 
 - Replaced Taplo with Tombi v1.12.2 for TOML formatting
+- Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
+- Standardized the location of OKX algo order acknowledgment models
 - Upgraded `cargo-binstall` tool to v1.31.0
 - Upgraded `cargo-nextest` tool to v0.9.154
 - Upgraded `cargo-vet` tool to v0.10.5
@@ -68,6 +84,9 @@ Released on TBD (UTC).
 ### Documentation Updates
 
 - Documented Binance snapshot weights, historical request limits, and replay timestamps
+- Added Bybit guidance on endpoint overrides and network selection for `bybit-flatten`
+- Clarified how Hyperliquid recovers stale depth-only streams on `l2` and `l2Book`
+- Clarified how OKX data and execution clients use `load_spreads` for discovery and order reporting
 
 ### Deprecations
 

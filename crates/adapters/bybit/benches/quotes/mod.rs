@@ -123,7 +123,11 @@ fn bench_books(c: &mut Criterion, stream: &mut MarketDataStream) {
     let instrument_id = instrument.id();
     stream.instruments = build_instruments(&[instrument]);
     stream.product_type = BybitProductType::Linear;
-    stream.client.quote_subs.insert(instrument_id);
+    let quote = QuoteSubscription::new(CancellationToken::new());
+    stream
+        .client
+        .quote_subs
+        .insert(instrument_id, Arc::new(quote));
     let mut initial = orderbook_msg("snapshot", 123_456_789, true);
     initial.topic = "orderbook.1.BTCUSDT".into();
     stream.handle(&BybitWsMessage::Orderbook(initial.clone()));
@@ -222,7 +226,7 @@ impl MarketDataStream {
             &self.client.trade_subs,
             &self.client.ticker_subs,
             &self.client.quote_subs,
-            &self.client.book_depths,
+            &self.client.book_subscriptions,
             &self.client.book_sync,
             &self.ws_client,
             &self.client.option_greeks_subs,

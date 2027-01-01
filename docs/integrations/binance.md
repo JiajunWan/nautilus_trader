@@ -1250,16 +1250,25 @@ time alongside mark and index prices. All three subscriptions
 (`subscribe_mark_prices`, `subscribe_index_prices`, `subscribe_funding_rates`)
 share a single `@markPrice@1s` stream with ref-counted subscription management.
 
-Historical funding rates are available through `request_funding_rates`, which
-queries the
-[Get Funding Rate History](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Get-Funding-Rate-History)
-REST endpoint (`GET /fapi/v1/fundingRate` for USD-M, `GET /dapi/v1/fundingRate`
-for COIN-M). Each history row maps to a `FundingRateUpdate` with `ts_event` set
-to the funding time. The `next_funding_ns` field is `None` for historical rows
+The adapter also exposes the Mark Price Stream payload through
+[`BinanceFuturesMarkPriceUpdate`](#binancefuturesmarkpriceupdate) custom data subscriptions.
+
+Use `request_funding_rates` for historical funding rates. The endpoint is `GET /fapi/v1/fundingRate`
+for USD-M and `GET /dapi/v1/fundingRate` for COIN-M. Both accept inclusive millisecond bounds.
+See [USD-M funding rate history](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Get-Funding-Rate-History)
+and [COIN-M funding rate history](https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Rate-History-of-Perpetual-Futures).
+
+Each history row maps to a `FundingRateUpdate` with `ts_event` and `ts_init` set to the funding time.
+The response uses the adapter clock for its own `ts_init`. The row's `next_funding_ns` is `None`
 because the endpoint does not provide it.
 
-The adapter also exposes the venue payload through `BinanceFuturesMarkPriceUpdate` custom data
-subscriptions (see [Binance specific data](#binance-specific-data)).
+The adapter rejects a `limit` above 1,000 before sending the request. Each accepted request
+completes once with its original request ID.
+
+- A successful query returns matching rows or an empty collection.
+- A fetch error or shutdown cancellation completes the request as failed.
+- If a row fails to decode or convert, the request fails and includes any successfully converted rows
+  as a partial response.
 
 For Binance, `FundingRateUpdate.interval` is `None`. The Mark Price Stream and funding rate history endpoint
 do not include a funding interval field. Binance exposes `fundingIntervalHours` through the
@@ -1413,14 +1422,29 @@ quota and shared REST cooldowns.
 
 ### WebSocket API limits
 
-The WebSocket API (used for order entry and user data streams) shares the same weight quota as the
-REST API:
+Binance charges connection weight to the per-IP `REQUEST_WEIGHT` budget for its request/response
+WebSocket APIs, which handle order entry and user data operations. Market data streams have separate
+limits.
 
-| Limit Type       | Value  | Notes                                 |
-| ---------------- | ------ | ------------------------------------- |
-| Request weight   | Shared | Counts against REST API weight quota. |
-| Handshake        | 5      | Weight cost per connection attempt.   |
-| Ping/pong frames | 5/sec  | Maximum ping/pong rate.               |
+| Product          | Connection weight       | IP request-weight budget                                  |
+| ---------------- | ----------------------- | --------------------------------------------------------- |
+| [Global Spot]    | 2 per connection        | Shared across WebSocket API connections from the same IP. |
+| [USD-M Futures]  | 5 per handshake attempt | Shared across `ws-fapi` and `ws-fapi-mm`.                 |
+| [COIN-M Futures] | 5 per handshake attempt | Shared with the REST API.                                 |
+
+USD-M Futures has a separate REST request-weight budget. Binance also counts single and batch
+order placement, modification, and cancellation over REST against the WebSocket API weight
+budget, including requests with zero REST weight. REST and the WebSocket API share the per-UID
+`ORDERS` limit.
+
+Binance limits ping and pong frames to five per second on the USD-M and COIN-M Futures WebSocket
+APIs. The [Spot WebSocket API keepalive rules] require a pong with the server ping's payload within
+one minute.
+
+[Global Spot]: https://developers.binance.com/en/docs/products/spot/web-socket-api#ip-limits
+[Spot WebSocket API keepalive rules]: https://developers.binance.com/en/docs/products/spot/web-socket-api#general-api-information
+[USD-M Futures]: https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-api-general-info#websocket-api-rate-limits
+[COIN-M Futures]: https://developers.binance.com/en/docs/products/derivatives-trading-coin-futures/websocket-api-general-info#websocket-api-rate-limits
 
 ### Adapter pacing
 
