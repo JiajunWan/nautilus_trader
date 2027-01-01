@@ -994,6 +994,9 @@ mod equity_status;
 #[path = "reconnect/cancels.rs"]
 mod cancels;
 
+#[path = "reconnect/command_shutdown.rs"]
+mod command_shutdown;
+
 #[path = "reconnect/periodic.rs"]
 mod periodic;
 

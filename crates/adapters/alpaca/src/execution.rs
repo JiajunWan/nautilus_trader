@@ -65,7 +65,8 @@ use nautilus_core::{
 };
 use nautilus_live::{
     ExecutionClientCore, ExecutionEventEmitter, SocketControlFactory,
-    execution::failure::CommandFailure, task::TaskGroup,
+    execution::failure::CommandFailure,
+    task::{TaskGroup, TaskGroupGuard},
 };
 use nautilus_model::{
     accounts::AccountAny,
@@ -143,7 +144,8 @@ pub struct AlpacaExecutionClient {
     order_event_subscription: Option<OrderEventSubscription>,
     cancel_wait: Duration,
     accounts: Arc<AccountSnapshots>,
-    tasks: TaskGroup,
+    session_tasks: TaskGroup,
+    command_tasks: TaskGroup,
     fee_sync: Option<AlpacaFeeSyncSettings>,
 }
 
@@ -197,7 +199,8 @@ impl AlpacaExecutionClient {
             order_event_subscription: None,
             cancel_wait: Duration::from_secs(config.http_timeout_secs),
             accounts: Arc::new(AccountSnapshots::default()),
-            tasks: TaskGroup::new(),
+            session_tasks: TaskGroup::new(),
+            command_tasks: TaskGroup::new(),
             fee_sync: config.fee_sync.clone(),
         })
     }
@@ -337,14 +340,46 @@ impl AlpacaExecutionClient {
         command: &'static str,
         task: impl Future<Output = anyhow::Result<()>> + Send + 'static,
     ) -> anyhow::Result<()> {
-        let shutdown = self.tasks.cancellation_token();
-        self.tasks.spawn_named(command, async move {
+        let shutdown = self.session_tasks.cancellation_token();
+        self.session_tasks.spawn_named(command, async move {
             let result = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return,
                 result = task => result,
             };
             if let Err(error) = result {
+                log::error!("Alpaca {command} failed: {error:#}");
+            }
+        })?;
+        Ok(())
+    }
+
+    fn spawn_order_command(
+        &self,
+        command: &'static str,
+        unsent: impl FnOnce(&mut OrderState, &ExecutionEventEmitter, &str) + Send + 'static,
+        task: impl Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let state = Arc::clone(&self.orders);
+        let emitter = self.emitter.clone();
+        let shutdown = self.command_tasks.cancellation_token();
+        // Arm before admission: the group can drop the future without ever polling it.
+        let guard = TaskGroupGuard::new(&[], move || match lock_state(&state) {
+            Ok(mut state) => unsent(
+                &mut state,
+                &emitter,
+                "Alpaca client stopped before dispatch",
+            ),
+            Err(e) => log::error!("Cannot release unsent Alpaca {command}: {e}"),
+        });
+        self.command_tasks.spawn_named(command, async move {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            // Writes dispatch immediately. A cancel waiting for a UUID is owned by CancelState.
+            // Once a write can reach the broker, let it finish within the group's drain budget.
+            guard.disarm();
+            if let Err(error) = task.await {
                 log::error!("Alpaca {command} failed: {error:#}");
             }
         })?;
@@ -403,7 +438,8 @@ impl AlpacaExecutionClient {
         }
 
         let client_ids: Vec<_> = orders.iter().map(Order::client_order_id).collect();
-        let result = self.spawn("submit_order", async move {
+        let pending = client_ids.clone();
+        let task = async move {
             let result = async {
                 let response = http.post::<BrokerOrder, _>("/v2/orders", &body).await;
                 let result = {
@@ -449,22 +485,17 @@ impl AlpacaExecutionClient {
                 state.finish_submit(id);
             }
             result
-        });
-
-        if let Err(error) = result {
-            let mut state = self.order_state()?;
-            state.submit_failed(
-                orders.iter().map(Order::client_order_id),
-                CommandFailure::not_sent(error.to_string()),
-                &self.emitter,
-            );
-
-            if group_root.is_some() {
-                state.replay_group_updates(&self.emitter);
-            }
-            return Err(error);
-        }
-        Ok(())
+        };
+        self.spawn_order_command(
+            "submit_order",
+            move |state, emitter, reason| {
+                state.submit_failed(pending, CommandFailure::not_sent(reason), emitter);
+                if group_root.is_some() {
+                    state.replay_group_updates(emitter);
+                }
+            },
+            task,
+        )
     }
 
     fn submit_request(&self, order: &OrderAny, params: Option<&Params>) -> anyhow::Result<Value> {
@@ -631,10 +662,12 @@ impl AlpacaExecutionClient {
         self.core.clear_session_established();
         self.stop_session();
         self.order_event_subscription.take();
-        if self.tasks.is_open() {
-            self.tasks.begin_shutdown();
+        if self.session_tasks.is_open() {
+            self.session_tasks.begin_shutdown();
             self.accounts.invalidate();
+            // Retire waiting cancels before an unsent replacement can release its waiter.
             let mut state = self.order_state()?;
+            self.command_tasks.begin_shutdown();
             state.startup = reconciliation::StartupFills::default();
             state.stop_waiting_cancels(&self.emitter);
         }
@@ -642,16 +675,23 @@ impl AlpacaExecutionClient {
     }
 
     async fn drain_tasks(&self) -> anyhow::Result<()> {
-        self.tasks
-            .finish_shutdown(SHUTDOWN_TIMEOUT, SHUTDOWN_TIMEOUT)
-            .await?;
+        let (session, commands) = tokio::join!(
+            self.session_tasks
+                .finish_shutdown(SHUTDOWN_TIMEOUT, SHUTDOWN_TIMEOUT),
+            self.command_tasks
+                .finish_shutdown(SHUTDOWN_TIMEOUT, SHUTDOWN_TIMEOUT),
+        );
+        session?;
+        commands?;
         Ok(())
     }
 }
 
 impl Drop for AlpacaExecutionClient {
     fn drop(&mut self) {
-        self.stop_session();
+        if let Err(e) = self.begin_shutdown() {
+            log::warn!("Alpaca execution shutdown failed: {e}");
+        }
     }
 }
 
@@ -767,9 +807,10 @@ impl ExecutionClient for AlpacaExecutionClient {
             }
             self.begin_shutdown()?;
         }
-        if !self.tasks.is_open() {
+        if !self.session_tasks.is_open() {
             self.drain_tasks().await?;
-            self.tasks.start_generation()?;
+            self.session_tasks.start_generation()?;
+            self.command_tasks.start_generation()?;
         }
 
         {
@@ -834,13 +875,13 @@ impl ExecutionClient for AlpacaExecutionClient {
         });
         let (settlement_tx, settlement_rx) = watch::channel(epoch);
         self.subscribe_order_events();
-        if let Err(error) = self.tasks.spawn_named(
+        if let Err(error) = self.session_tasks.spawn_named(
             "trade_updates",
             Arc::clone(&task).run(
                 rx,
                 last_seen,
                 settlement_tx,
-                self.tasks.cancellation_token(),
+                self.session_tasks.cancellation_token(),
             ),
         ) {
             self.order_event_subscription.take();
@@ -1016,7 +1057,7 @@ impl ExecutionClient for AlpacaExecutionClient {
         let emitter = self.emitter.clone();
         let state = Arc::clone(&self.orders);
         let staged_id = replacement_client_id.clone();
-        let result = self.spawn("modify_order", async move {
+        let task = async move {
             match http
                 .patch::<BrokerOrder, _>(&format!("/v2/orders/{venue_id}"), &payload)
                 .await
@@ -1030,21 +1071,12 @@ impl ExecutionClient for AlpacaExecutionClient {
                 }
                 Err(error) => {
                     match classify(&error) {
-                        CommandFailure::NotSent(reason) => {
-                            if let Some((order, venue, command_id)) = lock_state(&state)?
-                                .replacement_refused(cmd.client_order_id, &staged_id)
-                            {
-                                emitter.emit_order_modify_denied_event(
-                                    order.strategy_id(),
-                                    order.instrument_id(),
-                                    order.client_order_id(),
-                                    Some(venue),
-                                    &reason,
-                                    now(),
-                                    Some(command_id),
-                                );
-                            }
-                        }
+                        CommandFailure::NotSent(reason) => lock_state(&state)?.deny_replacement(
+                            cmd.client_order_id,
+                            &staged_id,
+                            &reason,
+                            &emitter,
+                        ),
                         CommandFailure::VenueRejected(reason) => lock_state(&state)?
                             .reject_replacement(
                                 cmd.client_order_id,
@@ -1058,12 +1090,19 @@ impl ExecutionClient for AlpacaExecutionClient {
                     Err(error)
                 }
             }
-        });
-        if result.is_err() {
-            let mut state = self.order_state()?;
-            let _ = state.replacement_refused(cmd.client_order_id, &replacement_client_id);
-        }
-        result
+        };
+        self.spawn_order_command(
+            "modify_order",
+            move |state, emitter, reason| {
+                state.deny_replacement(
+                    cmd.client_order_id,
+                    &replacement_client_id,
+                    reason,
+                    emitter,
+                );
+            },
+            task,
+        )
     }
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
@@ -1083,8 +1122,24 @@ impl ExecutionClient for AlpacaExecutionClient {
         let deadline = Instant::now() + self.cancel_wait;
         let client_id = cmd.client_order_id;
         let command_id = cmd.command_id;
-        let target_order = order.clone();
-        let result = self.spawn("cancel_order", async move {
+        let direct = match route {
+            CancelRoute::Send(venue) => Some(venue),
+            _ => None,
+        };
+        let strategy = order.strategy_id();
+        let instrument = order.instrument_id();
+        let deny = move |emitter: &ExecutionEventEmitter, venue, reason: &str| {
+            emitter.emit_order_cancel_denied_event(
+                strategy,
+                instrument,
+                client_id,
+                venue,
+                reason,
+                now(),
+                Some(command_id),
+            );
+        };
+        let task = async move {
             let venue = match route {
                 CancelRoute::Send(venue) => venue,
                 CancelRoute::Wait(target) => {
@@ -1109,7 +1164,7 @@ impl ExecutionClient for AlpacaExecutionClient {
                         Ok(Some(venue)) => venue,
                         Ok(None) => return Ok(()),
                         Err(reason) => {
-                            deny_cancel(&emitter, &target_order, command_id, reason);
+                            deny_cancel(&emitter, &order, command_id, reason);
                             return Ok(());
                         }
                     }
@@ -1118,17 +1173,9 @@ impl ExecutionClient for AlpacaExecutionClient {
             };
             if let Err(error) = http.delete(&format!("/v2/orders/{venue}")).await {
                 match classify(&error) {
-                    CommandFailure::NotSent(reason) => emitter.emit_order_cancel_denied_event(
-                        target_order.strategy_id(),
-                        target_order.instrument_id(),
-                        client_id,
-                        Some(venue),
-                        &reason,
-                        now(),
-                        Some(command_id),
-                    ),
+                    CommandFailure::NotSent(reason) => deny(&emitter, Some(venue), &reason),
                     CommandFailure::VenueRejected(reason) => emitter.emit_order_cancel_rejected(
-                        &target_order,
+                        &order,
                         Some(venue),
                         &reason,
                         now(),
@@ -1139,10 +1186,17 @@ impl ExecutionClient for AlpacaExecutionClient {
                 return Err(error);
             }
             Ok(())
-        });
-        if let Err(error) = result {
-            self.order_state()?.take_cancel(client_id, command_id);
-            deny_cancel(&self.emitter, &order, command_id, &error.to_string());
+        };
+        if let Err(error) = self.spawn_order_command(
+            "cancel_order",
+            move |state, emitter, reason| {
+                if direct.is_some() || state.take_cancel(client_id, command_id) {
+                    deny(emitter, direct.or(cmd.venue_order_id), reason);
+                }
+            },
+            task,
+        ) {
+            log::debug!("Alpaca cancel {command_id} not started: {error}");
         }
         Ok(())
     }

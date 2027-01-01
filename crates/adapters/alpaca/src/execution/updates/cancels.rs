@@ -234,7 +234,7 @@ impl OrderState {
         Ok(())
     }
 
-    pub(in crate::execution) fn replacement_refused(
+    fn replacement_refused(
         &mut self,
         id: ClientOrderId,
         alias: &str,
@@ -261,6 +261,26 @@ impl OrderState {
             .replacing
             .get(&id)
             .map(|pending| (pending.predecessor, pending.alias.as_str()))
+    }
+
+    pub(in crate::execution) fn deny_replacement(
+        &mut self,
+        id: ClientOrderId,
+        alias: &str,
+        reason: &str,
+        emitter: &ExecutionEventEmitter,
+    ) {
+        if let Some((order, venue, command_id)) = self.replacement_refused(id, alias) {
+            emitter.emit_order_modify_denied_event(
+                order.strategy_id(),
+                order.instrument_id(),
+                id,
+                Some(venue),
+                reason,
+                super::super::now(),
+                Some(command_id),
+            );
+        }
     }
 
     pub(in crate::execution) fn reject_replacement(
