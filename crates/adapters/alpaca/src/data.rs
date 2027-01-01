@@ -54,7 +54,7 @@ use nautilus_live::{SocketControlFactory, task::TaskGroup};
 use nautilus_model::{
     data::{BarType, TradeTick},
     enums::PriceType,
-    identifiers::{ClientId, InstrumentId, Venue},
+    identifiers::{ClientId, InstrumentId, Symbol, Venue},
     instruments::Instrument,
 };
 use tokio::sync::{Notify, watch};
@@ -152,8 +152,12 @@ impl AlpacaDataClient {
             Ok(())
         });
 
-        self.index_subscriptions
-            .send_if_modified(|s| s.change(StockChannel::Values, symbols, subscribe));
+        update_feed(
+            &self.index_subscriptions,
+            StockChannel::Values,
+            symbols,
+            subscribe,
+        );
         result
     }
 
@@ -192,16 +196,13 @@ impl AlpacaDataClient {
             Ok(())
         });
 
-        // Publish accepted members once per feed even when other members failed
-        for (sender, symbols) in [
-            (&self.subscriptions, symbols),
-            (&self.index_subscriptions, indices),
-        ] {
-            if !symbols.is_empty() {
-                sender.send_if_modified(|s| s.change(StockChannel::Bars, symbols, subscribe));
-            }
-        }
-
+        update_feed(&self.subscriptions, StockChannel::Bars, symbols, subscribe);
+        update_feed(
+            &self.index_subscriptions,
+            StockChannel::Bars,
+            indices,
+            subscribe,
+        );
         result
     }
 
@@ -222,18 +223,23 @@ impl AlpacaDataClient {
         ids: &[InstrumentId],
         subscribe: bool,
     ) -> anyhow::Result<()> {
-        validate_instruments(ids)?;
-        self.validate_non_indices(ids)?;
-        ensure!(
-            !ids.iter().copied().any(option_spread::is_spread),
-            "Alpaca spread quotes must be constructed from the leg quotes",
-        );
         self.check_subscription_state(subscribe)?;
-        let (options, stocks): (Vec<_>, Vec<_>) = ids
-            .iter()
-            .map(|id| id.symbol)
-            .partition(|symbol| is_option_symbol(symbol.as_str()));
-        if !options.is_empty() {
+        let mut stocks = Vec::new();
+        let mut options = Vec::new();
+
+        let result = execute_instrument_subscriptions(ids, |id| {
+            validate_instruments(&[id])?;
+            self.validate_non_indices(&[id])?;
+            ensure!(
+                !option_spread::is_spread(id),
+                "Alpaca spread quotes must be constructed from the leg quotes",
+            );
+
+            if !is_option_symbol(id.symbol.as_str()) {
+                stocks.push(id.symbol);
+                return Ok(());
+            }
+
             ensure!(
                 matches!(channel, StockChannel::Quotes | StockChannel::Trades),
                 "Alpaca option streams provide quotes and trades"
@@ -242,15 +248,13 @@ impl AlpacaDataClient {
                 !subscribe || self.config.option_feed.is_some(),
                 "Configure an Alpaca option feed to subscribe to option data",
             );
-            self.option_subscriptions.send_if_modified(|subscriptions| {
-                subscriptions.change(channel, options, subscribe)
-            });
-        }
-        if !stocks.is_empty() {
-            self.subscriptions
-                .send_if_modified(|subscriptions| subscriptions.change(channel, stocks, subscribe));
-        }
-        Ok(())
+            options.push(id.symbol);
+            Ok(())
+        });
+
+        update_feed(&self.subscriptions, channel, stocks, subscribe);
+        update_feed(&self.option_subscriptions, channel, options, subscribe);
+        result
     }
 
     async fn wait_connected(&self) -> anyhow::Result<()> {
@@ -967,6 +971,18 @@ fn complete_rows_response(
         }
         Some(e) => Err(e),
         None => Ok(response),
+    }
+}
+
+// Publish the accepted subset once per feed even when other members failed.
+fn update_feed(
+    sender: &watch::Sender<StockSubscriptions>,
+    channel: StockChannel,
+    symbols: Vec<Symbol>,
+    subscribe: bool,
+) {
+    if !symbols.is_empty() {
+        sender.send_if_modified(|s| s.change(channel, symbols, subscribe));
     }
 }
 

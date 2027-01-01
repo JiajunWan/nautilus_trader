@@ -24,7 +24,9 @@ use nautilus_common::{
     live::runner::set_system_event_sender,
     messages::{
         SystemEvent,
-        data::{SubscribeBars, SubscribeCommand},
+        data::{
+            SubscribeBars, SubscribeCommand, SubscribeQuotes, SubscriptionError, UnsubscribeQuotes,
+        },
         execution::ModifyOrder,
         system::SocketState,
     },
@@ -114,6 +116,83 @@ async fn accept_market(listener: &TcpListener, path: &str) -> WebSocketStream<Tc
     };
     socket.send(response).await.unwrap();
     socket
+}
+
+#[tokio::test]
+async fn mixed_quote_batches_keep_valid_members_per_feed() {
+    timeout(Duration::from_secs(10), async {
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = AlpacaDataClientConfig::builder()
+            .api_key("test".into())
+            .api_secret("test".into())
+            .base_url_http_trading(format!("http://{}", http.local_addr().unwrap()))
+            .base_url_ws_public(format!("ws://{}", ws.local_addr().unwrap()))
+            .option_feed(AlpacaOptionFeed::Opra)
+            .build();
+        let app = Router::new().route("/v2/assets", get(async || Json(json!([]))));
+        let server = tokio::spawn(axum::serve(http, app).into_future());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+        let mut client = AlpacaDataClient::new("ALPACA".into(), &config).unwrap();
+        let broker = async {
+            let sip = accept_market(&ws, "/v2/sip").await;
+            let options = accept_market(&ws, "/v1beta1/opra").await;
+            (sip, options)
+        };
+        let (connected, (mut sip, mut options)) = tokio::join!(client.connect(), broker);
+        connected.unwrap();
+
+        let spy = InstrumentId::from("SPY.ALPACA");
+        let option = InstrumentId::from("SPY270115C00650000.ALPACA");
+        let aapl = InstrumentId::from("AAPL.ALPACA");
+        let ids = [spy, "QQQ.XNAS".into(), option, aapl];
+        let route = Some(client.client_id());
+        let subscribe = SubscribeQuotes::new(ids, route, None, UUID4::new(), 0.into(), None, None);
+        let error = client
+            .subscribe_quotes(subscribe)
+            .unwrap_err()
+            .downcast::<SubscriptionError>()
+            .unwrap();
+        assert_eq!(error.instrument_ids_accepted, [spy, option, aapl]);
+
+        for action in ["subscribe", "unsubscribe"] {
+            let frame = sip.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&frame.into_data()).unwrap(),
+                json!({"action":action, "quotes":["AAPL","SPY"]})
+            );
+            let frame = options.next().await.unwrap().unwrap();
+            assert_eq!(
+                rmp_serde::from_slice::<Value>(&frame.into_data()).unwrap(),
+                json!({"action":action, "quotes":[option.symbol]})
+            );
+
+            if action == "subscribe" {
+                // Release before the subscribe acknowledgements arrive.
+                let release =
+                    UnsubscribeQuotes::new(ids, route, None, UUID4::new(), 0.into(), None, None);
+                let error = client
+                    .unsubscribe_quotes(&release)
+                    .unwrap_err()
+                    .downcast::<SubscriptionError>()
+                    .unwrap();
+                assert_eq!(error.instrument_ids_accepted, [spy, option, aapl]);
+
+                let ack = json!([{"T":"subscription","quotes":["SPY","AAPL"]}]);
+                sip.send(Message::text(ack.to_string())).await.unwrap();
+                let ack = json!([{"T":"subscription","quotes":[option.symbol]}]);
+                options
+                    .send(Message::binary(rmp_serde::to_vec_named(&ack).unwrap()))
+                    .await
+                    .unwrap();
+            }
+        }
+        client.disconnect().await.unwrap();
+        server.abort();
+    })
+    .await
+    .expect("Mixed market subscription timed out");
 }
 
 #[tokio::test]

@@ -336,6 +336,52 @@ async fn accept_stock_socket(listener: &TcpListener) -> WebSocketStream<TcpStrea
 }
 
 #[tokio::test]
+async fn mixed_trades_without_option_feed_keep_equities_and_first_error() {
+    timeout(WAIT, async {
+        let (mut cfg, mut requests, _events) = fixture().await;
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.base_url_ws_public = Some(format!("ws://{}", ws.local_addr().unwrap()));
+        let mut client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+        let broker = async {
+            let (_, reply) = requests.recv().await.unwrap();
+            reply.send((StatusCode::OK, Json(json!([])))).unwrap();
+            accept_stock_socket(&ws).await
+        };
+        let (connected, mut socket) = tokio::join!(client.connect(), broker);
+        connected.unwrap();
+
+        let spy = InstrumentId::from("SPY.ALPACA");
+        let aapl = InstrumentId::from("AAPL.ALPACA");
+        let option = InstrumentId::from("SPY270115C00650000.ALPACA");
+        let ids = [spy, option, "QQQ.XNAS".into(), aapl];
+        let cmd = SubscribeTrades::new(
+            ids,
+            Some(client.client_id()),
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+            None,
+        );
+        let error = client
+            .subscribe_trades(cmd)
+            .unwrap_err()
+            .downcast::<SubscriptionError>()
+            .unwrap();
+        assert_eq!(error.instrument_ids_accepted, [spy, aapl]);
+        assert!(error.source.to_string().contains("option feed"));
+        let frame = socket.next().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.into_data()).unwrap(),
+            json!({"action":"subscribe","trades":["AAPL","SPY"]})
+        );
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .expect("Mixed trade subscription timed out");
+}
+
+#[tokio::test]
 async fn live_bar_batches_keep_valid_members_and_only_release_matching_types() {
     timeout(WAIT, async {
         let (mut cfg, mut requests, mut events) = fixture().await;
@@ -507,24 +553,21 @@ async fn stock_status_resubscribes_between_quotation_and_trading_resumption() {
         let (connected, mut socket) = tokio::join!(client.connect(), accept_stock_socket(&ws));
         connected.unwrap();
         let id = next_instrument(&mut events).await.id();
-        let subscribe = |ids: Vec<InstrumentId>| {
-            SubscribeInstrumentStatus::new(
-                ids,
+        let option = InstrumentId::from("SPY270115C00650000.ALPACA");
+        let error = client
+            .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+                [id, option],
                 None,
                 Some(*ALPACA),
                 UUID4::new(),
                 0.into(),
                 None,
                 None,
-            )
-        };
-        let option = InstrumentId::from("SPY270115C00650000.ALPACA");
-        assert!(
-            client
-                .subscribe_instrument_status(subscribe(vec![id, option]))
-                .is_err()
-        );
-        assert!(client.subscriptions.borrow().symbols().next().is_none());
+            ))
+            .unwrap_err()
+            .downcast::<SubscriptionError>()
+            .unwrap();
+        assert_eq!(error.instrument_ids_accepted, [id]);
         assert!(
             client
                 .option_subscriptions
@@ -533,10 +576,6 @@ async fn stock_status_resubscribes_between_quotation_and_trading_resumption() {
                 .next()
                 .is_none()
         );
-        client
-            .subscribe_instrument_status(subscribe(vec![id]))
-            .unwrap();
-
         let rows: Vec<Value> =
             serde_json::from_str(include_str!("../../test_data/stock_status.json")).unwrap();
         for (i, row) in rows.iter().enumerate() {
