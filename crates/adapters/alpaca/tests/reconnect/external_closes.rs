@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! An external order's first private update can be its cancellation or expiry.
+//! Recovery of external orders first seen after they closed.
 
 use nautilus_alpaca::factories::AlpacaExecutionClientFactory;
 use nautilus_common::{actor::DataActor, testing::wait_until_async};
@@ -142,6 +142,107 @@ fn broker_api(snapshot: Value) -> (Router, FillReads) {
     (app, reads)
 }
 
+fn node_builder(http: &TcpListener, ws: &TcpListener) -> LiveNodeBuilder {
+    let config = AlpacaExecutionClientConfig::builder()
+        .api_key("fixture".into())
+        .api_secret("fixture".into())
+        .base_url_http(format!("http://{}", http.local_addr().unwrap()))
+        .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
+        .build();
+    LiveNodeBuilder::from_config(LiveNodeConfig {
+        delay_post_stop: Duration::ZERO,
+        ..Default::default()
+    })
+    .unwrap()
+    .add_exec_client(
+        Some("ALPACA".into()),
+        Box::new(AlpacaExecutionClientFactory),
+        Box::new(config),
+    )
+    .unwrap()
+}
+
+#[rstest]
+#[case::filled("filled", OrderStatus::Filled)]
+#[case::canceled("canceled", OrderStatus::Canceled)]
+#[case::expired("expired", OrderStatus::Expired)]
+#[tokio::test]
+async fn startup_recovers_external_order_filled_across_lookback(
+    #[case] status: &'static str,
+    #[case] expected: OrderStatus,
+) {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = get_atomic_clock_realtime().get_time_ns() - DurationNanos::from_secs(60);
+    let mut row = close_row("AAPL", "us_equity", status, closed);
+    row["created_at"] = json!((closed - DurationNanos::from_secs(900)).to_rfc3339());
+    let [mut first, last] = activities("AAPL", closed);
+    first["transaction_time"] = json!((closed - DurationNanos::from_secs(600)).to_rfc3339());
+
+    if expected == OrderStatus::Filled {
+        row["qty"] = json!("2");
+        row["filled_at"] = last["transaction_time"].clone();
+    }
+
+    let (tx, mut reads) = mpsc::unbounded_channel();
+    let app = Router::new()
+        .route("/v2/account", get(|| async { Json(json!({"currency":"USD","cash":"10000"})) }))
+        .route("/v2/assets/AAPL", get(|| async { Json(json!({
+            "symbol":"AAPL","class":"us_equity","exchange":"NASDAQ","status":"active",
+            "tradable":true,"fractionable":true
+        })) }))
+        .route("/v2/account/activities", get(|| async { Json(json!([])) }))
+        .route("/v2/orders", get(|| async { Json(json!([])) }))
+        .route("/v2/orders/EXT-UUID", get(async move || Json(row)))
+        .route("/v2/account/activities/FILL", get(move |Query(q): Query<HashMap<String, String>>| async move {
+            let scoped = q.contains_key("order_id");
+            tx.send(q).unwrap();
+            Json(if scoped { vec![last, first] } else { vec![last] })
+        }))
+        .route("/v2/positions", get(|| async { Json(json!([{
+            "symbol":"AAPL","asset_class":"us_equity","side":"long","qty":"2","avg_entry_price":"11.50"
+        }])) }));
+    let builder = node_builder(&http, &ws);
+
+    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let mut node = builder
+        .with_reconciliation_lookback_mins(5)
+        .build()
+        .unwrap();
+    let strategy = StrategyId::from("CLAIM-001");
+    node.register_external_order_claims(strategy, &["AAPL.ALPACA".into()])
+        .unwrap();
+    let cache = node.kernel().cache();
+    let (result, _socket) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(node.start(), accept_private(&ws))
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    {
+        let cache = cache.borrow();
+        let order = cache.order_ref(&ClientOrderId::from("MANUAL")).unwrap();
+        assert_eq!(order.strategy_id(), strategy);
+        assert_eq!(order.status(), expected);
+        assert_eq!(order.filled_qty(), Quantity::from(2));
+        assert_eq!(order.trade_ids().len(), 2);
+        assert_eq!(order.avg_px(), Some(Decimal::new(115, 1)));
+        assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+        let positions = cache.positions_open(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, order.filled_qty());
+        assert_eq!(positions[0].trade_ids.len(), 2);
+    }
+    assert!(reads.try_recv().unwrap().contains_key("after"));
+    let lookup = reads.try_recv().unwrap();
+    assert_eq!(lookup["order_id"], "EXT-UUID");
+    assert!(!lookup.contains_key("after"));
+    assert!(reads.try_recv().is_err());
+    node.stop().await.unwrap();
+    node.dispose();
+    server.abort();
+}
+
 #[rstest]
 #[case::claimed_equity(Delivery::Snapshot, true, false)]
 #[case::unclaimed_option(Delivery::Snapshot, false, true)]
@@ -157,12 +258,6 @@ async fn first_external_close(
 ) {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = AlpacaExecutionClientConfig::builder()
-        .api_key("fixture".into())
-        .api_secret("fixture".into())
-        .base_url_http(format!("http://{}", http.local_addr().unwrap()))
-        .base_url_ws_private(format!("ws://{}", ws.local_addr().unwrap()))
-        .build();
     let (symbol, class, event, terminal) = if option {
         (
             "SPY270319C00650000",
@@ -176,25 +271,17 @@ async fn first_external_close(
     let now = get_atomic_clock_realtime().get_time_ns();
     let closed = close_row(symbol, class, event, now);
     let (app, mut reads) = broker_api(closed.clone());
+    let builder = node_builder(&http, &ws);
+
     let server = tokio::spawn(axum::serve(http, app).into_future());
-    let mut node = LiveNodeBuilder::from_config(LiveNodeConfig {
-        delay_post_stop: Duration::ZERO,
-        ..Default::default()
-    })
-    .unwrap()
-    .with_exec_engine_config(LiveExecutionEngineConfig {
-        reconciliation: false,
-        filter_unclaimed_external_orders: delivery == Delivery::Filtered,
-        ..Default::default()
-    })
-    .add_exec_client(
-        Some("ALPACA".into()),
-        Box::new(AlpacaExecutionClientFactory),
-        Box::new(config),
-    )
-    .unwrap()
-    .build()
-    .unwrap();
+    let mut node = builder
+        .with_exec_engine_config(LiveExecutionEngineConfig {
+            reconciliation: false,
+            filter_unclaimed_external_orders: delivery == Delivery::Filtered,
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
     let instrument = InstrumentId::from(format!("{symbol}.ALPACA").as_str());
     let definition = if option {
         let mut contract = option_contract_appl();

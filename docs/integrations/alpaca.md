@@ -1055,12 +1055,13 @@ window identifies an older replacement that has since filled, expired, or
 been canceled, startup checks the full chain for missing executions.
 Cached trades count toward coverage and stay out of the returned fills.
 
-For older standalone stock and single-leg option orders that were never replaced,
-startup checks for missing executions if it receives a final private-stream fill
-or Alpaca reports `filled_at` at or after the start of the snapshot. This includes
-both claimed and unclaimed external orders. After the final position read, startup
-checks late private-stream fills that complete older standalone orders or confirmed
-replacements. These checks exclude dollar-sized orders.
+For older standalone stock and single-leg option orders, a `FILL` activity in the
+window also triggers this check if the order filled, was canceled, or expired
+before startup. This includes claimed and unclaimed external orders. A final
+private-stream fill or a `filled_at` timestamp during the snapshot also triggers
+the check. After the final position read, startup checks late private-stream
+fills that complete older standalone orders or confirmed replacements. These
+checks exclude dollar-sized orders.
 
 For a shortfall, startup queries `FILL` activities once per affected broker UUID
 with bounded concurrency. This order-specific query can recover executions before

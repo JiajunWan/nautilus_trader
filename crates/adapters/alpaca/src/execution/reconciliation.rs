@@ -663,7 +663,10 @@ pub(super) async fn snapshot(
             missing.insert(VenueOrderId::new_checked(id)?);
         }
 
-        if startup && order.is_none_or(|row| activity.cum_qty > row.filled_qty) {
+        // In a bounded snapshot, even a matching cumulative total identifies an order
+        // whose earlier executions may predate the window.
+        if startup && (start.is_some() || order.is_none_or(|row| activity.cum_qty > row.filled_qty))
+        {
             record_progress(&mut fill_progress, id, activity.progress());
         }
     }
@@ -971,13 +974,20 @@ impl Snapshot {
             return false;
         };
 
+        if report.ts_accepted >= start || row.is_notional() {
+            return false;
+        }
+
+        // A standalone order can close before startup with only its last fill in the window.
+        if row.is_simple() && row.replaces.is_none() && self.fill_progress.contains_key(&row.id) {
+            return report.order_status == OrderStatus::Filled || is_partially_filled_close(report);
+        }
+
         // Alpaca carries predecessor executions into the replacement's cumulative quantity
         let replacement = row.supports_replacement_history();
         let cutoff = if replacement { start } else { report.ts_init };
-        report.ts_accepted < start
-            && report.order_status == OrderStatus::Filled
+        report.order_status == OrderStatus::Filled
             && (row.is_simple() || replacement)
-            && !row.is_notional()
             && (self.stream_filled.contains(&report.venue_order_id)
                 || row.fill_timestamp().is_ok_and(|ts| ts >= cutoff))
     }

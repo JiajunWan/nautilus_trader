@@ -620,13 +620,15 @@ async fn startup_retains_old_working_orders_and_resolves_fill_only_orders(
 }
 
 #[rstest]
-#[case::complete(StatusCode::OK, true)]
-#[case::empty(StatusCode::OK, false)]
-#[case::unavailable(StatusCode::SERVICE_UNAVAILABLE, false)]
+#[case::complete(StatusCode::OK, None)]
+#[case::empty(StatusCode::OK, Some("stock"))]
+#[case::unavailable(StatusCode::SERVICE_UNAVAILABLE, Some("stock"))]
+#[case::earlier_missing(StatusCode::OK, Some("earlier"))]
+#[case::earlier_unavailable(StatusCode::SERVICE_UNAVAILABLE, Some("earlier"))]
 #[tokio::test]
 async fn startup_limits_old_order_history_to_missing_executions(
     #[case] status: StatusCode,
-    #[case] complete: bool,
+    #[case] missing: Option<&'static str>,
 ) {
     const OLD: &str = "2020-01-01T00:00:00Z";
     const ORDERS: [&str; 8] = [
@@ -695,7 +697,8 @@ async fn startup_limits_old_order_history_to_missing_executions(
                 };
                 requests.send(id.clone()).unwrap();
                 assert!(!q.contains_key("after"));
-                if id == "stock" && !complete {
+
+                if Some(id.as_str()) == missing {
                     return if status.is_success() { Ok(Json(json!([]))) } else { Err(status) };
                 }
                 Ok(Json(json!([activity(id, true), activity(id, false)])))
@@ -719,18 +722,21 @@ async fn startup_limits_old_order_history_to_missing_executions(
     let mass = client.generate_mass_status(Some(5)).await.unwrap().unwrap();
     let mut lookups = std::iter::from_fn(|| queries.try_recv().ok()).collect::<Vec<_>>();
     lookups.sort();
-    assert_eq!(lookups, ["amend", "option", "stock"]);
-    assert_eq!(mass.reports_complete(), complete);
+    assert_eq!(lookups, ["amend", "earlier", "option", "stock"]);
+    assert_eq!(mass.reports_complete(), missing.is_none());
     assert_eq!(mass.order_reports().len(), ORDERS.len() + 1);
     let fills = mass.fill_reports();
     assert_eq!(fills.len(), ORDERS.len());
     assert_eq!(fills[&VenueOrderId::from("amend")].len(), 2);
     assert_eq!(fills[&VenueOrderId::from("cached")].len(), 1);
     assert_eq!(fills[&VenueOrderId::from("option")].len(), 2);
-    assert_eq!(
-        fills[&VenueOrderId::from("stock")].len(),
-        1 + usize::from(complete)
-    );
+
+    for id in ["stock", "earlier"] {
+        assert_eq!(
+            fills[&VenueOrderId::from(id)].len(),
+            if missing == Some(id) { 1 } else { 2 }
+        );
+    }
 
     // A standalone option recovers its missing history independently of the underlying
     let option = InstrumentId::from("SPY270319C00650000.ALPACA");
