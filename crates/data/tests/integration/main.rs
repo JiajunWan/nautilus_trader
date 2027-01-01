@@ -19,6 +19,8 @@ mod aggregation;
 mod client;
 mod common;
 mod engine;
+mod option_chains;
+mod replay;
 mod subscription;
 
 #[cfg(feature = "defi")]

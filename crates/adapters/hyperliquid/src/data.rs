@@ -1531,6 +1531,8 @@ impl DataClient for HyperliquidDataClient {
 
     fn unsubscribe_bars(&mut self, unsubscription: &UnsubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&unsubscription.bar_types, |bar_type| {
+            bar_type_to_interval(&bar_type)?;
+
             let ws = self.ws_client.clone();
             self.spawn_task("unsubscribe_bars", async move {
                 ws.unsubscribe_bars(bar_type).await
@@ -1702,23 +1704,10 @@ impl DataClient for HyperliquidDataClient {
         let end_nanos = datetime_to_unix_nanos(request.end);
 
         self.spawn_request("trade request", request_id, async move {
-            // `recentTrades` depends on the Hyperliquid indexer; nodes without it
-            // return HTTP 422. Treat that as "no coverage" and serve an empty
-            // response so the awaiting caller still completes.
-            let raw_trades = match http.info_recent_trades(&coin).await {
-                Ok(trades) => trades,
-                Err(e) if e.is_unprocessable_entity() => {
-                    log::warn!(
-                        "Recent trades endpoint unavailable for {instrument_id} \
-                         (requires the Hyperliquid indexer); sending empty response"
-                    );
-                    Vec::new()
-                }
-                Err(e) => {
-                    return Err(anyhow::Error::new(e))
-                        .with_context(|| format!("trades request failed for {instrument_id}"));
-                }
-            };
+            let raw_trades = http
+                .info_recent_trades(&coin)
+                .await
+                .with_context(|| format!("trades request failed for {instrument_id}"))?;
 
             let mut trades: Vec<TradeTick> = Vec::with_capacity(raw_trades.len());
             for raw in &raw_trades {
@@ -1756,6 +1745,8 @@ impl DataClient for HyperliquidDataClient {
 
         let instrument_id = Self::custom_instrument_id(&request.data_type)?
             .context("HyperliquidPublicTrade requests require metadata['instrument_id']")?;
+        let instruments = Arc::clone(&self.instruments);
+
         let data_type = DataType::new(
             request.data_type.type_name(),
             request.data_type.metadata().cloned(),
@@ -1774,10 +1765,12 @@ impl DataClient for HyperliquidDataClient {
         let venue = self.venue();
 
         self.spawn_request("public trade request", request_id, async move {
+            let instrument = instruments
+                .get_cloned(&instrument_id)
+                .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
             let trades = http
-                .request_public_trades(instrument_id, start, end, limit)
+                .collect_public_trades(&instrument, start, end, limit)
                 .await
-                .map_err(anyhow::Error::new)
                 .with_context(|| format!("public trades request failed for {instrument_id}"))?;
             let data: Vec<CustomData> = trades
                 .into_iter()

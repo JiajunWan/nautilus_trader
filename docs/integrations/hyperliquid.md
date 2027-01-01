@@ -845,9 +845,9 @@ Bootstrap, periodic refresh, and instrument requests apply the filters after fet
 Requests with both `start` and `end` unset also publish new or changed matching definitions. A request
 for an excluded instrument returns a failed completion.
 
-When refreshed metadata stops matching, the client omits the instrument from subscription replay
-and removes it from the all-dex context feed. Existing subscriptions retain their parsing context.
-A filter exclusion does not signal a venue removal.
+When refreshed metadata stops matching, the client stops publishing the instrument's definition and status
+and removes it from the all-dex context feed. Existing WebSocket subscriptions retain their parsing context
+and replay when the socket reconnects. A filter exclusion does not signal a venue removal.
 
 Include instruments with open orders or positions covered by startup reconciliation. An unresolved
 report can prevent startup. See [instrument availability](../concepts/execution/reconciliation.md#instrument-availability).
@@ -930,13 +930,34 @@ Mark prices, index prices, and funding rates apply to both standard and HIP-3 pe
 | TWAP history      | ✓    | -        | -     | `HyperliquidTwapHistory`      | Opt-in custom data from `userTwapHistory`.       |
 | TWAP slice fills  | ✓    | -        | -     | `HyperliquidTwapSliceFill`    | Opt-in custom data from `userTwapSliceFills`.    |
 
-:::note
-Historical quotes are unsupported. `request_trades` uses `recentTrades`, a newest-first snapshot with no
-time-range query. It filters to `[start, end]` and keeps the most recent `limit` trades. Requests older than
-the snapshot log a warning and return the available subset, possibly empty. Self-hosted `/info` nodes lack
-the required indexer and return HTTP 422, which the adapter treats as no coverage and answers with an empty
-response. Live trades remain available through WebSocket `trades`.
-:::
+Historical quotes are unsupported.
+
+### Historical trade requests
+
+The data client fetches the bounded, newest-first `recentTrades` snapshot for `RequestTrades` and for
+`RequestCustomData` with `HyperliquidPublicTrade`.
+
+- Both requests require the exact instrument ID in the data client's loaded instrument set.
+- The client returns matching trades in `[start, end]` in ascending event time. An optional `limit`
+  keeps up to that many of the most recent matches. If a request bound precedes the oldest trade in
+  a nonempty snapshot, the client logs a warning and returns the available subset, which can be empty.
+
+- **HTTP 200 with `[]`** completes either request successfully with an empty batch.
+- **HTTP 422** completes either accepted request with `DataEvent::RequestFailed`.
+
+Live trades remain available through WebSocket `trades`.
+
+### Direct HTTP history
+
+For `HyperliquidHttpClient.request_bars` and `request_public_trades`, cache the exact instrument with
+`cache_instrument`. For spot markets, use the complete pair ID, such as `HYPE-USDC-SPOT.HYPERLIQUID`.
+An unresolved ID fails before the history request. On a cache miss for an exact
+[HIP-4 outcome side-token ID](#hip-4-outcome-side-tokens), the client reconstructs the instrument
+with USDC as the quote currency.
+
+The standalone `HyperliquidHttpClient` returns an empty collection from `request_public_trades` on
+HTTP 422 in Rust and Python. Awaiting `HyperliquidHttpClient.request_trades` in Python raises `ValueError`
+because that method does not support historical market trades.
 
 ### Order book precision controls
 
@@ -1066,8 +1087,8 @@ self.subscribe_data(
 
 Public trades share one venue `trades` subscription with `TradeTick` when both are requested.
 Each event includes its counterparty data and is independently Arrow-serializable, so catalog recording
-and queries need no join with a separate `users` event. `RequestCustomData` uses the same recent-only
-`recentTrades` snapshot as historical trade requests.
+and queries need no join with a separate `users` event. See [historical trade requests](#historical-trade-requests)
+for snapshot coverage and completion behavior.
 
 #### TWAP history and fills
 
@@ -1229,6 +1250,10 @@ def on_data(self, data: CustomData) -> None:
 ```
 
 ### Supported bar intervals
+
+Hyperliquid builds venue candles from trades. Live subscriptions and historical requests for
+`EXTERNAL` bars require `LAST`. The adapter rejects other price types before sending a candle
+subscription or history request. For live bars built from quotes, use `INTERNAL` aggregation.
 
 | Resolution | Hyperliquid candle |
 | ---------- | ------------------ |
@@ -2307,7 +2332,7 @@ origin, and proxy route match.
 
 | Limit             | Maximum      | Applies to                                                       |
 | ----------------- | -----------: | ---------------------------------------------------------------- |
-| Outbound messages | 2,000/minute | Subscriptions, unsubscriptions, posts, heartbeats, and pongs.    |
+| Outbound messages | 2,000/minute | Subscriptions, unsubscriptions, posts, and heartbeats.           |
 | In-flight posts   |          100 | Simultaneous post requests.                                      |
 | Connections       |           10 | Simultaneous connections.                                        |
 | New connections   |    30/minute | Initial connections and reconnect attempts.                      |
@@ -2318,7 +2343,8 @@ origin, and proxy route match.
 
 Automatic reconnects retain the logical connection slot and active subscription reservations.
 They still consume the new-connection rate. A confirmed unsubscribe, explicit client disconnect,
-or terminal handler exit releases the corresponding subscription reservations.
+or terminal handler exit releases the corresponding subscription reservations. A reconnect also
+releases the reservations of topics that replay skips: unconfirmed unsubscribes and expired outcomes.
 
 #### Post deadlines and retries
 

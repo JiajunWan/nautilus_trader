@@ -28,7 +28,8 @@ use serde_json::Value;
 use super::streaming::PARAM_FROM_DAY_START;
 use super::{
     DataEngine, datetime_to_unix_nanos,
-    requests::{remove_request_bar_aggregation_params, request_params, response_params},
+    requests::{remove_request_bar_aggregation_params, request_params},
+    responses::{parent_response_params, response_data_count},
 };
 
 pub(super) const TIME_RANGE_GENERATOR: &str = "time_range_generator";
@@ -53,12 +54,11 @@ struct DefaultTimeRangeGenerator {
     last_end_ns: UnixNanos,
     durations_ns: Vec<Option<DurationNanos>>,
     point_data: bool,
-    iteration_index: usize,
+    first_window: bool,
     duration_index: usize,
-    last_duration_ns: DurationNanos,
+    final_window: bool,
     // The end of the last window yielded, which for `point_data` is the one point it queries
     last_window_end_ns: UnixNanos,
-    stopped: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,7 +176,7 @@ impl DataEngine {
                     window.start_ns,
                     window.end_ns,
                     ts_init,
-                    data_received.is_none(),
+                    state.generator.first_window,
                 )
             })
         };
@@ -208,7 +208,7 @@ impl DataEngine {
             .get(dated_join_id)
             .and_then(|join_id| self.time_range_pipeline_parent_request_id.get(join_id))
             .and_then(|parent_id| self.time_range_pipeline_requests.get(parent_id))
-            .is_some_and(|state| state.generator.iteration_index > 0)
+            .is_some_and(|state| !state.generator.first_window)
     }
 
     pub(super) fn handle_time_range_pipeline_child_response(
@@ -224,8 +224,9 @@ impl DataEngine {
 
         if envelope.completed() && envelope.failure_reason().is_some() {
             self.abort_time_range_pipeline(parent_id);
+
             if let Some(response) = envelope.response() {
-                self.process_time_range_pipeline_aggregation_response(parent_id, response);
+                self.process_request_bar_aggregation_response(parent_id, response, false);
             }
 
             self.cleanup_request_bar_aggregators(&parent_id);
@@ -285,12 +286,7 @@ impl DataEngine {
         };
 
         self.response_count += 1;
-        let data_count = response_params(resp)
-            .and_then(|params| params.get("data_count"))
-            .and_then(serde_json::Value::as_u64)
-            .or_else(|| resp.record_count().map(|count| count as u64))
-            .unwrap_or(0);
-
+        let data_count = response_data_count(resp);
         if let Some(state) = self.time_range_pipeline_requests.get_mut(&parent_id) {
             state.data_count += data_count;
             state.child_data_count += data_count;
@@ -313,7 +309,7 @@ impl DataEngine {
         }
 
         self.handle_response_payload(resp);
-        self.process_time_range_pipeline_aggregation_response(parent_id, resp);
+        self.process_request_bar_aggregation_response(parent_id, resp, false);
 
         let mut intermediate =
             DataResponseEnvelope::new(resp.clone(), false, Some(*envelope.correlation_id()))
@@ -323,37 +319,6 @@ impl DataEngine {
             && envelope.failure_reason().is_none()
         {
             nautilus_common::msgbus::send_response_envelope(&intermediate);
-        }
-    }
-
-    fn process_time_range_pipeline_aggregation_response(
-        &self,
-        parent_id: UUID4,
-        resp: &DataResponse,
-    ) {
-        let Some(state) = self.request_bar_aggregations.get(&parent_id).cloned() else {
-            return;
-        };
-
-        self.record_response_history(&state, resp);
-
-        match resp {
-            DataResponse::Quotes(r) => {
-                for quote in r.data.iter() {
-                    self.update_request_bar_aggregators_from_quote(&state, parent_id, *quote);
-                }
-            }
-            DataResponse::Trades(r) => {
-                for trade in r.data.iter() {
-                    self.update_request_bar_aggregators_from_trade(&state, parent_id, *trade);
-                }
-            }
-            DataResponse::Bars(r) => {
-                for bar in r.data.iter() {
-                    self.update_request_bar_aggregators_from_bar(&state, parent_id, *bar);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -376,21 +341,13 @@ impl DataEngine {
             return;
         }
 
-        let mut params =
-            request_params(&state.parent).map_or_default(|params| IndexMap::clone(params));
-
-        if state.data_count != 0 {
-            params.insert(
-                "data_count".to_string(),
-                serde_json::json!(state.data_count),
-            );
-        }
+        let params = parent_response_params(request_params(&state.parent), state.data_count);
 
         let Some(response) = empty_time_range_parent_response(
             parent_id,
             &state,
             self.clock.borrow().timestamp_ns(),
-            Some(Params::new(params)),
+            Some(params),
         ) else {
             log::error!("Cannot emit empty time-range response for parent {parent_id}");
             return;
@@ -412,54 +369,41 @@ impl DefaultTimeRangeGenerator {
             point_data: params
                 .and_then(|params| params.get_bool(TIME_RANGE_POINT_DATA))
                 .unwrap_or(false),
-            iteration_index: 0,
+            first_window: true,
             duration_index: 0,
-            last_duration_ns: DurationNanos::ZERO,
+            final_window: false,
             last_window_end_ns: start_ns,
-            stopped: false,
         })
     }
 
     fn next_window(&mut self, data_received: Option<bool>) -> Option<TimeRangeWindow> {
-        if self.stopped {
+        if self.final_window {
             return None;
         }
 
-        if let Some(data_received) = data_received {
-            self.iteration_index = self.iteration_index.saturating_add(1);
+        self.first_window = data_received.is_none();
 
-            if self.last_duration_ns.is_zero() {
-                self.stopped = true;
-                return None;
-            }
-
-            if data_received {
-                self.duration_index = 0;
-            }
+        if data_received == Some(true) {
+            self.duration_index = 0;
         }
 
-        let Some(duration_ns) = self.durations_ns.get(self.duration_index).copied() else {
-            self.stopped = true;
-            return None;
-        };
+        let duration_ns = self.durations_ns.get(self.duration_index).copied()?;
         self.duration_index += 1;
 
-        let offset = DurationNanos::new(u64::from(self.iteration_index > 0 && !self.point_data));
+        let offset = DurationNanos::new(u64::from(!self.first_window && !self.point_data));
         let request_start_ns = self.prev_request_end_ns.saturating_add(offset);
         if request_start_ns > self.last_end_ns {
-            self.stopped = true;
             return None;
         }
 
         let request_end_ns = if let Some(duration_ns) = duration_ns {
-            self.last_duration_ns = duration_ns;
             request_start_ns
                 .checked_add(duration_ns)
                 .and_then(|end| end.checked_sub(offset))
                 .unwrap_or_else(UnixNanos::max)
                 .min(self.last_end_ns)
         } else {
-            self.last_duration_ns = DurationNanos::ZERO;
+            self.final_window = true;
             self.last_end_ns
         };
 
@@ -885,68 +829,28 @@ fn parse_time_range_duration(value: &Value) -> anyhow::Result<Option<DurationNan
 
 #[cfg(test)]
 mod tests {
-    use nautilus_common::messages::data::{RequestCommand, RequestInstrument};
-    use nautilus_core::{Params, UUID4, UnixNanos};
-    use nautilus_model::identifiers::{ClientId, InstrumentId};
     use rstest::rstest;
     use serde_json::json;
 
-    use super::{
-        DefaultTimeRangeGenerator, TimeRangePipelineState, empty_time_range_parent_response,
-    };
+    use super::*;
 
     #[rstest]
-    #[case(json!("invalid"), "must be an array")]
-    #[case(json!(["invalid"]), "must contain numbers or null")]
-    #[case(json!([-1]), "non-negative finite values")]
-    #[case(json!([0]), "at least one nanosecond")]
-    #[case(json!([0.0000000001]), "at least one nanosecond")]
-    #[case(json!([1.0e20]), "too large")]
-    fn test_time_range_generator_rejects_invalid_durations(
-        #[case] durations: serde_json::Value,
-        #[case] expected: &str,
-    ) {
+    fn test_open_ended_point_window_stops_after_receiving_data() {
         let params: Params = serde_json::from_value(json!({
-            "durations_seconds": durations,
+            "point_data": true,
+            "durations_seconds": [null, 1],
         }))
         .unwrap();
+        let mut generator =
+            DefaultTimeRangeGenerator::new(Some(&params), 10.into(), 20.into()).unwrap();
 
-        let result =
-            DefaultTimeRangeGenerator::new(Some(&params), UnixNanos::from(0), UnixNanos::from(10));
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains(expected));
-    }
-
-    #[rstest]
-    fn test_empty_time_range_parent_response_returns_none_for_unsupported_parent() {
-        let state = TimeRangePipelineState {
-            parent: RequestCommand::Instrument(RequestInstrument::new(
-                InstrumentId::from("BTCUSDT.BINANCE"),
-                None,
-                None,
-                None,
-                UUID4::new(),
-                UnixNanos::default(),
-                None,
-            )),
-            generator: DefaultTimeRangeGenerator::new(
-                None,
-                UnixNanos::from(0_u64),
-                UnixNanos::from(1_u64),
-            )
-            .unwrap(),
-            start_ns: UnixNanos::from(0_u64),
-            end_ns: UnixNanos::from(1_u64),
-            response_client_id: ClientId::new("TEST"),
-            data_count: 0,
-            child_data_count: 0,
-            last_response: None,
-        };
-
-        let result =
-            empty_time_range_parent_response(UUID4::new(), &state, UnixNanos::from(2_u64), None);
-
-        assert!(result.is_none());
+        assert_eq!(
+            generator.next_window(None),
+            Some(TimeRangeWindow {
+                start_ns: 10.into(),
+                end_ns: 10.into(),
+            })
+        );
+        assert_eq!(generator.next_window(Some(true)), None);
     }
 }

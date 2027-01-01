@@ -441,9 +441,7 @@ pub fn outcome_token_from_nautilus_symbol(symbol: &str) -> Option<String> {
 /// symbols it is the leading segment before the first `-` (the base asset
 /// or sanitized base for HIP-3 perps). Returns `None` for an empty symbol.
 ///
-/// Used by `cache_instrument`, order-response report builders, and the bar
-/// lookup so all three derive the same alias and stay in sync as the symbol
-/// shape evolves.
+/// Used when caching instruments and building order response reports.
 #[must_use]
 pub fn cache_alias_for_symbol(symbol: &str) -> Option<String> {
     if let Some(token) = outcome_token_from_nautilus_symbol(symbol) {
@@ -540,7 +538,10 @@ fn determine_tpsl_type(
 ///
 /// # Errors
 ///
-/// Returns an error if the bar type uses an unsupported aggregation or step value.
+/// Returns an error if:
+/// - The aggregation source is not `AggregationSource::External`.
+/// - The price type is not `PriceType::Last`.
+/// - The bar aggregation and step do not map to a Hyperliquid candle interval.
 pub fn bar_type_to_interval(bar_type: &BarType) -> anyhow::Result<HyperliquidBarInterval> {
     let spec = bar_type.spec();
     let step = spec.step.get();
@@ -550,7 +551,7 @@ pub fn bar_type_to_interval(bar_type: &BarType) -> anyhow::Result<HyperliquidBar
         "Only EXTERNAL aggregation is supported"
     );
     anyhow::ensure!(
-        !matches!(spec.price_type, PriceType::Mark | PriceType::Index),
+        spec.price_type == PriceType::Last,
         "Hyperliquid candles do not support {} bars",
         spec.price_type
     );
@@ -1362,9 +1363,12 @@ mod tests {
     use super::*;
 
     #[rstest]
+    #[case("BID")]
+    #[case("ASK")]
+    #[case("MID")]
     #[case("MARK")]
     #[case("INDEX")]
-    fn test_bar_type_to_interval_rejects_reference_candles(#[case] price_type: &str) {
+    fn test_bar_type_to_interval_rejects_non_last_candles(#[case] price_type: &str) {
         let bar_type = BarType::from(
             format!("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-{price_type}-EXTERNAL").as_str(),
         );
