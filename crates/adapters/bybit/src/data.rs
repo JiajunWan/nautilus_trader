@@ -85,8 +85,8 @@ use crate::{
         enums::BybitProductType,
         instruments::{economics_differ, option_price_grid_differ},
         parse::{
-            INSTRUMENT_TAGS_KEY, ensure_supported_historical_bar_price_type,
-            ensure_supported_live_bar_price_type, extract_raw_symbol, make_bybit_symbol,
+            INSTRUMENT_TAGS_KEY, ensure_supported_historical_bar_price_type, extract_raw_symbol,
+            live_bar_type_to_bybit_interval, make_bybit_symbol,
         },
         status::{diff_and_emit_statuses, emit_status},
     },
@@ -1599,20 +1599,7 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_trades(&mut self, cmd: SubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = Self::get_product_type_for_instrument(instrument_id);
-
-            let ws = self.get_ws_client_for_product(product_type)?.clone();
-            self.trade_subs.insert(instrument_id);
-            self.spawn_ws(
-                async move {
-                    ws.subscribe_trades(instrument_id)
-                        .await
-                        .context("trades subscription")
-                },
-                "trade subscription",
-            );
-
-            Ok(())
+            self.update_trade_subscription(instrument_id, true)
         })
     }
 
@@ -1665,6 +1652,16 @@ impl DataClient for BybitDataClient {
             }
 
             let ws = self.get_ws_client_for_product(product_type)?;
+
+            if product_type == BybitProductType::Option {
+                return self.update_option_ticker_subscription(
+                    ws,
+                    instrument_id,
+                    "mark_prices",
+                    true,
+                );
+            }
+
             let mut should_subscribe = false;
             self.ticker_subs.rcu(|m| {
                 let entry = m.entry(instrument_id).or_default();
@@ -1696,6 +1693,16 @@ impl DataClient for BybitDataClient {
             }
 
             let ws = self.get_ws_client_for_product(product_type)?;
+
+            if product_type == BybitProductType::Option {
+                return self.update_option_ticker_subscription(
+                    ws,
+                    instrument_id,
+                    "index_prices",
+                    true,
+                );
+            }
+
             let mut should_subscribe = false;
             self.ticker_subs.rcu(|m| {
                 let entry = m.entry(instrument_id).or_default();
@@ -1721,25 +1728,7 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
-            ensure_supported_live_bar_price_type(bar_type)?;
-
-            let instrument_id = bar_type.instrument_id();
-            let product_type = Self::get_product_type_for_instrument(instrument_id);
-            if product_type == BybitProductType::Option {
-                anyhow::bail!("Bybit does not support kline/bar data for options");
-            }
-
-            let ws = self.get_ws_client_for_product(product_type)?.clone();
-            self.spawn_ws(
-                async move {
-                    ws.subscribe_bars(bar_type)
-                        .await
-                        .context("bars subscription")
-                },
-                "bar subscription",
-            );
-
-            Ok(())
+            self.update_bar_subscription(bar_type, true)
         })
     }
 
@@ -1814,20 +1803,7 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_trades(&mut self, cmd: &UnsubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = Self::get_product_type_for_instrument(instrument_id);
-
-            let ws = self.get_ws_client_for_product(product_type)?.clone();
-            self.trade_subs.remove(&instrument_id);
-            self.spawn_ws(
-                async move {
-                    ws.unsubscribe_trades(instrument_id)
-                        .await
-                        .context("trades unsubscribe")
-                },
-                "trade unsubscribe",
-            );
-
-            Ok(())
+            self.update_trade_subscription(instrument_id, false)
         })
     }
 
@@ -1872,6 +1848,16 @@ impl DataClient for BybitDataClient {
             let product_type = Self::get_product_type_for_instrument(instrument_id);
 
             let ws = self.get_ws_client_for_product(product_type)?;
+
+            if product_type == BybitProductType::Option {
+                return self.update_option_ticker_subscription(
+                    ws,
+                    instrument_id,
+                    "mark_prices",
+                    false,
+                );
+            }
+
             let mut should_unsubscribe = false;
             self.ticker_subs.rcu(|m| {
                 if let Some(entry) = m.get_mut(&instrument_id) {
@@ -1908,6 +1894,16 @@ impl DataClient for BybitDataClient {
             let product_type = Self::get_product_type_for_instrument(instrument_id);
 
             let ws = self.get_ws_client_for_product(product_type)?;
+
+            if product_type == BybitProductType::Option {
+                return self.update_option_ticker_subscription(
+                    ws,
+                    instrument_id,
+                    "index_prices",
+                    false,
+                );
+            }
+
             let mut should_unsubscribe = false;
             self.ticker_subs.rcu(|m| {
                 if let Some(entry) = m.get_mut(&instrument_id) {
@@ -1941,22 +1937,7 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
-            ensure_supported_live_bar_price_type(bar_type)?;
-
-            let instrument_id = bar_type.instrument_id();
-            let product_type = Self::get_product_type_for_instrument(instrument_id);
-
-            let ws = self.get_ws_client_for_product(product_type)?.clone();
-            self.spawn_ws(
-                async move {
-                    ws.unsubscribe_bars(bar_type)
-                        .await
-                        .context("bars unsubscribe")
-                },
-                "bar unsubscribe",
-            );
-
-            Ok(())
+            self.update_bar_subscription(bar_type, false)
         })
     }
 
@@ -1965,6 +1946,15 @@ impl DataClient for BybitDataClient {
             let product_type = BybitProductType::from_suffix(instrument_id.symbol.as_str())
                 .unwrap_or(BybitProductType::Option);
             let ws = self.get_ws_client_for_product(product_type)?;
+
+            if product_type == BybitProductType::Option {
+                return self.update_option_ticker_subscription(
+                    ws,
+                    instrument_id,
+                    "option_greeks",
+                    true,
+                );
+            }
 
             self.option_greeks_subs.insert(instrument_id);
 
@@ -1996,6 +1986,15 @@ impl DataClient for BybitDataClient {
             let product_type = BybitProductType::from_suffix(instrument_id.symbol.as_str())
                 .unwrap_or(BybitProductType::Option);
             let ws = self.get_ws_client_for_product(product_type)?;
+
+            if product_type == BybitProductType::Option {
+                return self.update_option_ticker_subscription(
+                    ws,
+                    instrument_id,
+                    "option_greeks",
+                    false,
+                );
+            }
 
             self.option_greeks_subs.remove(&instrument_id);
 
@@ -2643,33 +2642,18 @@ impl QuoteSubscription {
 impl BybitDataClient {
     fn subscribe_quotes_member(&self, instrument_id: InstrumentId) -> anyhow::Result<()> {
         let product_type = Self::get_product_type_for_instrument(instrument_id);
-
-        let ws_client = self.get_ws_client_for_product(product_type)?.clone();
+        let ws_client = self.get_ws_client_for_product(product_type)?;
 
         if product_type == BybitProductType::Option {
-            self.last_quotes.remove(&instrument_id);
-            let mut should_subscribe = false;
-            self.ticker_subs.rcu(|m| {
-                let entry = m.entry(instrument_id).or_default();
-                should_subscribe = entry.is_empty();
-                entry.insert("quotes");
-            });
-
-            if should_subscribe {
-                self.spawn_ws(
-                    async move {
-                        ws_client
-                            .subscribe_ticker(instrument_id)
-                            .await
-                            .context("ticker subscription")
-                    },
-                    "quote subscription",
-                );
-            }
-        } else {
-            self.subscribe_orderbook_quote(instrument_id, ws_client);
+            return self.update_option_ticker_subscription(
+                ws_client,
+                instrument_id,
+                "quotes",
+                true,
+            );
         }
 
+        self.subscribe_orderbook_quote(instrument_id, ws_client.clone());
         Ok(())
     }
 
@@ -2714,53 +2698,124 @@ impl BybitDataClient {
 
     fn unsubscribe_quotes_member(&self, instrument_id: InstrumentId) -> anyhow::Result<()> {
         let product_type = Self::get_product_type_for_instrument(instrument_id);
-
-        let ws_client = self.get_ws_client_for_product(product_type)?.clone();
+        let ws_client = self.get_ws_client_for_product(product_type)?;
 
         if product_type == BybitProductType::Option {
-            self.last_quotes.remove(&instrument_id);
-            let mut should_unsubscribe = false;
-            self.ticker_subs.rcu(|m| {
-                if let Some(entry) = m.get_mut(&instrument_id) {
-                    entry.remove("quotes");
-                    if entry.is_empty() {
-                        m.remove(&instrument_id);
-                        should_unsubscribe = true;
-                    } else {
-                        should_unsubscribe = false;
-                    }
-                } else {
-                    should_unsubscribe = false;
-                }
-            });
-
-            if should_unsubscribe {
-                self.spawn_ws(
-                    async move {
-                        ws_client
-                            .unsubscribe_ticker(instrument_id)
-                            .await
-                            .context("ticker unsubscribe")
-                    },
-                    "quote unsubscribe",
-                );
-            }
-        } else {
-            let Some(quote) = self.quote_subs.get_cloned(&instrument_id) else {
-                return Ok(());
-            };
-
-            quote.cancel.cancel();
-            self.quote_subs.remove(&instrument_id);
-            self.spawn_ws(
-                async move {
-                    ws_client
-                        .unsubscribe_book(instrument_id, &quote.book)
-                        .await
-                        .context("orderbook unsubscribe for quotes")
-                },
-                "quote unsubscribe (orderbook)",
+            return self.update_option_ticker_subscription(
+                ws_client,
+                instrument_id,
+                "quotes",
+                false,
             );
+        }
+
+        let Some(quote) = self.quote_subs.get_cloned(&instrument_id) else {
+            return Ok(());
+        };
+
+        quote.cancel.cancel();
+        self.quote_subs.remove(&instrument_id);
+        let ws_client = ws_client.clone();
+        self.spawn_ws(
+            async move {
+                ws_client
+                    .unsubscribe_book(instrument_id, &quote.book)
+                    .await
+                    .context("orderbook unsubscribe for quotes")
+            },
+            "quote unsubscribe (orderbook)",
+        );
+
+        Ok(())
+    }
+
+    fn ensure_subscription_admission(&self, subscribe: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !subscribe || self.command_tasks.is_open(),
+            "Bybit data command task admission is closed"
+        );
+        Ok(())
+    }
+
+    fn update_trade_subscription(
+        &self,
+        instrument_id: InstrumentId,
+        subscribe: bool,
+    ) -> anyhow::Result<()> {
+        let product_type = Self::get_product_type_for_instrument(instrument_id);
+        let ws_client = self.get_ws_client_for_product(product_type)?;
+        self.ensure_subscription_admission(subscribe)?;
+
+        if product_type == BybitProductType::Option
+            && self.trade_subs.contains(&instrument_id) == subscribe
+        {
+            return Ok(());
+        }
+
+        ws_client.queue_trade_subscription(instrument_id, subscribe, |active| {
+            if active {
+                self.trade_subs.insert(instrument_id);
+            } else {
+                self.trade_subs.remove(&instrument_id);
+            }
+        })?;
+
+        Ok(())
+    }
+
+    fn update_bar_subscription(&self, bar_type: BarType, subscribe: bool) -> anyhow::Result<()> {
+        let interval = live_bar_type_to_bybit_interval(bar_type, None)?;
+        let product_type = Self::get_product_type_for_instrument(bar_type.instrument_id());
+        let ws_client = self.get_ws_client_for_product(product_type)?;
+        self.ensure_subscription_admission(subscribe)?;
+        ws_client.queue_bar_subscription(bar_type, interval, subscribe)?;
+        Ok(())
+    }
+
+    fn update_option_ticker_subscription(
+        &self,
+        ws_client: &BybitWebSocketClient,
+        instrument_id: InstrumentId,
+        consumer: &'static str,
+        subscribe: bool,
+    ) -> anyhow::Result<()> {
+        self.ensure_subscription_admission(subscribe)?;
+
+        let mut subs = self.ticker_subs.load().as_ref().clone();
+        let consumers = subs.entry(instrument_id).or_default();
+        let change_reference = if subscribe {
+            let first = consumers.is_empty();
+            consumers.insert(consumer);
+            first
+        } else {
+            consumers.remove(consumer) && consumers.is_empty()
+        };
+
+        if consumers.is_empty() {
+            subs.remove(&instrument_id);
+        }
+
+        let publish = || {
+            match (consumer, subscribe) {
+                ("quotes", _) => {
+                    self.last_quotes.remove(&instrument_id);
+                }
+                ("option_greeks", true) => {
+                    self.option_greeks_subs.insert(instrument_id);
+                }
+                ("option_greeks", false) => {
+                    self.option_greeks_subs.remove(&instrument_id);
+                }
+                _ => {}
+            }
+
+            self.ticker_subs.store(subs);
+        };
+
+        if change_reference {
+            ws_client.queue_option_ticker_subscription(instrument_id, subscribe, publish)?;
+        } else {
+            publish();
         }
 
         Ok(())
@@ -2779,6 +2834,7 @@ pub(crate) mod tests {
 
     use ahash::{AHashMap, AHashSet};
     use dashmap::DashMap;
+    use futures_util::StreamExt;
     use nautilus_common::{
         clients::DataClient,
         live::{dst::time::Instant, runner::set_data_event_sender},
@@ -2786,9 +2842,11 @@ pub(crate) mod tests {
             DataEvent,
             data::{
                 DataResponse, InstrumentsResponse, SubscribeBars, SubscribeBookDeltas,
-                SubscribeCustomData, SubscribeFundingRates, SubscribeQuotes, SubscribeTrades,
+                SubscribeCustomData, SubscribeFundingRates, SubscribeIndexPrices,
+                SubscribeMarkPrices, SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades,
                 SubscriptionError, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeCustomData,
-                UnsubscribeFundingRates, UnsubscribeQuotes, UnsubscribeTrades,
+                UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeMarkPrices,
+                UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades,
             },
         },
         testing::wait_until_async,
@@ -2812,6 +2870,8 @@ pub(crate) mod tests {
     use pyo3::types::{PyAnyMethods, PyDictMethods};
     use rstest::rstest;
     use serde_json::{Value, json};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::WebSocketStream;
     use tokio_util::sync::CancellationToken;
     use ustr::Ustr;
 
@@ -2834,7 +2894,14 @@ pub(crate) mod tests {
         data_types::BybitLiquidation,
         http::models::{BybitInstrumentLinearResponse, BybitInstrumentOptionResponse},
         websocket::{
-            client::{BookSubscription, BybitWebSocketClient, tests::book_command_channel},
+            client::{
+                BookSubscription, BybitWebSocketClient,
+                tests::{
+                    accept_option_socket, await_option_responses, book_command_channel,
+                    option_response, option_subscription_state, receive_option_request,
+                    send_option_frame,
+                },
+            },
             handler::HandlerCommand,
             messages::{
                 BybitWsKlineMsg, BybitWsLiquidationMsg, BybitWsMessage, BybitWsOrderbookDepthMsg,
@@ -3335,6 +3402,34 @@ pub(crate) mod tests {
         parse_option_instrument(instrument, ts, ts).unwrap()
     }
 
+    async fn connect_option_data_client() -> (
+        BybitDataClient,
+        TcpListener,
+        WebSocketStream<TcpStream>,
+        tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    ) {
+        let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let mut client = BybitDataClient::new(
+            *BYBIT_CLIENT_ID,
+            BybitDataClientConfig {
+                product_types: vec![BybitProductType::Option],
+                base_url_ws_public: Some(format!("ws://{}", listener.local_addr().unwrap())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (connected, socket) = tokio::join!(
+            client.ws_clients[0].connect(),
+            accept_option_socket(&listener)
+        );
+        connected.unwrap();
+        (client, listener, socket, events)
+    }
+
     fn build_instruments(instruments: &[InstrumentAny]) -> AHashMap<InstrumentId, InstrumentAny> {
         let mut map = AHashMap::new();
         for inst in instruments {
@@ -3525,6 +3620,405 @@ pub(crate) mod tests {
 
         assert!(completion.is_closed());
         assert!(!client.book_subscriptions.contains_key(&instrument_id));
+    }
+
+    #[rstest]
+    #[case::quotes_first("option_greeks")]
+    #[case::greeks_first("quotes")]
+    #[case::mark_prices_last("mark_prices")]
+    #[case::index_prices_last("index_prices")]
+    #[tokio::test]
+    async fn test_option_ticker_registration_and_retirement(#[case] surviving: &str) {
+        let (mut client, listener, mut socket, _events) = connect_option_data_client().await;
+        let mut output = Box::pin(client.ws_clients[0].stream());
+        let ws_client = client.ws_clients[0].clone();
+        let (subscriptions, subscription_guard) = option_subscription_state(&ws_client);
+        let instrument_id = InstrumentId::from("BTC-26MAR27-45000-C-USDT-OPTION.BYBIT");
+        let topic = "tickers.BTC-26MAR27-45000-C-USDT";
+
+        let quote = SubscribeQuotes::new(
+            instrument_id,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let release_quote = UnsubscribeQuotes::new(
+            instrument_id,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let greeks = SubscribeOptionGreeks::new(
+            instrument_id,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let release_greeks = UnsubscribeOptionGreeks::new(
+            instrument_id,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        // Holding the async guard makes task-based admission unable to keep pace with retirement
+        let guard = subscription_guard.lock().await;
+        client.subscribe_quotes(quote.clone()).unwrap();
+        assert_eq!(subscriptions.get_reference_count(topic), 1);
+        let initial = receive_option_request(&mut socket, "subscribe", topic).await;
+        client.unsubscribe_quotes(&release_quote).unwrap();
+        assert_eq!(subscriptions.get_reference_count(topic), 0);
+        assert_eq!(subscriptions.pending_unsubscribe_topics(), [topic]);
+        client.subscribe_quotes(quote).unwrap();
+        assert_eq!(subscriptions.get_reference_count(topic), 1);
+        assert_eq!(subscriptions.pending_subscribe_topics(), [topic]);
+        drop(guard);
+
+        send_option_frame(&mut socket, option_response(&[topic], &[])).await;
+        let retire = receive_option_request(&mut socket, "unsubscribe", topic).await;
+        send_option_frame(&mut socket, option_response(&[topic], &[])).await;
+        let replacement = receive_option_request(&mut socket, "subscribe", topic).await;
+        assert_ne!(retire, replacement);
+        assert_ne!(initial, replacement);
+        send_option_frame(&mut socket, option_response(&[topic], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+
+        client.subscribe_option_greeks(greeks).unwrap();
+        assert_eq!(subscriptions.get_reference_count(topic), 1);
+        assert_eq!(
+            client.ticker_subs.get_cloned(&instrument_id),
+            Some(AHashSet::from_iter(["quotes", "option_greeks"]))
+        );
+
+        match surviving {
+            "mark_prices" => client
+                .subscribe_mark_prices(SubscribeMarkPrices::new(
+                    instrument_id,
+                    Some(*BYBIT_CLIENT_ID),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .unwrap(),
+            "index_prices" => client
+                .subscribe_index_prices(SubscribeIndexPrices::new(
+                    instrument_id,
+                    Some(*BYBIT_CLIENT_ID),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .unwrap(),
+            _ => {}
+        }
+
+        if surviving != "quotes" {
+            client.unsubscribe_quotes(&release_quote).unwrap();
+        }
+
+        if surviving != "option_greeks" {
+            client.unsubscribe_option_greeks(&release_greeks).unwrap();
+        }
+
+        assert_eq!(subscriptions.get_reference_count(topic), 1);
+        assert_eq!(subscriptions.all_topics(), [topic]);
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert_eq!(
+            client.ticker_subs.get_cloned(&instrument_id),
+            Some(AHashSet::from_iter([surviving]))
+        );
+        assert_eq!(
+            client.option_greeks_subs.contains(&instrument_id),
+            surviving == "option_greeks"
+        );
+
+        socket.close(None).await.unwrap();
+        let mut socket = accept_option_socket(&listener).await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), output.next())
+                .await
+                .unwrap(),
+            Some(BybitWsMessage::Reconnected)
+        ));
+        let replay = receive_option_request(&mut socket, "subscribe", topic).await;
+        assert_ne!(replacement, replay);
+        send_option_frame(&mut socket, option_response(&[topic], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(subscriptions.get_reference_count(topic), 1);
+        assert_eq!(ws_client.subscription_count(), 1);
+
+        match surviving {
+            "option_greeks" => client.unsubscribe_option_greeks(&release_greeks).unwrap(),
+            "quotes" => client.unsubscribe_quotes(&release_quote).unwrap(),
+            "mark_prices" => client
+                .unsubscribe_mark_prices(&UnsubscribeMarkPrices::new(
+                    instrument_id,
+                    Some(*BYBIT_CLIENT_ID),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .unwrap(),
+            "index_prices" => client
+                .unsubscribe_index_prices(&UnsubscribeIndexPrices::new(
+                    instrument_id,
+                    Some(*BYBIT_CLIENT_ID),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .unwrap(),
+            other => panic!("Unexpected ticker consumer {other}"),
+        }
+
+        receive_option_request(&mut socket, "unsubscribe", topic).await;
+        assert_eq!(subscriptions.get_reference_count(topic), 0);
+        assert_eq!(subscriptions.pending_unsubscribe_topics(), [topic]);
+        assert_eq!(client.ticker_subs.get_cloned(&instrument_id), None);
+        assert!(!client.option_greeks_subs.contains(&instrument_id));
+
+        socket.close(None).await.unwrap();
+        let mut socket = accept_option_socket(&listener).await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), output.next())
+                .await
+                .unwrap(),
+            Some(BybitWsMessage::Reconnected)
+        ));
+        assert_eq!(subscriptions.get_reference_count(topic), 0);
+        assert!(subscriptions.all_topics().is_empty());
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+
+        let control = InstrumentId::from("ETH-26MAR27-1400-C-USDT-OPTION.BYBIT");
+        ws_client.subscribe_ticker(control).await.unwrap();
+        receive_option_request(&mut socket, "subscribe", "tickers.ETH-26MAR27-1400-C-USDT").await;
+        client.ws_clients[0].close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_option_ticker_registration_after_capacity_frees() {
+        let (mut client, _listener, mut socket, mut events) = connect_option_data_client().await;
+        let mut output = Box::pin(client.ws_clients[0].stream());
+        let ws_client = client.ws_clients[0].clone();
+        let (subscriptions, _) = option_subscription_state(&ws_client);
+        let instrument = option_instrument();
+        let instrument_id = instrument.id();
+        let topic = "tickers.ETH-26JUN26-16000-P";
+        let existing = InstrumentId::from("FIXTURE-1-OPTION.BYBIT");
+        let retired = "tickers.FIXTURE-0";
+        let pending = "tickers.FIXTURE-2";
+
+        for i in 0..BYBIT_OPTION_SUBSCRIPTION_LIMIT {
+            let occupied = format!("tickers.FIXTURE-{i}");
+            subscriptions.add_reference(&occupied);
+            subscriptions.mark_subscribe(&occupied);
+
+            if occupied != pending {
+                subscriptions.confirm_subscribe(&occupied);
+            }
+        }
+
+        let batch = SubscribeQuotes::new(
+            [existing, instrument_id],
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let refused = client.subscribe_quotes(batch.clone()).unwrap_err();
+        let acceptance = refused.downcast_ref::<SubscriptionError>().unwrap();
+        assert_eq!(acceptance.instrument_ids_accepted, [existing]);
+        let expected_error = format!(
+            "Client error: Option WebSocket subscription limit is {BYBIT_OPTION_SUBSCRIPTION_LIMIT} arguments per connection, requested {}",
+            BYBIT_OPTION_SUBSCRIPTION_LIMIT + 1,
+        );
+        assert_eq!(acceptance.source.to_string(), expected_error);
+        assert_eq!(subscriptions.get_reference_count("tickers.FIXTURE-1"), 2);
+        assert_eq!(subscriptions.get_reference_count(topic), 0);
+        assert_eq!(client.ticker_subs.get_cloned(&instrument_id), None);
+
+        ws_client
+            .unsubscribe(vec![retired.to_string()])
+            .await
+            .unwrap();
+        receive_option_request(&mut socket, "unsubscribe", retired).await;
+        let subscribe = batch.with_instrument_ids(instrument_id);
+        let before_ack = client.subscribe_quotes(subscribe.clone()).unwrap_err();
+        assert_eq!(before_ack.to_string(), expected_error);
+        assert_eq!(subscriptions.pending_unsubscribe_topics(), [retired]);
+        assert_eq!(subscriptions.get_reference_count(topic), 0);
+        assert_eq!(client.ticker_subs.get_cloned(&instrument_id), None);
+
+        send_option_frame(&mut socket, option_response(&[retired], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert_eq!(subscriptions.pending_subscribe_topics(), [pending]);
+        assert_eq!(
+            ws_client.subscription_count(),
+            BYBIT_OPTION_SUBSCRIPTION_LIMIT - 2
+        );
+
+        client.subscribe_quotes(subscribe).unwrap();
+        receive_option_request(&mut socket, "subscribe", topic).await;
+        send_option_frame(&mut socket, option_response(&[topic], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(subscriptions.get_reference_count(topic), 1);
+        assert_eq!(
+            ws_client.subscription_count(),
+            BYBIT_OPTION_SUBSCRIPTION_LIMIT - 1
+        );
+
+        let mut ticker: Value =
+            serde_json::from_str(&load_test_json("ws_ticker_option.json")).unwrap();
+        ticker["topic"] = json!(topic);
+        ticker["data"]["symbol"] = json!(instrument.raw_symbol().as_str());
+        ticker["data"]["bidPrice"] = json!("9");
+        ticker["data"]["bidSize"] = json!("2");
+        ticker["data"]["askSize"] = json!("5");
+        send_option_frame(&mut socket, ticker).await;
+        let message = tokio::time::timeout(Duration::from_secs(5), output.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let ts_init = UnixNanos::new(1_700_000_000_000_000_000);
+        handle_ws_message(
+            &message,
+            &client.data_sender,
+            &build_instruments(&[instrument]),
+            Some(BybitProductType::Option),
+            &client.trade_subs,
+            &client.ticker_subs,
+            &client.quote_subs,
+            &client.book_subscriptions,
+            &client.book_sync,
+            &ws_client,
+            &client.option_greeks_subs,
+            &client.liquidation_subs,
+            ws_client.bar_types_cache(),
+            true,
+            &client.last_quotes,
+            &mut AHashMap::new(),
+            Duration::ZERO,
+            &client.command_tasks.spawner().unwrap(),
+            &AtomicTime::new(false, ts_init),
+        );
+
+        let DataEvent::Data(Data::Quote(quote)) = events.try_recv().unwrap() else {
+            panic!("Expected option quote after capacity became available");
+        };
+
+        assert_eq!(
+            quote,
+            QuoteTick::new(
+                instrument_id,
+                Price::from("9.0"),
+                Price::from("10.0"),
+                Quantity::from("2"),
+                Quantity::from("5"),
+                UnixNanos::new(1_672_917_511_074_000_000),
+                ts_init,
+            )
+        );
+        events.try_recv().unwrap_err();
+
+        client
+            .unsubscribe_quotes(&UnsubscribeQuotes::new(
+                existing,
+                Some(*BYBIT_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(subscriptions.get_reference_count("tickers.FIXTURE-1"), 1);
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert_eq!(
+            ws_client.subscription_count(),
+            BYBIT_OPTION_SUBSCRIPTION_LIMIT - 1
+        );
+        client.ws_clients[0].close().await.unwrap();
+    }
+
+    #[rstest]
+    #[case::receiver_closed(false)]
+    #[case::shutdown(true)]
+    #[tokio::test]
+    async fn test_option_ticker_retirement_without_handler(#[case] stopped: bool) {
+        let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+
+        let mut client = BybitDataClient::new(
+            *BYBIT_CLIENT_ID,
+            BybitDataClientConfig {
+                product_types: vec![BybitProductType::Option],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let instrument_id = InstrumentId::from("ETH-26JUN26-16000-P-OPTION.BYBIT");
+        let topic = "tickers.ETH-26JUN26-16000-P";
+        let (mut commands, _, subscriptions) = book_command_channel(&client.ws_clients[0]).await;
+
+        client.subscribe_quotes_member(instrument_id).unwrap();
+
+        let HandlerCommand::SendOptionSubscriptions { topics } = commands.try_recv().unwrap()
+        else {
+            panic!("Expected the ticker subscription wake");
+        };
+
+        assert_eq!(topics, [topic]);
+        subscriptions.confirm_subscribe(topic);
+
+        if stopped {
+            client.stop().unwrap();
+        } else {
+            commands.close();
+        }
+
+        client.unsubscribe_quotes_member(instrument_id).unwrap();
+        let error = client.subscribe_quotes_member(instrument_id).unwrap_err();
+
+        let expected = if stopped {
+            "Bybit data command task admission is closed"
+        } else {
+            "WebSocket send error: Failed to send subscribe command: channel closed"
+        };
+
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(subscriptions.get_reference_count(topic), 0);
+        assert!(subscriptions.all_topics().is_empty());
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert_eq!(client.ticker_subs.get_cloned(&instrument_id), None);
+        commands.try_recv().unwrap_err();
     }
 
     #[tokio::test]
@@ -4935,6 +5429,200 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_option_trade_registration_after_capacity_frees() {
+        let (mut client, _listener, mut socket, _events) = connect_option_data_client().await;
+        let mut output = Box::pin(client.ws_clients[0].stream());
+        let ws_client = client.ws_clients[0].clone();
+        let (subscriptions, _) = option_subscription_state(&ws_client);
+        let first = InstrumentId::from("BTC-26MAR27-45000-C-OPTION.BYBIT");
+        let second = InstrumentId::from("BTC-26MAR27-46000-C-OPTION.BYBIT");
+        let third = InstrumentId::from("BTC-26MAR27-47000-C-OPTION.BYBIT");
+        let refused = InstrumentId::from("ETH-26MAR27-1600-C-OPTION.BYBIT");
+        let trade_topic = "publicTrade.BTC";
+        let refused_topic = "publicTrade.ETH";
+        let retired = "tickers.TRADE-FIXTURE-0";
+
+        for index in 0..BYBIT_OPTION_SUBSCRIPTION_LIMIT - 1 {
+            let topic = format!("tickers.TRADE-FIXTURE-{index}");
+            subscriptions.add_reference(&topic);
+            subscriptions.mark_subscribe(&topic);
+            subscriptions.confirm_subscribe(&topic);
+        }
+
+        let batch = SubscribeTrades::new(
+            [second, refused, third],
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        client
+            .subscribe_trades(batch.with_instrument_ids(first))
+            .unwrap();
+        receive_option_request(&mut socket, "subscribe", trade_topic).await;
+        send_option_frame(&mut socket, option_response(&[trade_topic], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+
+        let error = client.subscribe_trades(batch.clone()).unwrap_err();
+        let acceptance = error.downcast_ref::<SubscriptionError>().unwrap();
+        assert_eq!(acceptance.instrument_ids_accepted, [second, third]);
+        let expected_error = format!(
+            "Client error: Option WebSocket subscription limit is {BYBIT_OPTION_SUBSCRIPTION_LIMIT} arguments per connection, requested {}",
+            BYBIT_OPTION_SUBSCRIPTION_LIMIT + 1,
+        );
+        assert_eq!(acceptance.source.to_string(), expected_error);
+        assert_eq!(subscriptions.get_reference_count(trade_topic), 3);
+        assert_eq!(subscriptions.get_reference_count(refused_topic), 0);
+        assert_eq!(
+            *client.trade_subs.load().as_ref(),
+            AHashSet::from([first, second, third])
+        );
+        assert_eq!(
+            *ws_client.trade_subs().load().as_ref(),
+            AHashSet::from([first, second, third])
+        );
+        assert!(
+            !subscriptions
+                .all_topics()
+                .iter()
+                .any(|topic| topic == refused_topic)
+        );
+
+        ws_client
+            .unsubscribe(vec![retired.to_string()])
+            .await
+            .unwrap();
+        receive_option_request(&mut socket, "unsubscribe", retired).await;
+        let subscribe = batch.with_instrument_ids(refused);
+        let error = client.subscribe_trades(subscribe.clone()).unwrap_err();
+        let acceptance = error.downcast_ref::<SubscriptionError>().unwrap();
+        assert!(acceptance.instrument_ids_accepted.is_empty());
+        assert_eq!(acceptance.source.to_string(), expected_error);
+        assert_eq!(subscriptions.pending_unsubscribe_topics(), [retired]);
+        assert_eq!(subscriptions.get_reference_count(refused_topic), 0);
+        assert!(!client.trade_subs.contains(&refused));
+        assert!(!ws_client.trade_subs().contains(&refused));
+
+        send_option_frame(&mut socket, option_response(&[retired], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert_eq!(
+            ws_client.subscription_count(),
+            BYBIT_OPTION_SUBSCRIPTION_LIMIT - 1
+        );
+
+        client.subscribe_trades(subscribe).unwrap();
+        receive_option_request(&mut socket, "subscribe", refused_topic).await;
+        send_option_frame(&mut socket, option_response(&[refused_topic], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(subscriptions.get_reference_count(trade_topic), 3);
+        assert_eq!(subscriptions.get_reference_count(refused_topic), 1);
+        assert_eq!(
+            ws_client.subscription_count(),
+            BYBIT_OPTION_SUBSCRIPTION_LIMIT
+        );
+        assert!(client.trade_subs.contains(&refused));
+        assert!(ws_client.trade_subs().contains(&refused));
+        client.ws_clients[0].close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_option_trade_registration_and_retirement_are_synchronous() {
+        let (mut client, listener, mut socket, _events) = connect_option_data_client().await;
+        let mut output = Box::pin(client.ws_clients[0].stream());
+        let ws_client = client.ws_clients[0].clone();
+        let (subscriptions, subscription_guard) = option_subscription_state(&ws_client);
+        let first = InstrumentId::from("BTC-26MAR27-45000-C-OPTION.BYBIT");
+        let second = InstrumentId::from("BTC-26MAR27-46000-C-OPTION.BYBIT");
+        let unregistered = InstrumentId::from("BTC-26MAR27-47000-C-OPTION.BYBIT");
+        let topic = "publicTrade.BTC";
+
+        let subscribe = SubscribeTrades::new(
+            [first, second],
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let release = UnsubscribeTrades::new(
+            [first, unregistered],
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let guard = subscription_guard.lock().await;
+        client.subscribe_trades(subscribe.clone()).unwrap();
+        client
+            .subscribe_trades(subscribe.with_instrument_ids(second))
+            .unwrap();
+        assert_eq!(subscriptions.get_reference_count(topic), 2);
+
+        client.unsubscribe_trades(&release).unwrap();
+        assert_eq!(subscriptions.get_reference_count(topic), 1);
+        assert_eq!(subscriptions.pending_subscribe_topics(), [topic]);
+        assert_eq!(*client.trade_subs.load().as_ref(), AHashSet::from([second]));
+        assert_eq!(
+            *ws_client.trade_subs().load().as_ref(),
+            AHashSet::from([second])
+        );
+
+        client
+            .unsubscribe_trades(&release.with_instrument_ids(second))
+            .unwrap();
+        assert_eq!(subscriptions.get_reference_count(topic), 0);
+        assert_eq!(subscriptions.pending_unsubscribe_topics(), [topic]);
+        assert!(client.trade_subs.is_empty());
+        assert!(ws_client.trade_subs().is_empty());
+        drop(guard);
+
+        receive_option_request(&mut socket, "subscribe", topic).await;
+        send_option_frame(&mut socket, option_response(&[topic], &[])).await;
+        receive_option_request(&mut socket, "unsubscribe", topic).await;
+        send_option_frame(&mut socket, option_response(&[topic], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert!(subscriptions.all_topics().is_empty());
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert_eq!(subscriptions.get_reference_count(topic), 0);
+
+        socket.close(None).await.unwrap();
+        let mut socket = accept_option_socket(&listener).await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), output.next())
+                .await
+                .unwrap(),
+            Some(BybitWsMessage::Reconnected)
+        ));
+
+        let control_topic = "tickers.BTC-26MAR27-45000-C";
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                first,
+                Some(*BYBIT_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .unwrap();
+        receive_option_request(&mut socket, "subscribe", control_topic).await;
+        send_option_frame(&mut socket, option_response(&[control_topic], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(subscriptions.all_topics(), [control_topic]);
+        client.ws_clients[0].close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_reset_clears_trade_subscriptions() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         set_data_event_sender(tx);
@@ -4946,6 +5634,322 @@ pub(crate) mod tests {
         client.reset().unwrap();
 
         assert!(!client.trade_subs.contains(&instrument_id));
+    }
+
+    fn trade_and_bar_subscriptions() -> (SubscribeTrades, SubscribeBars) {
+        let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-5-MINUTE-LAST-EXTERNAL");
+
+        let trade = SubscribeTrades::new(
+            bar_type.instrument_id(),
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let bars = SubscribeBars::new(
+            bar_type,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        (trade, bars)
+    }
+
+    #[rstest]
+    #[case::reset(true)]
+    #[case::closed_sender(false)]
+    #[tokio::test]
+    async fn test_trade_and_bar_subscription_refusal_leaves_no_state(#[case] reset: bool) {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+        let mut client =
+            BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
+        let ws_client = client.ws_clients[0].clone();
+        let (mut commands, _, subscriptions) = book_command_channel(&ws_client).await;
+        let (trade, bars) = trade_and_bar_subscriptions();
+
+        if reset {
+            client.reset().unwrap();
+        } else {
+            commands.close();
+        }
+
+        let trades = client.subscribe_trades(trade);
+        let bars = client.subscribe_bars(bars);
+
+        let expected = if reset {
+            "Bybit data command task admission is closed"
+        } else {
+            "WebSocket send error: Failed to send subscribe command: channel closed"
+        };
+
+        for result in [trades, bars] {
+            let refusal = result.unwrap_err().downcast::<SubscriptionError>().unwrap();
+            assert_eq!(refusal.source.to_string(), expected);
+            assert_eq!(refusal.instrument_ids_accepted, []);
+            assert_eq!(refusal.bar_types_accepted, []);
+        }
+
+        assert!(client.trade_subs.is_empty());
+        assert!(ws_client.trade_subs().is_empty());
+        assert!(ws_client.bar_types_cache().is_empty());
+        assert_eq!(subscriptions.get_reference_count("publicTrade.BTCUSDT"), 0);
+        assert_eq!(subscriptions.get_reference_count("kline.5.BTCUSDT"), 0);
+        assert!(subscriptions.all_topics().is_empty());
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert!(commands.is_empty());
+        assert!(client.command_tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_trade_filter_at_handler_wake() {
+        use std::task::{Context, Wake, Waker};
+
+        struct TradeWake {
+            instrument_id: InstrumentId,
+            trade_subs: Arc<AtomicSet<InstrumentId>>,
+            snapshots: std::sync::mpsc::Sender<bool>,
+        }
+
+        impl Wake for TradeWake {
+            fn wake(self: Arc<Self>) {
+                self.snapshots
+                    .send(self.trade_subs.contains(&self.instrument_id))
+                    .unwrap();
+            }
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+        let client =
+            BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
+        let (mut commands, _, _) = book_command_channel(&client.ws_clients[0]).await;
+        let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let waker = Waker::from(Arc::new(TradeWake {
+            instrument_id,
+            trade_subs: Arc::clone(&client.trade_subs),
+            snapshots: tx,
+        }));
+
+        let mut cx = Context::from_waker(&waker);
+
+        for (subscribe, op) in [(true, "subscribe"), (false, "unsubscribe")] {
+            assert!(commands.poll_recv(&mut cx).is_pending());
+            client
+                .update_trade_subscription(instrument_id, subscribe)
+                .unwrap();
+            assert_eq!(rx.try_recv().unwrap(), subscribe);
+            assert_subscription_commands(&mut commands, op, ["publicTrade.BTCUSDT"]);
+        }
+
+        assert!(commands.is_empty());
+    }
+
+    #[rstest]
+    #[case::active(false)]
+    #[case::shutdown(true)]
+    #[tokio::test]
+    async fn test_trade_and_bar_release_before_confirmation(#[case] shutdown: bool) {
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+        let mut client =
+            BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
+        let ws_client = client.ws_clients[0].clone();
+        let (mut commands, _, subscriptions) = book_command_channel(&ws_client).await;
+        let (_, guard) = option_subscription_state(&ws_client);
+        let _guard = guard.lock().await;
+        let (trades, bars) = trade_and_bar_subscriptions();
+        let instrument_id = trades.instrument_ids[0];
+        let bar_type = bars.bar_types[0];
+
+        let release_trades = UnsubscribeTrades::new(
+            instrument_id,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let release_bars = UnsubscribeBars::new(
+            bar_type,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let topics = ["publicTrade.BTCUSDT", "kline.5.BTCUSDT"];
+        let tasks = client.command_tasks.spawner().unwrap();
+        let instruments = build_instruments(&[linear_instrument()]);
+        let trade = serde_json::from_str(&load_test_json("ws_public_trade.json")).unwrap();
+        let mut kline: BybitWsKlineMsg =
+            serde_json::from_str(&load_test_json("ws_kline.json")).unwrap();
+        kline.data[0].confirm = true;
+        let frames = [BybitWsMessage::Trade(trade), BybitWsMessage::Kline(kline)];
+        let dispatch = |client: &BybitDataClient| {
+            for message in &frames {
+                handle_ws_message(
+                    message,
+                    &client.data_sender,
+                    &instruments,
+                    ws_client.product_type(),
+                    &client.trade_subs,
+                    &client.ticker_subs,
+                    &client.quote_subs,
+                    &client.book_subscriptions,
+                    &client.book_sync,
+                    &ws_client,
+                    &client.option_greeks_subs,
+                    &client.liquidation_subs,
+                    ws_client.bar_types_cache(),
+                    true,
+                    &client.last_quotes,
+                    &mut AHashMap::new(),
+                    Duration::ZERO,
+                    &tasks,
+                    client.clock,
+                );
+            }
+        };
+
+        client.subscribe_trades(trades.clone()).unwrap();
+        client.subscribe_bars(bars.clone()).unwrap();
+
+        if shutdown {
+            client.stop().unwrap();
+        }
+
+        client.unsubscribe_trades(&release_trades).unwrap();
+        client.unsubscribe_bars(&release_bars).unwrap();
+
+        assert_subscription_commands(&mut commands, "subscribe", topics);
+
+        if !shutdown {
+            assert_subscription_commands(&mut commands, "unsubscribe", topics);
+        }
+
+        assert!(commands.is_empty());
+        assert!(client.command_tasks.is_empty());
+        assert!(client.trade_subs.is_empty());
+        assert!(ws_client.trade_subs().is_empty());
+        assert!(ws_client.bar_types_cache().is_empty());
+
+        for topic in topics {
+            assert_eq!(subscriptions.get_reference_count(topic), 0);
+            subscriptions.confirm_subscribe(topic);
+            subscriptions.mark_failure(topic);
+        }
+
+        let mut pending = subscriptions.pending_unsubscribe_topics();
+        pending.sort_unstable();
+
+        if shutdown {
+            assert!(pending.is_empty());
+        } else {
+            assert_eq!(pending, [topics[1], topics[0]]);
+        }
+
+        assert!(subscriptions.reset_after_reconnect().is_empty());
+        dispatch(&client);
+        assert!(events.is_empty());
+
+        if !shutdown {
+            client.subscribe_trades(trades.clone()).unwrap();
+            client.subscribe_bars(bars.clone()).unwrap();
+            client.subscribe_trades(trades).unwrap();
+            client.subscribe_bars(bars).unwrap();
+            client.unsubscribe_trades(&release_trades).unwrap();
+            client.unsubscribe_bars(&release_bars).unwrap();
+
+            for topic in topics {
+                subscriptions.confirm_unsubscribe(topic);
+                assert_eq!(subscriptions.get_reference_count(topic), 1);
+            }
+
+            assert_subscription_commands(&mut commands, "subscribe", topics);
+            assert!(commands.is_empty());
+            dispatch(&client);
+
+            let DataEvent::Data(Data::Trade(tick)) = events.try_recv().unwrap() else {
+                panic!("Expected a trade after resubscribe");
+            };
+
+            let DataEvent::Data(Data::Bar(bar)) = events.try_recv().unwrap() else {
+                panic!("Expected a bar after resubscribe");
+            };
+
+            assert_eq!(tick.instrument_id, instrument_id);
+            assert_eq!(bar.bar_type, bar_type);
+            assert!(events.is_empty());
+        }
+    }
+
+    fn assert_subscription_commands<const N: usize>(
+        commands: &mut tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
+        op: &str,
+        topics: [&str; N],
+    ) {
+        for topic in topics {
+            let command = commands.try_recv().unwrap();
+            let payloads = match command {
+                HandlerCommand::Subscribe { topics } if op == "subscribe" => topics,
+                HandlerCommand::Unsubscribe { topics } if op == "unsubscribe" => topics,
+                _ => panic!("Expected {op} for {topic}"),
+            };
+
+            assert_eq!(payloads.len(), 1);
+            let request: Value = serde_json::from_str(&payloads[0]).unwrap();
+            assert_eq!(request, json!({"op": op, "args": [topic], "req_id": topic}));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_trade_command_accepts_only_members_with_an_open_sender() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+
+        let config = BybitDataClientConfig {
+            product_types: vec![BybitProductType::Linear, BybitProductType::Spot],
+            ..Default::default()
+        };
+
+        let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, config).unwrap();
+        let (mut commands, _, _) = book_command_channel(&client.ws_clients[0]).await;
+        let first = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+        let refused = InstrumentId::from("BTCUSDT-SPOT.BYBIT");
+        let last = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+        let (trades, _) = trade_and_bar_subscriptions();
+        let command = trades.with_instrument_ids([first, refused, last]);
+
+        let error = client.subscribe_trades(command).unwrap_err();
+        let partial = error.downcast_ref::<SubscriptionError>().unwrap();
+
+        assert_eq!(partial.instrument_ids_accepted, [first, last]);
+        assert_eq!(partial.bar_types_accepted, []);
+        assert_eq!(
+            *client.trade_subs.load().as_ref(),
+            AHashSet::from([first, last])
+        );
+        assert_subscription_commands(
+            &mut commands,
+            "subscribe",
+            ["publicTrade.ETHUSDT", "publicTrade.BTCUSDT"],
+        );
+        assert!(commands.is_empty());
+        assert!(client.ws_clients[1].trade_subs().is_empty());
     }
 
     #[rstest]
@@ -5204,13 +6208,36 @@ pub(crate) mod tests {
     }
 
     #[rstest]
+    #[case::price(
+        "BTCUSDT-LINEAR.BYBIT-1-MINUTE-INDEX-EXTERNAL",
+        "Invalid bar type: Bybit bars only support LAST price type, received INDEX"
+    )]
+    #[case::interval(
+        "BTCUSDT-LINEAR.BYBIT-2-MINUTE-LAST-EXTERNAL",
+        "Bybit only supports minute intervals 1, 3, 5, 15, 30 (use HOUR for >= 60)"
+    )]
+    #[case::source(
+        "BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-INTERNAL",
+        "Invalid bar type: Bybit bars only support EXTERNAL aggregation source, received INTERNAL"
+    )]
+    #[case::option(
+        "BTC-27MAR26-70000-P-OPTION.BYBIT-1-MINUTE-LAST-EXTERNAL",
+        "Bybit does not support kline/bar data for options"
+    )]
+    #[case::unconfigured(
+        "BTCUSD-INVERSE.BYBIT-1-MINUTE-LAST-EXTERNAL",
+        "No Bybit WebSocket client configured for Inverse"
+    )]
     #[tokio::test]
-    async fn test_index_bar_subscription_rejects_before_dispatch() {
+    async fn test_live_bar_subscription_rejects_before_dispatch(
+        #[case] bar_type: &str,
+        #[case] reason: &str,
+    ) {
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         set_data_event_sender(sender);
         let mut client =
             BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
-        let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-INDEX-EXTERNAL");
+        let bar_type = BarType::from(bar_type);
 
         let subscribe = SubscribeBars::new(
             bar_type,
@@ -5232,19 +6259,16 @@ pub(crate) mod tests {
             None,
         );
 
-        let reason = "Invalid bar type: Bybit bars only support LAST price type, received INDEX";
+        let subscribe_result = client.subscribe_bars(subscribe);
+        let unsubscribe_result = client.unsubscribe_bars(&unsubscribe);
+        for result in [subscribe_result, unsubscribe_result] {
+            let error = result.unwrap_err().downcast::<SubscriptionError>().unwrap();
+            assert_eq!(error.source.to_string(), reason);
+            assert_eq!(error.bar_types_accepted, []);
+            assert_eq!(error.instrument_ids_accepted, []);
+        }
 
-        assert_eq!(
-            client.subscribe_bars(subscribe).unwrap_err().to_string(),
-            reason
-        );
-        assert_eq!(
-            client
-                .unsubscribe_bars(&unsubscribe)
-                .unwrap_err()
-                .to_string(),
-            reason
-        );
+        assert!(client.command_tasks.is_empty());
     }
 
     #[rstest]
@@ -5687,6 +6711,8 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
+
+        let (_commands, _, _) = book_command_channel(&client.ws_clients[0]).await;
 
         let instrument = option_instrument();
         let instrument_id = instrument.id();

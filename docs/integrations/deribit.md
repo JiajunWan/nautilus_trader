@@ -156,14 +156,20 @@ Examples:
 InstrumentId.from_str("BTC_USDC.DERIBIT")
 ```
 
+Deribit disallows `reduce_only` on both spot routes. See the
+[rules for all spot instruments](https://docs.deribit.com/articles/spot-trading-venues#what-applies-to-every-spot-instrument).
+To close a spot position, pass `reduce_only=False` to `close_position()` or `close_all_positions()`.
+For market exits in a strategy that trades only spot, set `market_exit_reduce_only=False`.
+See [Time in force](#time-in-force) for the restrictions on spot market orders.
+
 When present, Deribit's `is_cbe_routed` and `is_csr` flags are copied into instrument `info`.
 A spot pair is treated as routed to Coinbase Exchange if either key exists.
 The adapter rejects these features locally for routed pairs:
 
 - Order types other than `MARKET`, `LIMIT`, and `STOP_LIMIT`.
-- Time in force other than `GTC`, `IOC`, and `FOK`.
+- Time in force other than `GTC`, `IOC`, and `FOK`, or `FOK` on `MARKET` orders.
 - Stop-limit triggers other than `LAST_PRICE` or `DEFAULT`.
-- Reduce-only and contingent orders, including brackets.
+- Contingent orders, including brackets.
 - Public trade and bar history requests and subscriptions.
 
 Post-only remains supported with `reject_post_only=true`. Order book data remains supported.
@@ -669,6 +675,8 @@ For the following cases, the adapter queues `OrderDenied` and returns `Ok(())` w
 
 - `UNSUPPORTED_ORDER_TYPE` for an unsupported order type.
 - `UNSUPPORTED_QUOTE_QUANTITY` for a quote quantity in unsupported units.
+- `UNSUPPORTED_REDUCE_ONLY` for a reduce-only spot order.
+- `UNSUPPORTED_TIME_IN_FORCE: FOK` for a spot market-style order with `FOK`.
 - `VALIDATION_FAILED: Deribit does not support display_qty` for an explicit display quantity.
 
 For other validation or event-queue failures, the adapter returns an error without sending the order.
@@ -680,9 +688,8 @@ all venue requests for that list. If the first failure matches one of the cases 
 queues `OrderDenied` for each remaining member and returns `Ok(())` once all denials are queued.
 The offending member receives the specific reason and the other members receive `ORDER_LIST_DENIED`.
 
-Below are the order types, execution instructions, and time-in-force options supported on Deribit.
-Option combos accept only `LIMIT` orders. Routed spot pairs have the additional restrictions listed
-under [Spot](#spot).
+Plain options accept only `MARKET` and `LIMIT` orders. Option combos accept only `LIMIT` orders. See
+[Spot](#spot) for additional restrictions on routed pairs.
 
 ### Order types
 
@@ -703,7 +710,7 @@ under [Spot](#spot).
 | Instruction      | Supported | Notes                                                                                   |
 | ---------------- | --------- | --------------------------------------------------------------------------------------- |
 | `post_only`      | ✓         | Order will be rejected if it would take liquidity. Uses `reject_post_only=true`.        |
-| `reduce_only`    | ✓         | Order can only reduce an existing position.                                             |
+| `reduce_only`    | ✓         | Derivatives only. The order can only reduce an existing position.                       |
 | `quote_quantity` | ✓         | USD-quoted inverse perpetuals, inverse dated futures, and inverse futures spreads only. |
 | `display_qty`    | -         | *Not currently implemented*. The adapter denies iceberg and other display instructions. |
 
@@ -716,9 +723,14 @@ under [Spot](#spot).
 | `IOC`         | ✓         | Immediate or cancel (`immediate_or_cancel`).            |
 | `FOK`         | ✓         | Fill or kill (`fill_or_kill`).                          |
 
-Deribit applies time in force to limit-style orders. The adapter omits `time_in_force`
-for `MARKET`, `STOP_MARKET`, and `MARKET_IF_TOUCHED` orders because Deribit rejects that
-parameter on market-style order types.
+The adapter sends `time_in_force` on limit-style orders and omits it for `MARKET`, `STOP_MARKET`,
+and `MARKET_IF_TOUCHED`. It denies `FOK` on spot orders of those market-style types because
+omitting the field would lose the fill-or-kill guarantee. Both spot routes support `FOK` on
+`LIMIT` orders.
+
+For spot `MARKET` orders, Deribit accepts an omitted `time_in_force` on both routes. It also
+accepts `good_til_cancelled` on its own matching engine and `immediate_or_cancel` on the Coinbase
+route. See the [Deribit JSON-RPC spot order rules](https://docs.deribit.com/articles/spot-trading-venues#json-rpc).
 
 :::note
 **GTD on Deribit**: Unlike other exchanges where GTD accepts an arbitrary expiry time,
@@ -1203,10 +1215,23 @@ be active or an in-scope non-flat position. Bulk order reads also fail when the 
 an in-scope order from an open orders endpoint or an in-scope history order that may be active.
 
 For in-scope orders and fills inside the request window, direct bulk reads fail when a closed order
-or fill has no cached instrument or the adapter cannot parse a closed history order. Bounded mass
-status keeps the other reports and marks history incomplete in those cases. Unbounded mass status
-logs missing historical instruments and fails on closed history parse errors.
-See [Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety).
+or fill has no cached instrument or the adapter cannot parse a closed history order. Unbounded
+mass status logs missing historical instruments and fails on closed history parse errors.
+
+Bounded mass status uses and declares the same cutoff for closed orders and fills. It includes
+active orders regardless of age.
+
+- It keeps available reports and marks history incomplete if an in-window closed history order cannot be
+  parsed, an in-window closed order or fill lacks a cached instrument, or a fill lacks an order
+  report. It also marks history incomplete if the cutoff is at least 30 minutes old when report
+  collection ends because of Deribit's [recent closed-order retention](https://docs.deribit.com/articles/accessing-historical-trades-orders).
+- A fill parse error, including a commission conversion error, fails the request.
+- If a successful position snapshot omits an instrument in the order or fill reports, the adapter
+  emits an explicit flat report when the cache has an open position or the adapter skipped an
+  in-window historical row it could not parse or map. This rule excludes spot pairs and expired
+  options.
+
+See [Bounded history safety](../concepts/execution/reconciliation_startup.md#bounded-history-safety).
 
 The execution client waits up to 10 seconds after emitting the initial account snapshot for the
 account to appear in the engine cache. Connect fails if the account is still missing.

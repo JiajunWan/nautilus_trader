@@ -72,7 +72,7 @@ use crate::{
     },
     config::CoinbaseExecutionClientConfig,
     http::{
-        client::{CoinbaseHttpClient, order_configuration_kind},
+        client::{CoinbaseHttpClient, order_configuration_kind, supports_quote_quantity},
         error::Error as CoinbaseHttpError,
         parse::{is_supported_futures_asset, parse_ws_cfm_account_state},
     },
@@ -1555,8 +1555,30 @@ fn validate_order(
     }
 
     let time_in_force = order.time_in_force();
-    order_configuration_kind(order_type, time_in_force)
+    let kind = order_configuration_kind(order_type, time_in_force)
         .ok_or(OrderDeniedReason::UnsupportedTimeInForce(time_in_force))?;
+
+    if order.is_quote_quantity() && !supports_quote_quantity(order_type, order.order_side()) {
+        return Err(OrderDeniedReason::unsupported_quote_quantity());
+    }
+
+    if order.is_post_only() && !kind.supports_post_only() {
+        return Err(OrderDeniedReason::unsupported_post_only());
+    }
+
+    if order.display_qty().is_some() {
+        return Err(OrderDeniedReason::ValidationFailed {
+            detail: "Coinbase does not support display quantities".to_string(),
+        });
+    }
+
+    if let Some(trigger_type) = order.trigger_type()
+        && !matches!(trigger_type, TriggerType::Default | TriggerType::LastPrice)
+    {
+        return Err(OrderDeniedReason::ValidationFailed {
+            detail: format!("Coinbase does not support trigger type {trigger_type}"),
+        });
+    }
 
     Ok(())
 }

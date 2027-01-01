@@ -5,6 +5,8 @@ Released on TBD (UTC).
 ### Enhancements
 
 - Added `DataActor` streaming data subscriptions and unsubscriptions without a native core
+- Added support for `Strategy` order, position, query, portfolio, and market exit calls without a native core
+- Added `StrategyConfig.cancel_algo_orders_on_start` to request cancellation of algorithm orders on start
 - Added support for Binance Global Spot order book snapshots up to 7,500 levels per side
 
 ### Breaking Changes
@@ -12,7 +14,8 @@ Released on TBD (UTC).
 - Replaced `Position::inverse_entry_notional_closed` with `entry_value_closed`, which excludes the multiplier
 - Renamed `Position::inverse_gross_pnl_closed` to `gross_pnl_closed`
 - Changed position `realized_return` to divide total closing PnL by the entry value of the closed quantity
-- Changed Arrow columns for order and fill records; migrate catalogs before consolidating or filtering on new columns
+- Changed order, fill, and mass-status Arrow columns; migrate catalogs before consolidating or filtering on new columns
+- Changed Python `StrategyConfig` argument order after `market_exit_reduce_only`; pass later arguments by keyword
 
 ### Security
 
@@ -21,9 +24,11 @@ Released on TBD (UTC).
 - Fixed tiered tick schemes to return prices at the requested precision, or `None` if it cannot represent the tick
 - Fixed wrong position `realized_return` signs for negative entry prices and for entries added between exits
 - Fixed emulated orders failing to release as `LIMIT` orders after their quantity falls below `display_qty`
+- Fixed orders dropping a trigger received while a cancel is pending, thanks for reporting @oxarbitrage
 - Fixed `next_bid_prices` and `next_ask_prices` stopping at the first tick the price precision cannot represent
 - Fixed Arrow encoding dropping `causation_id` for most order events and `OrderSnapshot`
 - Fixed Arrow encoding dropping `OrderCanceled.reason`, `FillReport.avg_px`, and `FillReport.is_settlement`
+- Fixed Arrow encoding dropping `ExecutionMassStatus` settlements, option deliveries, lookback start, and completeness
 - Fixed SBE rejecting order book deltas over 10,000 entries and depths over 10,000 levels per side
 - Fixed Parquet catalog migration rejecting records written before an optional column was added
 - Fixed Binance Spot sending `icebergQty` when `display_qty` is not below the order quantity
@@ -265,7 +270,7 @@ Released on 26th December 2026 (UTC).
 - Fixed queued simulated orders missing same-tick fills after an earlier order is canceled mid-match
 - Fixed simulated order amendments keeping queue positions from the old price (#5929), thanks @ngarid
 - Fixed basis-point trailing stops on the wrong side of the market at negative prices (#6015), thanks @ngarid
-- Fixed premature order closure and false overfills when fills arrive before amendment acknowledgements
+- Fixed orders closing early when fills arrive before amendment acknowledgements, thanks for reporting @oxarbitrage
 - Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing
 - Fixed Aperiodic history requests retrying when the rate limit outlasts the request deadline
 - Fixed Binance Futures algo order rejections dropping the venue reason

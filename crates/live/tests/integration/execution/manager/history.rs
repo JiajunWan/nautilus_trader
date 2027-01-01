@@ -1458,6 +1458,60 @@ async fn test_incomplete_bounded_reports_project_fills_order_only(#[case] has_fi
     assert!(matches!(portfolio_events[0], OrderEventAny::Accepted(_)));
 }
 
+#[rstest]
+#[case::complete(true)]
+#[case::incomplete(false)]
+#[tokio::test]
+async fn test_undeclared_report_window_applies_fills_to_position(#[case] reports_complete: bool) {
+    let mut ctx = TestContext::new();
+    let instrument = test_instrument();
+    let instrument_id = instrument.id();
+    let trade_id = TradeId::from("T-UNDECLARED-FILL");
+    let fill_ts = UnixNanos::from(3_000_001_000_000);
+
+    ctx.add_instrument(instrument);
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(StrategyId::from("EXTERNAL"), OmsType::Netting);
+
+    let (order_report, fill_report) = create_bounded_fill_lifecycle(
+        instrument_id,
+        VenueOrderId::from("V-UNDECLARED-FILL"),
+        trade_id,
+        OrderSide::Buy,
+        "1.000",
+        "3000.00",
+        false,
+        fill_ts,
+    );
+
+    let mut mass_status = ExecutionMassStatus::new(
+        test_client_id(),
+        test_account_id(),
+        test_venue(),
+        fill_ts,
+        Some(UUID4::new()),
+    );
+
+    mass_status.set_report_window(None, reports_complete);
+    mass_status.add_order_reports(vec![order_report]);
+    mass_status.add_fill_reports(vec![fill_report]);
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+
+    let cache = ctx.cache.borrow();
+    let positions = cache.positions(None, None, None, None, None);
+    assert!(result.unresolved_positions.is_empty());
+    assert_eq!(positions.len(), 1);
+    assert!(positions[0].is_long());
+    assert_eq!(positions[0].quantity, Quantity::from("1.000"));
+    assert_eq!(positions[0].trade_ids.len(), 1);
+    assert!(positions[0].trade_ids.contains(&trade_id));
+    assert_eq!(positions[0].commissions(), vec![Money::from("0.20 USDT")]);
+}
+
 #[tokio::test]
 async fn test_bounded_active_partial_order_preserves_order_and_reconciles_flat() {
     let mut ctx = TestContext::new();
@@ -5679,6 +5733,97 @@ async fn test_replace_current_lifecycle_preserves_working_orders(
     assert_eq!(positions[0].trade_ids.len(), 2);
     assert!(positions[0].trade_ids.contains(&TradeId::from("T-005")));
     assert!(!positions[0].trade_ids.contains(&TradeId::from("T-004")));
+}
+
+#[rstest]
+#[case::replay_matches([0, 1, 2, 3], false)]
+#[case::replay_misses_venue_price([3, 2, 1, 0], true)]
+#[tokio::test]
+async fn test_startup_aligns_flip_with_tied_fills_for_any_order_report_order(
+    #[case] order_order: [usize; 4],
+    #[case] expect_synthetic: bool,
+) {
+    let mut ctx = TestContext::new();
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(StrategyId::external(), OmsType::Netting);
+    let instrument_id = test_instrument_id();
+    ctx.add_instrument(test_instrument());
+
+    let reports = [
+        ("V-001", OrderSide::Buy, "10.000", "3000.00", 1_000),
+        ("V-002", OrderSide::Sell, "15.000", "3150.00", 2_000),
+        ("V-003", OrderSide::Sell, "5.000", "3300.00", 2_000),
+        ("V-004", OrderSide::Sell, "5.000", "3300.00", 3_000),
+    ]
+    .map(|(id, side, qty, px, ts)| {
+        let venue_order_id = VenueOrderId::from(id);
+        let quantity = Quantity::from(qty);
+        let order = create_order_report_for_side(
+            None,
+            venue_order_id,
+            instrument_id,
+            side,
+            OrderStatus::Filled,
+            quantity,
+            quantity,
+        );
+
+        let fill = FillReport::new(
+            test_account_id(),
+            instrument_id,
+            venue_order_id,
+            TradeId::from(id),
+            side,
+            quantity,
+            Price::from(px),
+            Money::from("0.00 USDT"),
+            LiquiditySide::Taker,
+            None,
+            None,
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+            None,
+        );
+
+        (order, fill)
+    });
+
+    let mut mass_status = create_mass_status(
+        order_order.map(|index| reports[index].0.clone()).to_vec(),
+        reports.iter().map(|(_, fill)| fill.clone()).collect(),
+    );
+    mass_status.add_position_reports(vec![PositionStatusReport::new(
+        test_account_id(),
+        instrument_id,
+        PositionSide::Short,
+        Quantity::from("15.000"),
+        UnixNanos::from(4_000),
+        UnixNanos::from(4_000),
+        None,
+        None,
+        Some(dec!(3250)),
+    )]);
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+
+    let has_synthetic = result.events.iter().any(|event| {
+        matches!(event, OrderEventAny::Filled(fill) if fill.trade_id.as_str().starts_with("S-"))
+    });
+    let cache = ctx.cache.borrow();
+    let positions = cache.positions_open(None, Some(&instrument_id), None, None, None);
+
+    assert!(
+        result.unresolved_positions.is_empty(),
+        "{:?}",
+        result.unresolved_positions
+    );
+    assert_eq!(has_synthetic, expect_synthetic);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].signed_decimal_qty(), dec!(-15));
+    assert_eq!(positions[0].avg_px_open, dec!(3250));
 }
 
 #[rstest]
