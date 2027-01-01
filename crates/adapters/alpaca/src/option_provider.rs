@@ -33,7 +33,7 @@ use ustr::Ustr;
 
 use crate::{
     common::ALPACA,
-    http::{AlpacaHttpClient, PageTokens},
+    http::{AlpacaHttpClient, DATA_CLIENT_STOPPED, PageTokens},
     provider::instrument_id,
 };
 
@@ -626,6 +626,9 @@ pub(crate) async fn collect_option_chain(
             error.get_or_insert(e);
             BTreeMap::new()
         });
+    if http.is_cancelled() {
+        error.get_or_insert_with(|| anyhow::anyhow!(DATA_CLIENT_STOPPED));
+    }
     instruments.reserve(contracts.len());
     for (contract, kind) in contracts {
         match contract.instrument(kind, &closes, ts_init) {
@@ -735,8 +738,9 @@ async fn collect_listings(
             page_query.push(("page_token", token));
         }
         let page: OptionContractsPage = http
-            .get(CONTRACTS_PATH, &page_query)
+            .get_page(CONTRACTS_PATH, &page_query)
             .await
+            .context(DATA_CLIENT_STOPPED)?
             .with_context(|| format!("Loading Alpaca option contracts for {underlying}"))?;
         for contract in page.option_contracts {
             ensure!(

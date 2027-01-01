@@ -1630,9 +1630,12 @@ async fn limited_quotes_cross_sessions_with_only_the_remaining_count(#[case] lat
     assert!(requests.try_recv().is_err());
 }
 
+#[rstest]
 #[tokio::test]
-async fn limited_quotes_keep_the_completed_session_when_the_next_feed_fails() {
-    let (client, mut requests, mut events) = dual_feed_fixture().await;
+async fn limited_quotes_keep_the_completed_session_when_the_next_feed_fails(
+    #[values(false, true)] stop: bool,
+) {
+    let (mut client, mut requests, mut events) = dual_feed_fixture().await;
     let id = UUID4::new();
     let start = "2026-12-29T01:59:00Z".parse().unwrap();
     let end = "2026-12-29T02:01:00Z".parse().unwrap();
@@ -1656,12 +1659,20 @@ async fn limited_quotes_keep_the_completed_session_when_the_next_feed_fails() {
         .unwrap();
     let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
     assert_eq!(history_query(&uri)["feed"], "sip");
-    reply
-        .send((StatusCode::TOO_MANY_REQUESTS, Json(Value::Null)))
-        .unwrap();
+    if stop {
+        client.stop().unwrap();
+    } else {
+        reply
+            .send((StatusCode::TOO_MANY_REQUESTS, Json(Value::Null)))
+            .unwrap();
+    }
 
     let failure = history_failure(&mut events, id).await;
-    assert!(failure.reason.contains("429"));
+    assert!(
+        failure
+            .reason
+            .contains(if stop { "stopped" } else { "429" })
+    );
     let Some(DataResponse::Quotes(response)) = failure.response else {
         panic!("expected partial quotes");
     };
@@ -2102,6 +2113,74 @@ async fn historical_stock_bars_select_feeds_before_counting_the_limit(
     assert!(requests.try_recv().is_err());
 }
 
+#[rstest]
+#[case::stop("stop")]
+#[case::reset("reset")]
+#[case::dispose("dispose")]
+#[case::disconnect("disconnect")]
+#[tokio::test]
+async fn shutdown_keeps_completed_pages_across_symbols(#[case] shutdown: &str) {
+    let (mut cfg, mut requests, mut events) = fixture().await;
+    cfg.base_url_http.clone_from(&cfg.base_url_http_trading);
+    let mut client = AlpacaDataClient::new("ALPACA".into(), &cfg).unwrap();
+    let ids = [
+        InstrumentId::from("SPY.ALPACA"),
+        InstrumentId::from("AAPL.ALPACA"),
+    ];
+    let id = UUID4::new();
+    client
+        .request_trades(RequestTrades::new(
+            ids,
+            None,
+            None,
+            None,
+            None,
+            id,
+            0.into(),
+            None,
+        ))
+        .unwrap();
+
+    for (uri, reply) in pending_history_requests(&mut requests, 2).await {
+        let time = if uri.path().contains("SPY") {
+            "2026-11-25T15:00:02Z"
+        } else {
+            "2026-11-25T15:00:01Z"
+        };
+        let page =
+            json!({"trades":[{"i":1,"x":"P","p":690.10,"s":2,"t":time}],"next_page_token":"next"});
+        reply.send((StatusCode::OK, Json(page))).unwrap();
+    }
+
+    // Both second requests prove the first pages have been consumed
+    let held = pending_history_requests(&mut requests, 2).await;
+    for (uri, _) in &held {
+        assert_eq!(history_query(uri)["page_token"], "next");
+    }
+    match shutdown {
+        "stop" => client.stop(),
+        "reset" => client.reset(),
+        "dispose" => client.dispose(),
+        "disconnect" => client.disconnect().await,
+        _ => unreachable!(),
+    }
+    .unwrap();
+
+    let failure = history_failure(&mut events, id).await;
+    assert_eq!(failure.reason, "Alpaca data client stopped");
+    let Some(DataResponse::Trades(response)) = failure.response else {
+        panic!("expected both completed pages");
+    };
+    assert_eq!(response.correlation_id, id);
+    assert_eq!(response.instrument_ids, ids);
+    assert_eq!(response.data.len(), 2);
+    assert_eq!(response.data[0].instrument_id, ids[1]);
+    assert_eq!(response.data[1].instrument_id, ids[0]);
+    drop(held);
+    client.disconnect().await.unwrap();
+    assert!(events.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn historical_trades_keep_prior_pages_and_other_symbols_on_rate_limit() {
     let (mut cfg, mut requests, mut events) = fixture().await;
@@ -2174,9 +2253,12 @@ async fn historical_trades_keep_prior_pages_and_other_symbols_on_rate_limit() {
     assert!(events.try_recv().is_err());
 }
 
+#[rstest]
 #[tokio::test]
-async fn historical_bars_keep_valid_rows_and_the_first_error_in_feed_order() {
-    let (client, mut requests, mut events) = dual_feed_fixture().await;
+async fn historical_bars_keep_valid_rows_and_the_first_error_in_feed_order(
+    #[values(false, true)] stop: bool,
+) {
+    let (mut client, mut requests, mut events) = dual_feed_fixture().await;
     let bar_type = BarType::from("SPY.ALPACA-1-MINUTE-LAST-EXTERNAL");
     let request_id = UUID4::new();
 
@@ -2211,8 +2293,16 @@ async fn historical_bars_keep_valid_rows_and_the_first_error_in_feed_order() {
         {"t":"2026-12-15T15:00:00Z","o":1,"h":1,"l":1,"c":1,"v":2},
         {"t":"2026-12-15T15:01:00Z","o":2,"h":2,"l":2,"c":2},
         {"t":"2026-12-15T15:02:00Z","o":3,"h":3,"l":3,"c":3,"v":4}
-    ]});
+    ],"next_page_token":stop.then_some("next")});
     sip.unwrap().send((StatusCode::OK, Json(page))).unwrap();
+    let _held = if stop {
+        let (uri, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(history_query(&uri)["page_token"], "next");
+        client.stop().unwrap();
+        Some(reply)
+    } else {
+        None
+    };
 
     let failure = history_failure(&mut events, request_id).await;
     let Some(DataResponse::Bars(response)) = failure.response else {

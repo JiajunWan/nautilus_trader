@@ -157,6 +157,115 @@ async fn incomplete_chain_retains_verified_contracts_and_first_error(
     }
 }
 
+#[rstest]
+#[tokio::test]
+async fn shutdown_returns_only_verified_contracts_without_publication(
+    #[values(false, true)] waiting_for_calendar: bool,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = AlpacaDataClientConfig::builder()
+        .api_key("fixture-key".into())
+        .api_secret("fixture-secret".into())
+        .base_url_http_trading(format!("http://{}", listener.local_addr().unwrap()))
+        .build();
+    let (tx, mut requests) = mpsc::unbounded_channel();
+    let app = Router::new().fallback(get(move |uri: axum::http::Uri| {
+        let tx = tx.clone();
+        async move {
+            if uri.path() == "/v2/options/contracts/SPXW261127C07350000" {
+                return Json(dated_contract("SPXW", "2026-11-27"));
+            }
+            if uri.path() == "/v2/calendar" && uri.query().unwrap().contains("end=2026-11-27") {
+                return Json(json!([{"date":"2026-11-27","close":"13:00"}]));
+            }
+            tx.send(uri.clone()).unwrap();
+            if uri.path() == "/v2/calendar" || uri.query().unwrap().contains("page_token") {
+                return std::future::pending().await;
+            }
+            Json(json!({
+                "option_contracts": [
+                    contract("SPXW"), contract("SPXO"), dated_contract("SPXW", "2026-11-27")
+                ],
+                "next_page_token": (!waiting_for_calendar).then_some("next")
+            }))
+        }
+    }));
+    tokio::spawn(axum::serve(listener, app).into_future());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut client = AlpacaDataClient::new("ALPACA".into(), &config).unwrap();
+    let wait = Duration::from_secs(5);
+    let cached = InstrumentId::from("SPXW261127C07350000.ALPACA");
+    client
+        .request_instrument(RequestInstrument::new(
+            cached,
+            Some(Timestamp::UNIX_EPOCH),
+            None,
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        timeout(wait, events.recv()).await.unwrap(),
+        Some(DataEvent::Response(DataResponse::Instrument(_)))
+    ));
+
+    let id = UUID4::new();
+    let params = serde_json::from_value(json!({"option_underlying":"SPX"})).unwrap();
+    client
+        .request_instruments(RequestInstruments::new(
+            None,
+            None,
+            None,
+            Some(*ALPACA),
+            id,
+            0.into(),
+            Some(params),
+        ))
+        .unwrap();
+    for path in [
+        "/v2/options/contracts",
+        if waiting_for_calendar {
+            "/v2/calendar"
+        } else {
+            "/v2/options/contracts"
+        },
+    ] {
+        assert_eq!(
+            timeout(wait, requests.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .path(),
+            path
+        );
+    }
+    timeout(wait, client.disconnect()).await.unwrap().unwrap();
+    let DataEvent::RequestFailed(failure) = events.try_recv().unwrap() else {
+        panic!("expected a single failure without live definitions");
+    };
+    assert_eq!(failure.request_id, id);
+    assert!(
+        failure.reason.contains("Alpaca data client stopped"),
+        "{}",
+        failure.reason
+    );
+    let Some(DataResponse::Instruments(response)) = failure.response else {
+        panic!("expected the AM contract and the cached PM contract");
+    };
+    assert_eq!(response.correlation_id, id);
+    assert_eq!(response.data.len(), 2);
+    assert_eq!(response.data[1].id(), cached);
+    assert_eq!(
+        response.data[0].id(),
+        InstrumentId::from("SPXO261216C07350000.ALPACA")
+    );
+    assert!(events.try_recv().is_err());
+    assert!(requests.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn spxw_chain_and_single_contract_share_calendar_closes() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

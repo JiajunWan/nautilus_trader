@@ -987,7 +987,11 @@ where
             query.push(("page_token", token));
         }
 
-        let page: HistoricalPage<Page> = match http.get(path, &query).await {
+        // The request reports cancellation after merging, so a feed error takes priority.
+        let Some(result) = http.get_page(path, &query).await else {
+            break;
+        };
+        let page: HistoricalPage<Page> = match result {
             Ok(page) => page,
             Err(e) => {
                 first_error.get_or_insert(e);

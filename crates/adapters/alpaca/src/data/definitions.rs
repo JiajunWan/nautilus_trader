@@ -24,6 +24,7 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, ensure};
 use futures_util::{StreamExt, stream};
+use indexmap::IndexMap;
 use nautilus_common::{
     live::sender::EventSender,
     messages::{DataEvent, data::DataResponse},
@@ -39,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     common::ALPACA,
     config::AlpacaDataClientConfig,
-    http::AlpacaHttpClient,
+    http::{AlpacaHttpClient, PageRequest},
     market_stream::StockSubscriptions,
     option_provider::is_option_symbol,
     option_spread,
@@ -100,11 +101,16 @@ impl RefreshScope {
 pub(super) struct DefinitionStore {
     pub subscriptions: RefreshScope,
     // Under the publication lock, either the HTTP response or shutdown claims each ID.
-    pub pending_requests: Vec<UUID4>,
+    pub pending_requests: IndexMap<UUID4, Arc<PageRequest>>,
     current: AHashMap<InstrumentId, InstrumentAny>,
 }
 
 impl DefinitionStore {
+    pub(super) fn reset(&mut self) {
+        self.subscriptions = RefreshScope::default();
+        self.current.clear();
+    }
+
     pub(super) fn deliver_current(
         &self,
         id: InstrumentId,

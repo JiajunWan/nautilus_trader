@@ -66,7 +66,7 @@ use crate::{
         session::{Session, wait_ready},
     },
     config::AlpacaDataClientConfig,
-    http::AlpacaHttpClient,
+    http::{AlpacaHttpClient, DATA_CLIENT_STOPPED},
     market_data::{
         HistoricalOptionTrade, History, HistoryKind, HistoryRequest, INDEX_PRICE_PRECISION,
         OPTION_PRICE_PRECISION, STOCK_PRICE_PRECISION, StockBar, StockQuote, StockTrade,
@@ -285,46 +285,50 @@ impl AlpacaDataClient {
         Ok(())
     }
 
-    fn spawn_request<F>(&self, request_id: UUID4, fut: F) -> anyhow::Result<()>
+    fn spawn_request<F>(
+        &self,
+        request_id: UUID4,
+        http: &AlpacaHttpClient,
+        request: impl FnOnce(AlpacaHttpClient) -> F,
+    ) -> anyhow::Result<()>
     where
         F: Future<Output = anyhow::Result<DataResponse>> + Send + 'static,
     {
         let mut state = self.definitions.lock().unwrap();
         ensure!(
-            !state.pending_requests.contains(&request_id),
+            !state.pending_requests.contains_key(&request_id),
             "Duplicate Alpaca data request ID: {request_id}"
         );
         let tasks = self.tasks.spawner()?;
         let cancel = tasks.cancellation_token();
+        let (http, pages) = http.for_request(cancel.clone());
+        let fut = request(http);
         let book = self.definitions.clone();
         let sender = self.sender.clone();
         tasks.spawn(async move {
-            let mut result = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return,
-                result = fut => result,
-            };
+            let mut result = fut.await;
             let mut book = book.lock().unwrap();
-            let Some(index) = book
-                .pending_requests
-                .iter()
-                .position(|id| *id == request_id)
-            else {
+            if book.pending_requests.swap_remove(&request_id).is_none() {
                 return;
-            };
-            book.pending_requests.remove(index);
-            let response = match &mut result {
-                Ok(response) => Some(response),
-                Err(e) => e.downcast_mut::<PartialResponse>().map(|p| &mut p.response),
-            };
-            if let Some(response) = response
-                && let Err(e) = book.apply_response(response, &sender)
-            {
-                result = Err(e);
+            }
+            if cancel.is_cancelled() {
+                result = result.and_then(|response| {
+                    complete_rows_response(response, Some(anyhow::anyhow!(DATA_CLIENT_STOPPED)))
+                });
+            } else {
+                let response = match &mut result {
+                    Ok(response) => Some(response),
+                    Err(e) => e.downcast_mut::<PartialResponse>().map(|p| &mut p.response),
+                };
+                if let Some(response) = response
+                    && let Err(e) = book.apply_response(response, &sender)
+                {
+                    result = Err(e);
+                }
             }
             send_request_result(&sender, request_id, result);
         })?;
-        state.pending_requests.push(request_id);
+        state.pending_requests.insert(request_id, pages);
         Ok(())
     }
 
@@ -334,12 +338,19 @@ impl AlpacaDataClient {
         }
         let mut state = self.definitions.lock().unwrap();
         self.tasks.begin_shutdown();
-        for request_id in state.pending_requests.drain(..) {
-            send_request_result(
-                &self.sender,
-                request_id,
-                Err(anyhow::anyhow!("Alpaca data client stopped")),
-            );
+        // A collector with completed pages owns its cancellation response
+        state.pending_requests.retain(|id, pages| {
+            if pages.received() {
+                return true;
+            }
+            send_request_result(&self.sender, *id, Err(anyhow::anyhow!(DATA_CLIENT_STOPPED)));
+            false
+        });
+    }
+
+    fn fail_remaining_requests(&self) {
+        for (id, _) in self.definitions.lock().unwrap().pending_requests.drain(..) {
+            send_request_result(&self.sender, id, Err(anyhow::anyhow!(DATA_CLIENT_STOPPED)));
         }
     }
 
@@ -383,6 +394,7 @@ impl AlpacaDataClient {
 impl Drop for AlpacaDataClient {
     fn drop(&mut self) {
         self.begin_shutdown();
+        self.fail_remaining_requests();
     }
 }
 
@@ -407,7 +419,7 @@ impl DataClient for AlpacaDataClient {
 
     fn reset(&mut self) -> anyhow::Result<()> {
         self.stop()?;
-        *self.definitions.lock().unwrap() = DefinitionStore::default();
+        self.definitions.lock().unwrap().reset();
         self.subscriptions
             .send_replace(StockSubscriptions::default());
         self.option_subscriptions
@@ -555,9 +567,12 @@ impl DataClient for AlpacaDataClient {
         for session in self.sessions.drain(..) {
             session.disconnect().await;
         }
-        self.tasks
+        let result = self
+            .tasks
             .finish_shutdown(Duration::from_secs(2), Duration::from_secs(2))
-            .await?;
+            .await;
+        self.fail_remaining_requests();
+        result?;
         Ok(())
     }
 
@@ -657,9 +672,8 @@ impl DataClient for AlpacaDataClient {
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
         let client_id = request.client_id.unwrap_or(self.client_id);
-        let http = self.trading.clone();
         let indices = self.configured.indices.clone();
-        self.spawn_request(request.request_id, async move {
+        self.spawn_request(request.request_id, &self.trading, |http| async move {
             let clock = get_atomic_clock_realtime();
             let ts_init = clock.get_time_ns();
             let (instruments, error) = match &request.params {
@@ -721,8 +735,7 @@ impl DataClient for AlpacaDataClient {
         validate_instruments(&[id])?;
         let index = self.configured.indices.contains(&id);
         let client_id = request.client_id.unwrap_or(self.client_id);
-        let http = self.trading.clone();
-        self.spawn_request(request.request_id, async move {
+        self.spawn_request(request.request_id, &self.trading, |http| async move {
             let ts_init = get_atomic_clock_realtime().get_time_ns();
             let instrument = if index {
                 index_instrument(id, ts_init)?
@@ -761,8 +774,7 @@ impl DataClient for AlpacaDataClient {
             None,
         )?;
         let client_id = request.client_id.unwrap_or(self.client_id);
-        let http = self.market.clone();
-        self.spawn_request(request.request_id, async move {
+        self.spawn_request(request.request_id, &self.market, |http| async move {
             let requests = request.instrument_ids.iter().copied().map(|id| {
                 stock_history(
                     &http,
@@ -806,8 +818,7 @@ impl DataClient for AlpacaDataClient {
             None,
         )?;
         let client_id = request.client_id.unwrap_or(self.client_id);
-        let http = self.market.clone();
-        self.spawn_request(request.request_id, async move {
+        self.spawn_request(request.request_id, &self.market, |http| async move {
             let (trades, error) = trade_history(&http, &request.instrument_ids, &spec).await;
 
             let response = TradesResponse::new(
@@ -862,8 +873,7 @@ impl DataClient for AlpacaDataClient {
             .map(|ts| historical_bar_open(ts, bar_type))
             .transpose()?;
         let client_id = request.client_id.unwrap_or(self.client_id);
-        let http = self.market.clone();
-        self.spawn_request(request.request_id, async move {
+        self.spawn_request(request.request_id, &self.market, |http| async move {
             let option = is_option_symbol(id.symbol.as_str());
             let precision = if index {
                 INDEX_PRICE_PRECISION

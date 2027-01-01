@@ -19,7 +19,10 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -34,6 +37,7 @@ use nautilus_network::http::{
 };
 pub(crate) use rate_limit::RateLimited;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use self::rate_limit::Quotas;
@@ -43,6 +47,7 @@ use crate::{
     option_provider::{OptionCatalogEntry, load_option_catalog},
 };
 
+pub(crate) const DATA_CLIENT_STOPPED: &str = "Alpaca data client stopped";
 const CALENDAR_PATH: &str = "/v2/calendar";
 const RATE_LIMIT: &str = "x-ratelimit-limit";
 const RATE_LIMIT_RESET: &str = "x-ratelimit-reset";
@@ -168,6 +173,19 @@ pub(crate) struct AlpacaHttpClient {
     quotas: Arc<Quotas>,
     timeout: Duration,
     market_closes: Arc<tokio::sync::Mutex<BTreeMap<Date, Time>>>,
+    pages: Option<Arc<PageRequest>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PageRequest {
+    cancel: CancellationToken,
+    received: AtomicBool,
+}
+
+impl PageRequest {
+    pub(crate) fn received(&self) -> bool {
+        self.received.load(Ordering::Relaxed)
+    }
 }
 
 impl fmt::Debug for AlpacaHttpClient {
@@ -239,7 +257,37 @@ impl AlpacaHttpClient {
             quotas: Quotas::shared(base_url, trading, credentials.key()),
             timeout: Duration::from_secs(timeout_secs),
             market_closes: Arc::default(),
+            pages: None,
         })
+    }
+
+    pub(crate) fn for_request(&self, cancel: CancellationToken) -> (Self, Arc<PageRequest>) {
+        let pages = Arc::new(PageRequest {
+            cancel,
+            received: AtomicBool::new(false),
+        });
+        let http = Self {
+            pages: Some(pages.clone()),
+            ..self.clone()
+        };
+        (http, pages)
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.pages.as_ref().is_some_and(|p| p.cancel.is_cancelled())
+    }
+
+    // A completed read lets the collector finish with its rows or original error.
+    pub(crate) async fn get_page<T: DeserializeOwned, Q: Serialize>(
+        &self,
+        path: &str,
+        query: &Q,
+    ) -> Option<anyhow::Result<T>> {
+        let result = self.read(path, query).await?;
+        if let Some(pages) = &self.pages {
+            pages.received.store(true, Ordering::Relaxed);
+        }
+        Some(result)
     }
 
     pub(crate) fn credentials(&self) -> &AlpacaCredentials {
@@ -268,13 +316,15 @@ impl AlpacaHttpClient {
             .filter(|date| !closes.contains_key(date));
         if let Some(start) = missing.next() {
             let end = missing.next_back().unwrap_or(start);
-            let days: Vec<TradingDay> = self
-                .get(CALENDAR_PATH, &[("start", start), ("end", end)])
+            // On cancellation, keep the closes already verified in the cache.
+            if let Some(days) = self
+                .read::<Vec<TradingDay>, _>(CALENDAR_PATH, &[("start", start), ("end", end)])
                 .await
-                .with_context(|| {
-                    format!("Loading Alpaca trading calendar from {start} to {end}")
-                })?;
-            closes.extend(days.into_iter().map(|day| (day.date, day.close)));
+                .transpose()
+                .with_context(|| format!("Loading Alpaca trading calendar from {start} to {end}"))?
+            {
+                closes.extend(days.into_iter().map(|day| (day.date, day.close)));
+            }
         }
         Ok(dates
             .into_iter()
@@ -287,8 +337,24 @@ impl AlpacaHttpClient {
         path: &str,
         query: &Q,
     ) -> anyhow::Result<T> {
-        let response = self.request(&Method::GET, path, Some(query), None).await?;
-        self.decode(response, &Method::GET)
+        self.read(path, query).await.context(DATA_CLIENT_STOPPED)?
+    }
+
+    async fn read<T: DeserializeOwned, Q: Serialize>(
+        &self,
+        path: &str,
+        query: &Q,
+    ) -> Option<anyhow::Result<T>> {
+        let read = self.request(&Method::GET, path, Some(query), None);
+        let response = match &self.pages {
+            Some(pages) => tokio::select! {
+                biased;
+                () = pages.cancel.cancelled() => return None,
+                result = read => result,
+            },
+            None => read.await,
+        };
+        Some(response.and_then(|r| self.decode(r, &Method::GET)))
     }
 
     pub(crate) async fn post<T: DeserializeOwned, B: Serialize>(
@@ -444,6 +510,26 @@ pub(crate) mod tests {
             .api_secret("credential-canary-private-suffix".into())
             .build();
         AlpacaHttpClient::for_trading_data(&config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelled_calendar_waiter_keeps_cached_close() {
+        let cancel = CancellationToken::new();
+        let (http, _) = http_client().for_request(cancel.clone());
+        let date: Date = "2026-11-27".parse().unwrap();
+        let close: Time = "13:00".parse().unwrap();
+
+        // Another lookup holds the calendar lock while fetching a different date.
+        let mut calendar = http.market_closes.lock().await;
+        calendar.insert(date, close);
+        let lookup = http.market_closes(BTreeSet::from([date]));
+        tokio::pin!(lookup);
+        assert!(futures_util::poll!(&mut lookup).is_pending());
+        cancel.cancel();
+        assert!(futures_util::poll!(&mut lookup).is_pending());
+
+        drop(calendar);
+        assert_eq!(lookup.await.unwrap(), BTreeMap::from([(date, close)]));
     }
 
     #[tokio::test]
