@@ -1123,6 +1123,11 @@ impl OrderState {
             .collect()
     }
 
+    pub(super) fn hold_external_replacement(&mut self, report: &OrderStatusReport) {
+        self.external_replacements
+            .insert(report.venue_order_id, report.ts_last);
+    }
+
     // An external amendment has no local command to resolve. Import the working terms
     // and let the engine apply the actual executions before switching to a successor.
     pub(super) fn prepare_external_import(
@@ -1136,8 +1141,7 @@ impl OrderState {
                 .client_order_id
                 .is_some_and(|id| !self.tracked.contains_key(&id))
         {
-            self.external_replacements
-                .insert(report.venue_order_id, report.ts_last);
+            self.hold_external_replacement(report);
             report.order_status = if report.filled_qty.is_zero() {
                 OrderStatus::Accepted
             } else {
@@ -2024,6 +2028,81 @@ mod tests {
         proposal.order.replaces = Some("old".into());
         state.handle(&proposal, &emitter).unwrap();
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn startup_identifies_an_unbound_order_by_the_original_client_id() {
+        use nautilus_common::cache::Cache;
+
+        use crate::execution::reconciliation::Snapshot;
+
+        let (mut state, emitter, _events) = execution_rig();
+        let mut original = update("replaced", "replaced", "A", "client-id").order;
+        original.replaced_by = Some("B".into());
+        let mut next = update("pending_new", "pending_new", "B", "alias").order;
+        next.replaces = Some("A".into());
+        let mut snapshot = Snapshot::default();
+        snapshot.orders.insert(original.id.clone(), original);
+        snapshot.orders.insert(next.id.clone(), next);
+        let error = snapshot
+            .mass_reports(
+                &mut state,
+                &Cache::default(),
+                &emitter,
+                None,
+                0.into(),
+                true,
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("unconfirmed replacement"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn startup_keeps_confirmed_replacements_ahead_of_a_stale_proposal() {
+        use std::sync::Mutex;
+
+        use nautilus_common::cache::Cache;
+
+        use crate::execution::reconciliation::{Snapshot, StartupRead};
+
+        let (mut state, emitter, _events) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        let mut order = state.tracked.remove(&id).unwrap().order;
+        let account = emitter.account_id();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(&order, account, "A".into()))
+            .unwrap();
+        state.restore([&order].into_iter());
+        let mut cache = Cache::default();
+        cache
+            .set_external_order_claims(order.strategy_id(), &[order.instrument_id()])
+            .unwrap();
+        cache.add_order(order, None, None, false).unwrap();
+        let state = Mutex::new(state);
+        let _read = StartupRead::begin(&state, Some(StartupScope::All)).unwrap();
+        let mut state = state.lock().unwrap();
+        let mut snapshot = Snapshot::default();
+        snapshot.complete = true;
+        let mut proposal = update("pending_new", "pending_new", "B", "alias-B").order;
+        proposal.replaces = Some("A".into());
+        snapshot.orders.insert(proposal.id.clone(), proposal);
+        for (previous, next) in [("A", "B"), ("B", "C")] {
+            let mut confirmed = update("new", "new", next, &format!("alias-{next}"));
+            confirmed.order.replaces = Some(previous.into());
+            state.handle(&confirmed, &emitter).unwrap();
+        }
+        snapshot
+            .mass_reports(&mut state, &cache, &emitter, None, 0.into(), true)
+            .unwrap();
+        assert!(snapshot.complete);
+        assert_eq!(state.venue_for(id), Some("C".into()));
+        assert_eq!(snapshot.orders["B"].replaced_by.as_deref(), Some("C"));
     }
 
     #[rstest]

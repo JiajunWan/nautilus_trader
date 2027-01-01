@@ -964,23 +964,27 @@ During a replacement, Alpaca can name a successor before it starts working.
 Order queries keep the `pending_replace` original visible while the successor
 is absent, `accepted`, or `pending_new`. A confirmed successor takes over even
 if the original appears later in the response. Fills retain their execution UUID.
-If the original is already `replaced` and the successor remains unconfirmed
-after applying private updates, the snapshot is incomplete and reconnect
-retries before resuming trading. A previously confirmed UUID can return to
-`pending_new` during a session change without blocking reconnect.
+If the original is already `replaced` or absent and the successor remains
+unconfirmed after private updates, `LiveNode` stops before strategies start
+when the client tracks the order or a strategy [claims the instrument](#claiming-external-orders).
+The error identifies the successor UUID and instrument. Other unresolved
+replacements mark bounded history incomplete. Private-stream recovery retries
+before resuming trading. A previously confirmed UUID can return to
+`pending_new` during a session change without blocking recovery.
 
 At startup, the adapter combines the REST snapshot with replacement outcomes
-from the private stream before importing external orders. A confirmation makes
-the successor the only working order. A rejection leaves the original available
-for cancellation or modification. While the outcome is pending, the adapter
+from the private stream. If the stream confirms A to B and then B to C while
+REST still lists B as `pending_new`, only C remains active. A rejection leaves
+the original available for cancellation or modification. While the outcome is pending, the adapter
 imports the original terms as accepted or partially filled, with the actual
 executions. If B already replaced A and is awaiting C, the adapter
 restores A's fills under B and keeps their original execution UUIDs. A single
 or bulk status query can confirm C as the new command target even when no
 fills are missing. Until the replacement resolves, a strategy attempting
 to modify or cancel that imported order receives `OrderModifyDenied` or
-`OrderCancelDenied` without a broker request. Locally initiated replacements
-keep the [existing cancel behavior](#cancel-during-submission-or-replacement).
+`OrderCancelDenied` without a broker request. The same restriction applies to
+a cached original restored without a local modify command. Locally initiated
+replacements keep the [existing cancel behavior](#cancel-during-submission-or-replacement).
 
 Startup follows confirmed `replaces` and `replaced_by` links for standalone
 equities, single-leg options, and Bracket and OCO members. Each member
@@ -1111,8 +1115,14 @@ adapter uses the broker's positive `filled_qty` as the total shares and preserve
 fractional executions. If the final stream event covers only the last execution,
 the adapter requests the order's `FILL` activities by UUID.
 
-Until the total is known, the adapter logs the UUID and omits the order and
-its standalone executions. This includes orders canceled after a partial fill.
+During startup reconciliation, `LiveNode` requires a known share quantity for
+each active order in scope that the client tracks or a strategy claims.
+A claim covers manual orders in the same stock. If the share quantity is
+unknown, startup fails with the order UUID and instrument. Retry after the
+order closes.
+
+Otherwise, until the total is known, the adapter logs the UUID and omits the
+order and its standalone executions. This includes orders canceled after a partial fill.
 A single-order status query returns an error with that UUID. Startup still
 reports other orders and broker positions, marking a bounded history incomplete
 when executions were omitted. This recovery logic does not enable submitting

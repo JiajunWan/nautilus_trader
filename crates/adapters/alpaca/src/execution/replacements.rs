@@ -82,10 +82,14 @@ pub(super) async fn lookup(
     http: &AlpacaHttpClient,
     client: Option<ClientOrderId>,
     venue: Option<VenueOrderId>,
-    snapshot: Option<&BTreeMap<String, BrokerOrder>>,
+    snapshot: Option<(&BTreeMap<String, BrokerOrder>, bool)>,
 ) -> anyhow::Result<Option<Chain>> {
     // Group parents need a nested lookup even when their replacement appears in the flat list
-    let simple_row = |id: &str| snapshot?.get(id).filter(|row| row.is_simple());
+    let simple_row = |id: &str| {
+        let (orders, _) = snapshot?;
+        orders.get(id).filter(|row| row.is_simple())
+    };
+    let allow_pending = snapshot.is_none_or(|(_, node_startup)| node_startup);
 
     let mut current = match venue
         .and_then(|id| simple_row(id.as_str()))
@@ -126,9 +130,9 @@ pub(super) async fn lookup(
         }
         let next = match simple_row(id) {
             Some(row) => row.clone(),
-            // A targeted read can report the original. Reconnect needs a resolved
-            // chain before enabling commands on a locally tracked order.
-            None if snapshot.is_none() && current.awaiting_replacement() => {
+            // Targeted reads and node startup can keep the working original.
+            // Reconnect still requires a resolved chain before enabling commands.
+            None if allow_pending && current.awaiting_replacement() => {
                 let venue = VenueOrderId::new_checked(id)?;
                 let Some(next) = reports::find_order(http, None, Some(venue)).await? else {
                     break;

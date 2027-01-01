@@ -1499,14 +1499,22 @@ async fn configured_fee_sync_publishes_upserts_and_empty_polls_on_the_node_bus()
     );
 }
 
+#[rstest]
+#[case::unclaimed(true, false, "B")]
+#[case::claimed(true, true, "B")]
+#[case::prior_outside_window(false, true, "B")]
+#[case::two_confirmations(true, true, "C")]
 #[tokio::test]
-async fn startup_stream_confirmation_completes_queued_replacement() {
+async fn startup_stream_confirmation_completes_queued_replacement(
+    #[case] include_original: bool,
+    #[case] claimed: bool,
+    #[case] expected: &str,
+) {
     let mut original = order("A", false);
     original["status"] = json!("replaced");
     original["replaced_by"] = json!("B");
-    let mut current = order("B", false);
-    current["replaces"] = json!("A");
-    let mut queued = current.clone();
+    let mut queued = order("B", false);
+    queued["replaces"] = json!("A");
     queued["status"] = json!("pending_new");
     let (requests, mut reads) = mpsc::unbounded_channel();
     let app = Router::new()
@@ -1523,25 +1531,42 @@ async fn startup_stream_confirmation_completes_queued_replacement() {
                 let (release, wait) = oneshot::channel();
                 requests.send(release).unwrap();
                 wait.await.unwrap();
-                Json(vec![original, queued])
+                Json(if include_original {
+                    vec![original, queued]
+                } else {
+                    vec![queued]
+                })
             }),
         )
         .fallback(|| async { Json(json!([])) });
     let cache = Rc::new(RefCell::new(Cache::default()));
     let mut spy = equity_aapl();
     spy.id = "SPY.ALPACA".into();
+    if claimed {
+        cache
+            .borrow_mut()
+            .set_external_order_claims("OWNER-001".into(), &[spy.id])
+            .unwrap();
+    }
     cache.borrow_mut().add_instrument(spy.into()).unwrap();
     let (mut client, mut socket, mut events, server) =
         super::connect(app, cache, super::CancellationToken::new()).await;
     client.start().unwrap();
     let confirm = async {
         let release = reads.recv().await.unwrap();
-        super::cancels::update(&mut socket, "new", &current).await;
-        let Some(ExecutionEvent::Report(ExecutionReport::Order(report))) = events.recv().await
-        else {
-            panic!("Expected the replacement confirmation");
-        };
-        assert_eq!(report.venue_order_id, VenueOrderId::from("B"));
+        for (prior, id) in [("A", "B"), ("B", "C")] {
+            let mut next = order(id, false);
+            next["replaces"] = json!(prior);
+            super::cancels::update(&mut socket, "new", &next).await;
+            let Some(ExecutionEvent::Report(ExecutionReport::Order(report))) = events.recv().await
+            else {
+                panic!("Expected the replacement confirmation");
+            };
+            assert_eq!(report.venue_order_id, VenueOrderId::from(id));
+            if id == expected {
+                break;
+            }
+        }
         release.send(()).unwrap();
     };
     let (mass, ()) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1551,8 +1576,15 @@ async fn startup_stream_confirmation_completes_queued_replacement() {
     .unwrap();
     let mass = mass.unwrap().unwrap();
     assert_eq!(
-        mass.order_reports()[&VenueOrderId::from("B")].order_status,
+        mass.order_reports()[&VenueOrderId::from(expected)].order_status,
         OrderStatus::Accepted
+    );
+    assert_eq!(
+        mass.order_reports()
+            .values()
+            .filter(|r| !r.order_status.is_closed())
+            .count(),
+        1
     );
     assert!(mass.reports_complete());
     client.disconnect().await.unwrap();

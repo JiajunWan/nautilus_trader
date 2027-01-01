@@ -48,6 +48,7 @@ use crate::{
     common::ALPACA,
     http::{AlpacaApiError, AlpacaHttpClient, is_http_error},
     option_spread,
+    provider::instrument_id,
 };
 
 pub(super) const MAX_ORDER_LOOKUPS: usize = 8;
@@ -576,9 +577,9 @@ pub(super) async fn snapshot(
         }
     }
 
-    let active: HashSet<_> = {
+    let (active, node_startup) = {
         let state = lock_state(state)?;
-        state
+        let active: HashSet<_> = state
             .active_orders()
             .into_iter()
             .filter(|(client, _)| scope.includes(state.tracked_instrument(*client)))
@@ -595,12 +596,13 @@ pub(super) async fn snapshot(
                         .then_some((client, venue))
                 }
             })
-            .collect()
+            .collect();
+        (active, startup && state.startup.replacement_scope.is_some())
     };
-    let known = &orders;
+    let known = Some((&orders, node_startup));
     let active: Vec<_> = stream::iter(active)
         .map(|(client_id, venue_id)| async move {
-            let chain = replacements::lookup(http, Some(client_id), venue_id, Some(known)).await?;
+            let chain = replacements::lookup(http, Some(client_id), venue_id, known).await?;
             anyhow::Ok(chain.map(|chain| (client_id, chain)))
         })
         .buffer_unordered(MAX_ORDER_LOOKUPS)
@@ -626,12 +628,18 @@ pub(super) async fn snapshot(
             continue;
         }
 
-        if order.is_simple() {
+        // Resolve a tracked order's direct proposal with the final private updates
+        let proposal = node_startup
+            && order.is_replacement_proposal()
+            && matches!(chain.previous.as_slice(), [parent] if parent.awaiting_replacement()
+                || (parent.status == "replaced" && order.status != "rejected"));
+        if order.is_simple() && !proposal {
             ensure!(
                 order.status != "replaced"
                     && (!replaced || order.confirmed_predecessor().is_some()),
-                "Alpaca replacement {} is unconfirmed for {client_id}",
-                order.id
+                "Alpaca replacement {} on {} is unconfirmed for {client_id}",
+                order.id,
+                instrument_id(&order.symbol)?
             );
         }
         probed_orders.insert(client_id, order.id.clone());
@@ -721,22 +729,59 @@ fn record_progress(latest: &mut HashMap<String, FillProgress>, id: &str, progres
 }
 
 impl Snapshot {
-    // A confirmed order can return to pending_new when routed to another session
     pub(super) fn replacements_complete(&self, state: &OrderState) -> anyhow::Result<bool> {
+        self.check_working_orders(state, None)
+    }
+
+    // Check the orders which would otherwise disappear from the startup report.
+    fn check_working_orders(
+        &self,
+        state: &OrderState,
+        startup: Option<(&Cache, &HashSet<String>)>,
+    ) -> anyhow::Result<bool> {
+        let mut complete = true;
         for row in self.orders.values() {
-            if row.is_replacement_proposal()
+            // A confirmed order can return to pending_new when routed to another session
+            let (id, reason) = if row.is_replacement_proposal()
                 && row.status != "rejected"
                 && !state.is_current_venue(row.venue_id()?)
-                && row.replaces.as_ref().is_some_and(|id| {
-                    self.orders
-                        .get(id)
-                        .is_none_or(|parent| parent.status == "replaced")
-                })
+                && let Some(id) = &row.replaces
             {
+                // A working original must actually survive order selection.
+                if let Some(parent) = self.orders.get(id)
+                    && parent.status != "replaced"
+                    && (startup.is_none_or(|(_, hidden)| !hidden.contains(id))
+                        || parse_order_status(&parent.status)?.is_closed())
+                {
+                    continue;
+                }
+                complete = false;
+                (id, "unconfirmed replacement")
+            } else if startup.is_some() && row.unknown_notional_quantity() {
+                (&row.id, "unknown share quantity")
+            } else {
+                continue;
+            };
+            let Some((cache, _)) = startup else {
                 return Ok(false);
-            }
+            };
+            // A submitted order may only be identifiable by the original client ID.
+            let original = self.orders.get(id).unwrap_or(row);
+            let instrument = instrument_id(&row.symbol)?;
+            let venue = VenueOrderId::new_checked(id)?;
+            let tracked = state
+                .broker_order_client_id(original)?
+                .and_then(|id| state.working_order(id, venue))
+                .is_some();
+            ensure!(
+                (!tracked && cache.external_order_claim(&instrument).is_none())
+                    || parse_order_status(&row.status)?.is_closed(),
+                "Cannot restore Alpaca order {} on {instrument} ({}): {reason}",
+                row.id,
+                row.status
+            );
         }
-        Ok(true)
+        Ok(complete)
     }
 
     /// Projects newer executions onto the report while retaining the broker's order terms.
@@ -1007,6 +1052,7 @@ impl Snapshot {
             self.resolve_groups(&mut state, emitter)?;
             let pending = std::mem::take(state.startup.pending.get_or_insert_default());
             self.merge_stream_fills(pending, &state)?;
+            self.merge_tracked_replacements(&state)?;
         }
         self.complete &= replacements::complete_history(http, read.state, &mut self.orders).await?;
         let mut state = lock_state(read.state)?;
@@ -1203,6 +1249,27 @@ impl Snapshot {
         Ok(())
     }
 
+    // The stream can confirm A -> B -> C while REST still lists B as a proposal.
+    fn link_successor(original: &mut BrokerOrder, next: &str) -> anyhow::Result<()> {
+        if original.replaced_by.is_none() && !parse_order_status(&original.status)?.is_closed() {
+            original.replaced_by = Some(next.to_owned());
+            original.status = "replaced".into();
+        }
+        Ok(())
+    }
+
+    fn merge_tracked_replacements(&mut self, state: &OrderState) -> anyhow::Result<()> {
+        for (previous, update) in &state.startup_updates {
+            if state.startup.collects_replacements(update.instrument_id)
+                && let Some(row) = self.orders.get_mut(previous.as_str())
+                && let Some(next) = update.venue_order_id
+            {
+                Self::link_successor(row, next.as_str())?;
+            }
+        }
+        Ok(())
+    }
+
     // Resolve amendments before selecting the working UUID and grouping its executions
     fn resolve_external_replacements(&mut self, startup: &mut StartupFills) -> anyhow::Result<()> {
         for row in self
@@ -1219,17 +1286,27 @@ impl Snapshot {
         }
 
         for (id, successor) in startup.replacements.drain(..) {
-            let Some(original) = self.orders.get_mut(&id).filter(|row| {
-                row.awaiting_replacement()
-                    || successor.as_ref().is_some_and(|next| row.links_to(next))
-            }) else {
-                continue;
-            };
-
             if let Some(next) = successor {
-                original.replaced_by.get_or_insert_with(|| next.id.clone());
+                if let Some(original) = self.orders.get_mut(&id) {
+                    if original.replaced_by.is_some() && !original.links_to(&next) {
+                        continue;
+                    }
+                    Self::link_successor(original, &next.id)?;
+                    if original.replaced_by.is_none() {
+                        continue;
+                    }
+                } else if !self.orders.get(&next.id).is_some_and(|row| {
+                    row.is_replacement_proposal() && row.replaces.as_ref() == Some(&id)
+                }) {
+                    // The original can predate the window, but the proposal must be in scope.
+                    continue;
+                }
                 merge_order(&mut self.orders, next)?;
-            } else {
+            } else if let Some(original) = self
+                .orders
+                .get_mut(&id)
+                .filter(|row| row.awaiting_replacement())
+            {
                 original.replaced_by = None;
                 original.status = if original.filled_qty.is_zero() {
                     "new"
@@ -1260,12 +1337,13 @@ impl Snapshot {
         let mut omitted_notional_fills = false;
 
         if is_node_startup {
+            self.merge_tracked_replacements(state)?;
             self.resolve_external_replacements(&mut state.startup)?;
         }
-        self.complete &= self.replacements_complete(state)?;
-
         let hidden =
             replacements::hidden_orders(self.orders.values(), |id| state.is_current_venue(id))?;
+        self.complete &=
+            self.check_working_orders(state, is_node_startup.then_some((cache, &hidden)))?;
         for order in self.orders.values() {
             if order.unknown_notional_quantity() && !order.filled_qty.is_zero() {
                 omitted_notional_fills = true;
@@ -1292,12 +1370,15 @@ impl Snapshot {
             }
 
             if let Some(mut report) = self.order_report(order, state, account_id, ts_init)? {
-                if is_node_startup
-                    && report
-                        .client_order_id
-                        .is_some_and(|id| !cache.order_exists(&id))
-                {
-                    state.prepare_external_import(order, &mut report);
+                if is_node_startup && let Some(id) = report.client_order_id {
+                    if !cache.order_exists(&id) {
+                        state.prepare_external_import(order, &mut report);
+                    } else if report.order_status == OrderStatus::PendingUpdate
+                        && state.pending_replacement(id).is_none()
+                    {
+                        // A restored order can have an amendment without a local command
+                        state.hold_external_replacement(&report);
+                    }
                 }
                 Self::ensure_working_order_instrument(cache, &report, is_node_startup)?;
                 known.include_cached(cache, &report)?;

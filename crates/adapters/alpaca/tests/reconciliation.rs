@@ -45,8 +45,8 @@ use nautilus_common::{
     messages::{
         ExecutionEvent, ExecutionReport,
         execution::{
-            GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
-            GeneratePositionStatusReports, QueryOrder,
+            CancelOrder, GenerateFillReports, GenerateOrderStatusReport,
+            GenerateOrderStatusReports, GeneratePositionStatusReports, QueryOrder,
         },
     },
 };
@@ -1472,6 +1472,93 @@ async fn startup_selects_the_working_order_during_replacement(
     server.abort();
 }
 
+#[rstest]
+#[case::claimed("replaced", "pending_new", false)]
+#[case::claimed_accepted("replaced", "accepted", false)]
+#[case::hidden_original("new", "pending_new", false)]
+#[case::tracked("replaced", "pending_new", true)]
+#[case::tracked_accepted("replaced", "accepted", true)]
+#[case::working_original("pending_replace", "pending_new", true)]
+#[case::accepted_proposal("pending_replace", "accepted", true)]
+#[case::missing_proposal("pending_replace", "missing", true)]
+#[tokio::test]
+async fn startup_checks_managed_replacements(
+    #[case] prior_status: &str,
+    #[case] status: &str,
+    #[case] cached: bool,
+) {
+    let mut original = order_row("original");
+    original["status"] = json!(prior_status);
+    original["replaced_by"] = json!("candidate");
+    let mut rows = vec![original];
+    if status != "missing" {
+        let mut next = order_row("candidate");
+        next["replaces"] = json!("original");
+        next["status"] = json!(status);
+        rows.push(next);
+    }
+    let app = Router::new()
+        .route("/v2/orders", get(async move || Json(rows)))
+        .route("/v2/orders/candidate", get(async || StatusCode::NOT_FOUND))
+        .fallback(|| async { Json(json!([])) });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut client, cache) =
+        execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let spy = InstrumentId::from("SPY.ALPACA");
+    let (tx, mut events) = mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    client.start().unwrap();
+
+    if cached {
+        let mut equity = equity_aapl();
+        equity.id = spy;
+        cache.borrow_mut().add_instrument(equity.into()).unwrap();
+        bind_order(&client, &cache, spy, "original".into(), "original".into());
+    } else {
+        cache
+            .borrow_mut()
+            .set_external_order_claims("OWNER-001".into(), &[spy])
+            .unwrap();
+    }
+    let result = client.generate_startup_mass_status(None, &[spy]).await;
+    if prior_status == "pending_replace" {
+        let mass = result.unwrap().unwrap();
+        assert_eq!(mass.order_reports().len(), 1);
+        assert_eq!(
+            mass.order_reports()[&VenueOrderId::from("original")].order_status,
+            OrderStatus::PendingUpdate
+        );
+        let order = cache.borrow().order_owned(&"original".into()).unwrap();
+        client
+            .cancel_order(CancelOrder::new(
+                order.trader_id(),
+                Some(client.client_id()),
+                order.strategy_id(),
+                spy,
+                order.client_order_id(),
+                order.venue_order_id(),
+                UUID4::new(),
+                0.into(),
+                None,
+                None,
+            ))
+            .unwrap();
+        assert!(matches!(events.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::CancelDenied(event)) if event.reason.contains("awaiting replacement")
+        ));
+    } else {
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("unconfirmed replacement")
+                && message.contains("candidate")
+                && message.contains("SPY.ALPACA"),
+            "{message}"
+        );
+    }
+    server.abort();
+}
+
 fn bind_order(
     client: &AlpacaExecutionClient,
     cache: &RefCell<Cache>,
@@ -2254,6 +2341,69 @@ async fn notional_query_recovers_executions_by_uuid_before_emitting_the_order(
     );
     assert_eq!(reads.load(Ordering::Relaxed), 2);
     assert!(events.try_recv().is_err());
+    server.abort();
+}
+
+#[rstest]
+#[case::accepted("accepted", "0", true)]
+#[case::partial("partially_filled", "0.05", true)]
+#[case::canceled("canceled", "0.05", false)]
+#[tokio::test]
+async fn startup_requires_share_quantity_for_claimed_active_orders(
+    #[case] status: &str,
+    #[case] filled: &str,
+    #[case] active: bool,
+) {
+    let row = notional_row(
+        "manual",
+        status,
+        filled,
+        &jiff::Timestamp::now().to_string(),
+    );
+    let app = Router::new()
+        .route(
+            "/v2/orders",
+            get(async move |Query(q): Query<HashMap<String, String>>| {
+                Json(if q["status"] == "open" {
+                    vec![]
+                } else {
+                    vec![row.clone()]
+                })
+            }),
+        )
+        .fallback(|| async { Json(json!([])) });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut client, cache) =
+        execution_client(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let spy = InstrumentId::from("SPY.ALPACA");
+    let (tx, _events) = mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    client.start().unwrap();
+    client
+        .generate_startup_mass_status(Some(5), &[])
+        .await
+        .unwrap();
+    cache
+        .borrow_mut()
+        .set_external_order_claims("OWNER-001".into(), &[spy])
+        .unwrap();
+    client
+        .generate_startup_mass_status(Some(5), &["QQQ.ALPACA".into()])
+        .await
+        .unwrap();
+    let result = client.generate_startup_mass_status(Some(5), &[spy]).await;
+    if active {
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("unknown share quantity")
+                && message.contains("manual")
+                && message.contains("SPY.ALPACA"),
+            "{message}"
+        );
+    } else {
+        assert!(!result.unwrap().unwrap().reports_complete());
+    }
     server.abort();
 }
 
