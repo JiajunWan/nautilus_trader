@@ -144,6 +144,19 @@ impl StockSubscriptions {
     fn is_empty(&self) -> bool {
         self.sets().into_iter().all(BTreeSet::is_empty)
     }
+
+    fn is_subset(&self, other: &Self) -> bool {
+        self.sets()
+            .into_iter()
+            .zip(other.sets())
+            .all(|(set, other)| set.is_subset(other))
+    }
+
+    fn extend(&mut self, other: &Self) {
+        for (set, items) in self.sets_mut().into_iter().zip(other.sets()) {
+            set.extend(items);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -165,6 +178,8 @@ struct FeedSubscriptions {
     desired: StockSubscriptions,
     confirmed: StockSubscriptions,
     rejected: StockSubscriptions,
+    limited: StockSubscriptions,
+    retry_trades: bool,
     restoring: Option<StockSubscriptions>,
     pending: Option<SubscriptionRequest>,
 }
@@ -186,18 +201,24 @@ impl FeedSubscriptions {
         // Restore previously confirmed subscriptions before retrying uncertain or rejected ones,
         // so an oversized batch cannot prevent healthy subscriptions from resuming.
         let confirmed = std::mem::take(&mut self.confirmed);
-        self.restoring.get_or_insert(confirmed);
-        self.desired = desired;
-        self.rejected = StockSubscriptions::default();
-        self.pending = None;
+        *self = Self {
+            desired,
+            restoring: self.restoring.take().or(Some(confirmed)),
+            ..Self::default()
+        };
     }
 
     fn next_request(&mut self) -> Option<SubscriptionRequest> {
         use SubscriptionAction::{Subscribe, Unsubscribe};
 
+        // Demand can shrink before the rejection arrives, even with no live symbols to release
+        if !self.limited.is_subset(&self.desired) {
+            self.limited = StockSubscriptions::default();
+        }
         let desired = self.desired.sets();
         let confirmed = self.confirmed.sets();
         let rejected = self.rejected.sets();
+        let limited = self.limited.sets();
         let mut symbols = StockSubscriptions::default();
         if let Some(restoring) = &self.restoring {
             for (i, set) in symbols.sets_mut().into_iter().enumerate() {
@@ -221,9 +242,18 @@ impl FeedSubscriptions {
                 set.extend(
                     to[i]
                         .difference(from[i])
-                        .filter(|symbol| !rejected[i].contains(symbol))
+                        .filter(|symbol| {
+                            !rejected[i].contains(symbol) && !limited[i].contains(symbol)
+                        })
                         .copied(),
                 );
+            }
+            // Keep a trade retry separate even if new quotes arrived during the failed request
+            if action == Subscribe
+                && std::mem::take(&mut self.retry_trades)
+                && !symbols.trades.is_empty()
+            {
+                symbols.quotes.clear();
             }
             if !symbols.is_empty() {
                 return Some(SubscriptionRequest { action, symbols });
@@ -235,8 +265,22 @@ impl FeedSubscriptions {
     fn handle_response(&mut self, feed: &str, response: SubscriptionResponse) {
         let pending = self.pending.take();
         let acknowledged = matches!(response, SubscriptionResponse::Confirmed(_));
+        let limited = matches!(response, SubscriptionResponse::Rejected { code: 405 });
+        let options = matches!(feed, "opra" | "indicative");
         match response {
-            SubscriptionResponse::Confirmed(confirmed) => self.confirmed = confirmed,
+            SubscriptionResponse::Confirmed(confirmed) => {
+                if !self.limited.is_empty() {
+                    let released = if options {
+                        !self.confirmed.quotes.is_subset(&confirmed.quotes)
+                    } else {
+                        !self.confirmed.is_subset(&confirmed)
+                    };
+                    if released {
+                        self.limited = StockSubscriptions::default();
+                    }
+                }
+                self.confirmed = confirmed;
+            }
             SubscriptionResponse::Rejected { code } => {
                 log::warn!("Alpaca {feed} subscription request {pending:?} rejected (code {code})");
             }
@@ -246,6 +290,15 @@ impl FeedSubscriptions {
 
         let adding = request.action == SubscriptionAction::Subscribe;
         let mut failed = request.symbols;
+        if adding && limited {
+            // A 405 rejects the entire frame. Options limit quotes, so let trades go separately.
+            if options && !failed.quotes.is_empty() {
+                self.retry_trades = !failed.trades.is_empty();
+                failed.trades.clear();
+            }
+            self.limited.extend(&failed);
+            return;
+        }
         for (i, symbols) in failed.sets_mut().into_iter().enumerate() {
             let confirmed = self.confirmed.sets()[i];
             let desired = self.desired.sets()[i];
@@ -260,9 +313,7 @@ impl FeedSubscriptions {
                     request.action
                 );
             }
-            for (rejected, failed) in self.rejected.sets_mut().into_iter().zip(failed.sets()) {
-                rejected.extend(failed);
-            }
+            self.rejected.extend(&failed);
         }
     }
 }
@@ -415,7 +466,7 @@ impl StockStream {
         loop {
             if synchronize {
                 synchronize = false;
-                self.synchronize(&mut state).await?;
+                self.synchronize(&mut state, subscriptions).await?;
                 if state.pending.is_some() {
                     deadline
                         .as_mut()
@@ -477,10 +528,18 @@ impl StockStream {
         }
     }
 
-    async fn synchronize(&self, state: &mut FeedSubscriptions) -> anyhow::Result<()> {
+    async fn synchronize(
+        &self,
+        state: &mut FeedSubscriptions,
+        subscriptions: &mut watch::Receiver<StockSubscriptions>,
+    ) -> anyhow::Result<()> {
         let epoch = self.authenticated_epoch;
         if !self.session.is_current(epoch) {
             return Ok(());
+        }
+        // A broker response can win select! while newer demand is already available.
+        if matches!(subscriptions.has_changed(), Ok(true)) {
+            state.set_desired(subscriptions.borrow_and_update().for_feed(self.feed));
         }
         if let Some(request) = state.next_request() {
             match self
@@ -1183,6 +1242,220 @@ mod tests {
         fixture.stop().await;
     }
 
+    #[rstest]
+    fn smaller_batch_retries_only_outstanding_quotes(
+        #[values(false, true)] shrink_before_rejection: bool,
+    ) {
+        let mut state = FeedSubscriptions::default();
+        let mut desired = StockSubscriptions::default();
+        let [first, second, third] = ["AAPL", "MSFT", "SPY"].map(Symbol::from);
+        desired.change(StockChannel::Quotes, [first], true);
+        state.set_desired(desired.clone());
+        state.pending = state.next_request();
+        state.handle_response("iex", SubscriptionResponse::Rejected { code: 409 });
+
+        desired.change(StockChannel::Quotes, [second, third], true);
+        state.set_desired(desired.clone());
+        state.pending = state.next_request();
+        desired.change(StockChannel::Quotes, [second], false);
+        if shrink_before_rejection {
+            state.set_desired(desired.clone());
+        }
+        state.handle_response("iex", SubscriptionResponse::Rejected { code: 405 });
+        if !shrink_before_rejection {
+            assert!(state.next_request().is_none());
+            state.set_desired(desired);
+        }
+        let request = state.next_request().unwrap();
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            subscribe_quotes(&["SPY"])
+        );
+        state.pending = Some(request);
+        state.handle_response("iex", SubscriptionResponse::Rejected { code: 405 });
+        assert!(state.next_request().is_none());
+    }
+
+    #[rstest]
+    fn quote_limit_waits_for_confirmed_release(#[values(false, true)] release_before_error: bool) {
+        let [old, new] = ["AAPL", "SPY"].map(Symbol::from);
+        let mut desired = StockSubscriptions::default();
+        desired.change(StockChannel::Quotes, [old], true);
+        let mut state = FeedSubscriptions {
+            confirmed: desired.clone(),
+            ..Default::default()
+        };
+        desired.change(StockChannel::Quotes, [new], true);
+        state.set_desired(desired.clone());
+        state.pending = state.next_request();
+        desired.change(StockChannel::Quotes, [old], false);
+        if release_before_error {
+            state.set_desired(desired.clone());
+        }
+        state.handle_response("iex", SubscriptionResponse::Rejected { code: 405 });
+        if !release_before_error {
+            state.set_desired(desired);
+        }
+
+        let release = state.next_request().unwrap();
+        assert_eq!(release.action, SubscriptionAction::Unsubscribe);
+        assert_eq!(release.symbols.quotes, BTreeSet::from([old]));
+        state.pending = Some(release);
+        state.handle_response(
+            "iex",
+            SubscriptionResponse::Confirmed(StockSubscriptions::default()),
+        );
+        assert_eq!(
+            serde_json::to_value(state.next_request()).unwrap(),
+            subscribe_quotes(&["SPY"])
+        );
+    }
+
+    #[rstest]
+    fn option_trade_retry_uses_latest_demand_without_new_quotes() {
+        let [old, new] = ["SPY270115C00650000", "SPY270115C00655000"].map(Symbol::from);
+        let mut desired = StockSubscriptions::default();
+        desired.change(StockChannel::Quotes, [old], true);
+        desired.change(StockChannel::Trades, [old, new], true);
+        let mut state = FeedSubscriptions::default();
+        state.set_desired(desired.clone());
+        state.pending = state.next_request();
+        desired.change(StockChannel::Trades, [old], false);
+        desired.change(StockChannel::Quotes, [new], true);
+        state.set_desired(desired);
+        state.handle_response("indicative", SubscriptionResponse::Rejected { code: 405 });
+        let retry = state.next_request().unwrap();
+        assert_eq!(
+            serde_json::to_value(&retry).unwrap(),
+            json!({"action":"subscribe","trades":[new]})
+        );
+        state.pending = Some(retry);
+        let mut confirmed = StockSubscriptions::default();
+        confirmed.change(StockChannel::Trades, [new], true);
+        state.handle_response("indicative", SubscriptionResponse::Confirmed(confirmed));
+        assert_eq!(
+            state.next_request().unwrap().symbols.quotes,
+            BTreeSet::from([new])
+        );
+    }
+
+    #[tokio::test]
+    async fn option_limit_isolates_trades_and_restores_confirmed_demand_first() {
+        let format = WireFormat::MsgPack;
+        let old = "SPY270115C00650000";
+        let new = "SPY270115C00655000";
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (mut fixture, mut socket) = MarketFixture::start(format, "opra").await;
+            fixture.subscriptions.send_modify(|s| {
+                s.change(StockChannel::Quotes, [old.into()], true);
+            });
+            fixture.confirm_quotes(&mut socket, format, old).await;
+            fixture.subscriptions.send_modify(|s| {
+                s.change(StockChannel::Quotes, [new.into()], true);
+                s.change(StockChannel::Trades, [new.into()], true);
+            });
+            let mixed = json!({"action":"subscribe","quotes":[new],"trades":[new]});
+            assert_eq!(receive_market(&mut socket, format).await, mixed);
+            let rejection = json!([{"T":"error","code":405,"msg":"symbol limit exceeded"}]);
+            send_market(&mut socket, format, rejection).await;
+            let trades = json!({"action":"subscribe","trades":[new]});
+            assert_eq!(receive_market(&mut socket, format).await, trades);
+            fixture.subscriptions.send_modify(|s| {
+                s.change(StockChannel::Quotes, [old.into()], false);
+            });
+            let confirmed = json!([{"T":"subscription","quotes":[old],"trades":[new]}]);
+            send_market(&mut socket, format, confirmed).await;
+            assert_eq!(
+                receive_market(&mut socket, format).await,
+                json!({"action":"unsubscribe","quotes":[old]})
+            );
+            let trades_only = json!([{"T":"subscription","quotes":[],"trades":[new]}]);
+            send_market(&mut socket, format, trades_only.clone()).await;
+            assert_eq!(
+                receive_market(&mut socket, format).await,
+                subscribe_quotes(&[new])
+            );
+
+            // Lose the retry acknowledgement and restore the healthy trade stream first
+            drop(socket);
+            let mut socket = accept_market(&fixture.listener, format).await;
+            assert_eq!(receive_market(&mut socket, format).await, trades);
+            send_market(&mut socket, format, trades_only).await;
+            assert_eq!(
+                receive_market(&mut socket, format).await,
+                subscribe_quotes(&[new])
+            );
+            let restored = json!([{"T":"subscription","quotes":[new],"trades":[new]}]);
+            send_market(&mut socket, format, restored).await;
+            send_market(&mut socket, format, quote_update(new)).await;
+            expect_quote(&mut fixture.events, new).await;
+            fixture.stop().await;
+        })
+        .await
+        .expect("Option subscriptions did not recover after a symbol limit rejection");
+    }
+
+    #[rstest]
+    #[case::rotation(WireFormat::Json, "iex", "AAPL", "SPY")]
+    #[case::trade_retry(
+        WireFormat::MsgPack,
+        "opra",
+        "SPY270115C00650000",
+        "SPY270115C00655000"
+    )]
+    #[tokio::test]
+    async fn response_before_watch_notification_uses_latest_demand(
+        #[case] format: WireFormat,
+        #[case] feed: &'static str,
+        #[case] old: &str,
+        #[case] new: &str,
+    ) {
+        let (stream, mut socket, _listener) = MarketFixture::connect(format, feed).await;
+        let mut state = FeedSubscriptions::default();
+        state
+            .desired
+            .change(StockChannel::Quotes, [old.into()], true);
+        let (channel, response, expected) = match format {
+            WireFormat::Json => {
+                state
+                    .confirmed
+                    .change(StockChannel::Quotes, ["MSFT".into()], true);
+                (
+                    StockChannel::Quotes,
+                    SubscriptionResponse::Confirmed(StockSubscriptions::default()),
+                    subscribe_quotes(&[new]),
+                )
+            }
+            WireFormat::MsgPack => {
+                state
+                    .desired
+                    .change(StockChannel::Trades, [old.into()], true);
+                (
+                    StockChannel::Trades,
+                    SubscriptionResponse::Rejected { code: 405 },
+                    json!({"action":"subscribe","trades":[new]}),
+                )
+            }
+        };
+        let (tx, mut rx) = watch::channel(state.desired.clone());
+        state.pending = state.next_request();
+
+        // Both inputs are ready, but the session handles the broker response first.
+        tx.send_modify(|s| {
+            s.change(channel, [old.into()], false);
+            s.change(channel, [new.into()], true);
+        });
+        state.handle_response(feed, response);
+        stream.synchronize(&mut state, &mut rx).await.unwrap();
+        let request =
+            tokio::time::timeout(Duration::from_secs(5), receive_market(&mut socket, format))
+                .await
+                .unwrap();
+        assert_eq!(request, expected);
+        assert!(!rx.has_changed().unwrap());
+        stream.session.disconnect().await;
+    }
+
     struct MarketFixture {
         session: Arc<Session>,
         listener: TcpListener,
@@ -1193,10 +1466,10 @@ mod tests {
     }
 
     impl MarketFixture {
-        async fn start(
+        async fn connect(
             format: WireFormat,
             feed: &'static str,
-        ) -> (Self, WebSocketStream<TcpStream>) {
+        ) -> (StockStream, WebSocketStream<TcpStream>, TcpListener) {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}", listener.local_addr().unwrap());
             let credential = AlpacaCredentials::resolve(
@@ -1210,10 +1483,17 @@ mod tests {
                 StockStream::connect_with_format(&sockets, url, feed, credential, None, format),
                 accept_market(&listener, format),
             );
+            (stream.unwrap(), socket, listener)
+        }
+
+        async fn start(
+            format: WireFormat,
+            feed: &'static str,
+        ) -> (Self, WebSocketStream<TcpStream>) {
+            let (stream, socket, listener) = Self::connect(format, feed).await;
             let (subscriptions, desired) = watch::channel(StockSubscriptions::default());
             let (data_tx, events) = mpsc::unbounded_channel();
             let cancel = CancellationToken::new();
-            let stream = stream.unwrap();
             let session = stream.session.clone();
             let task = tokio::spawn(stream.run(
                 desired,
