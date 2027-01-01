@@ -211,6 +211,10 @@ fn can_compact(order: &OrderAny) -> bool {
 }
 
 impl TrackedOrder {
+    fn awaits_standalone_acceptance(&self) -> bool {
+        !self.accepted && is_standalone(&self.order)
+    }
+
     fn submission_confirmed(&self) -> bool {
         self.accepted
             || !self.fills.is_empty()
@@ -1190,17 +1194,14 @@ impl OrderState {
         }
     }
 
-    /// Binds the first broker ID before testing the reported quantity against known fills.
-    pub(super) fn bind_filled_submission(
+    /// Binds the first execution or close before fill recovery or terminal compaction.
+    pub(super) fn confirm_submission(
         &mut self,
         row: &BrokerOrder,
         report: &OrderStatusReport,
+        emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
-        if report.filled_qty.is_zero()
-            || !row.is_simple()
-            || row.replaces.is_some()
-            || row.replaced_by.is_some()
-        {
+        if !row.confirms_fill_or_close() {
             return Ok(());
         }
         let Some(tracked) = report
@@ -1211,8 +1212,8 @@ impl OrderState {
         };
 
         if tracked.status.is_closed()
-            || tracked.active_venue_id.is_some()
-            || !is_standalone(&tracked.order)
+            || !tracked.awaits_standalone_acceptance()
+            || (report.filled_qty.is_zero() && !tracked.pending_cancel)
         {
             return Ok(());
         }
@@ -1228,7 +1229,14 @@ impl OrderState {
             "Alpaca execution does not match submitted order {}",
             tracked.order.client_order_id(),
         );
-        tracked.set_venue_id(report.venue_order_id, &mut self.index);
+        if tracked.active_venue_id.is_none() {
+            tracked.set_venue_id(report.venue_order_id, &mut self.index);
+        }
+
+        // The engine only synthesizes acceptance for Submitted
+        if tracked.pending_cancel {
+            tracked.accept(report.venue_order_id, report.ts_accepted, emitter);
+        }
         Ok(())
     }
 
@@ -1779,13 +1787,16 @@ impl OrderState {
             return Ok(false);
         }
 
-        let awaiting_acceptance =
-            tracked.active_venue_id.is_none() || awaits_acceptance(tracked.status);
+        let awaiting_acceptance = tracked.active_venue_id.is_none()
+            || awaits_acceptance(tracked.status)
+            || (tracked.status == OrderStatus::PendingCancel
+                && tracked.awaits_standalone_acceptance());
+
         // A held exit can be canceled before it ever becomes active.
         let confirms_acceptance = matches!(update.event.as_str(), "new" | "accepted")
             || update.is_fill()
             || (update.is_cancel_or_expiry()
-                && tracked.order.order_list_id().is_none()
+                && is_standalone(&tracked.order)
                 && update.order.supports_fill_recovery(None));
 
         if awaiting_acceptance && confirms_acceptance {
@@ -1898,7 +1909,7 @@ mod tests {
     use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
     use nautilus_model::{
         enums::{AccountType, ContingencyType, OrderSide, OrderType},
-        events::OrderEventAny,
+        events::{OrderEventAny, OrderEventType},
         identifiers::{AccountId, TraderId},
         orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{Price, Quantity},
@@ -3053,6 +3064,89 @@ mod tests {
         assert_eq!(state.pending_group_root(child), Some(root));
         assert_eq!(state.tracked[&child].status, OrderStatus::Submitted);
         assert_eq!(state.tracked[&root].status, OrderStatus::Accepted);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case("expired")]
+    #[case("filled")]
+    #[case("rejected")]
+    fn early_option_cancel_recovers_only_confirmed_acceptance(#[case] status: &str) {
+        let symbol = "SPY261120C00745000";
+        let (mut state, emitter, mut rx) = execution_rig_for(symbol);
+        let id = ClientOrderId::from("client-id");
+        state.tracked.get_mut(&id).unwrap().pending_cancel = true;
+        let event = if status == "filled" { "fill" } else { status };
+        let mut notice = update(event, status, "venue", id.as_str());
+        notice.order.asset_class = "us_option".into();
+        notice.order.symbol = symbol.into();
+        let fills = if notice.is_fill() {
+            vec![
+                notice
+                    .fill(&emitter, Some(id), notice.ts_event().unwrap())
+                    .unwrap(),
+            ]
+        } else {
+            Vec::new()
+        };
+        let mut recovery = super::super::reconnect_fills::PendingFills::default();
+        recovery
+            .apply(&mut state, &emitter, notice.order, fills.clone())
+            .unwrap();
+        if status != "rejected" {
+            assert!(matches!(rx.try_recv().unwrap(),
+                ExecutionEvent::Order(OrderEventAny::Accepted(event)) if event.client_order_id == id));
+        }
+        assert!(matches!(rx.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, recovered))
+                if report.order_status == parse_order_status(status).unwrap() && recovered == fills));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case("new", "new", None)]
+    #[case("partial_fill", "partially_filled", Some(OrderEventType::Filled))]
+    #[case("fill", "filled", Some(OrderEventType::Filled))]
+    #[case("canceled", "canceled", Some(OrderEventType::Canceled))]
+    #[case("expired", "expired", Some(OrderEventType::Expired))]
+    fn pending_cancel_snapshot_preserves_first_acceptance(
+        #[case] event: &str,
+        #[case] status: &str,
+        #[case] expected: Option<OrderEventType>,
+        #[values(false, true)] released_list_member: bool,
+    ) {
+        let (mut state, emitter, mut rx) = execution_rig();
+        let id = ClientOrderId::from("client-id");
+        let tracked = state.tracked.get_mut(&id).unwrap();
+        tracked.pending_cancel = true;
+        if released_list_member {
+            tracked.order.set_order_list_id("OL-EMULATOR-001".into());
+        }
+
+        let row = update("pending_cancel", "pending_cancel", "venue", id.as_str()).order;
+        let mut recovery = super::super::reconnect_fills::PendingFills::default();
+        recovery
+            .apply(&mut state, &emitter, row, Vec::new())
+            .unwrap();
+        assert!(matches!(rx.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, _))
+                if report.order_status == OrderStatus::PendingCancel));
+        assert!(rx.try_recv().is_err());
+
+        let mut notice = update(event, status, "venue", id.as_str());
+        if event == "partial_fill" {
+            notice.order.filled_qty = Decimal::new(5, 1);
+            notice.qty = Some(notice.order.filled_qty);
+        }
+        state.handle(&notice, &emitter).unwrap();
+        state.handle(&notice, &emitter).unwrap();
+        assert!(matches!(rx.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(accepted))
+                if accepted.client_order_id == id && accepted.venue_order_id.as_str() == "venue"));
+        if let Some(expected) = expected {
+            assert!(matches!(rx.try_recv().unwrap(),
+                ExecutionEvent::Order(event) if event.event_type() == expected));
+        }
         assert!(rx.try_recv().is_err());
     }
 

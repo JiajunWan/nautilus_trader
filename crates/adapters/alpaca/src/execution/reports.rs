@@ -478,6 +478,15 @@ impl BrokerOrder {
         true
     }
 
+    // A pending cancel only confirms acceptance when it includes executions
+    pub(super) fn confirms_fill_or_close(&self) -> bool {
+        self.is_simple()
+            && self.replaces.is_none()
+            && self.replaced_by.is_none()
+            && (matches!(self.status.as_str(), "canceled" | "expired")
+                || (self.filled_qty > Decimal::ZERO && self.status != "rejected"))
+    }
+
     /// A group member has its own executions once its broker UUID is bound.
     pub(super) fn supports_fill_recovery(&self, bound: Option<VenueOrderId>) -> bool {
         let current = bound.is_some_and(|id| id.as_str() == self.id);

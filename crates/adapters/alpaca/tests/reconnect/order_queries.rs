@@ -85,6 +85,134 @@ async fn order_query_reports_cancellation_while_private_stream_reconnects() {
     server.abort();
 }
 
+#[rstest]
+#[case::query(true)]
+#[case::reconnect(false)]
+#[tokio::test]
+async fn first_cancel_confirmation_recovers_acceptance(#[case] query: bool) {
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let strategy = StrategyId::from("PERIODIC-001");
+    let checks = LiveExecutionEngineConfig {
+        reconciliation: false,
+        inflight_check_interval_ms: 0,
+        open_check_interval_secs: None,
+        ..Default::default()
+    };
+    let (mut node, _, mut events) = periodic_node(&http, &ws, strategy, checks);
+    let cache = node.kernel().cache();
+    let id = ClientOrderId::from("LOCAL");
+    let local = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(node.kernel().trader_id())
+        .strategy_id(strategy)
+        .instrument_id(cache_spy(&cache))
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1))
+        .price(Price::from("500.00"))
+        .time_in_force(TimeInForce::Day)
+        .build();
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let mut row = order("BROKER", false);
+    row["client_order_id"] = json!(id.as_str());
+    row["type"] = json!("limit");
+    row["limit_price"] = json!("500.00");
+    row["status"] = json!("canceled");
+    row["submitted_at"] = json!(now.to_rfc3339());
+    row["updated_at"] = json!((now + DurationNanos::from_millis(1)).to_rfc3339());
+    let mut receipt = row.clone();
+    receipt["status"] = json!("pending_new");
+    let (delete, mut deleted) = mpsc::unbounded_channel();
+    let app = periodic_broker(json!([]))
+        .route(
+            "/v2/orders",
+            closed_order(row.clone()).post(async move || Json(receipt)),
+        )
+        .route(
+            "/v2/orders:by_client_order_id",
+            get(async move || Json(row)),
+        )
+        .route(
+            "/v2/orders/BROKER",
+            axum::routing::delete(async move || {
+                delete.send(()).unwrap();
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(|| async { Json(json!([])) }),
+        );
+    let server = tokio::spawn(axum::serve(http, app).into_future());
+    let handle = node.handle();
+    let broker = async {
+        let mut socket = accept_private(&ws).await;
+        wait_until_async(|| async { handle.is_running() }, Duration::from_secs(5)).await;
+        let actor = ActorEntry::<OrderObserver>::find(&strategy.inner()).unwrap();
+        actor
+            .step(|s| {
+                s.submit_order(local, None, Some("ALPACA".into()), None)
+                    .unwrap();
+            })
+            .unwrap();
+        wait_until_async(
+            || async {
+                cache
+                    .borrow()
+                    .order_ref(&id)
+                    .is_some_and(|o| o.status() == OrderStatus::Submitted)
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        actor
+            .step(|s| s.cancel_order(id, None, None).unwrap())
+            .unwrap();
+        deleted.recv().await.unwrap();
+        if query {
+            let pending = cache.borrow().order_owned(&id).unwrap();
+            actor
+                .step(|s| s.query_order(&pending, None, None).unwrap())
+                .unwrap();
+        } else {
+            drop(socket);
+            socket = accept_private(&ws).await;
+        }
+        assert_eq!(
+            events.cancels.recv().await.unwrap().venue_order_id,
+            Some("BROKER".into())
+        );
+        handle.stop();
+        socket
+    };
+    let (result, _socket) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(node.run(), broker)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    let current = cache.borrow().order_owned(&id).unwrap();
+    assert_eq!(current.status(), OrderStatus::Canceled);
+    assert_eq!(current.venue_order_id(), Some("BROKER".into()));
+    assert_eq!(current.ts_accepted(), Some(now));
+    assert_eq!(
+        current
+            .events()
+            .iter()
+            .map(|e| e.event_type())
+            .collect::<Vec<_>>(),
+        [
+            OrderEventType::Initialized,
+            OrderEventType::Submitted,
+            OrderEventType::PendingCancel,
+            OrderEventType::Accepted,
+            OrderEventType::Canceled,
+        ]
+    );
+    node.dispose();
+    server.abort();
+}
+
 fn partial_order(now: UnixNanos) -> Value {
     let mut row = order("TARGET", false);
     row["qty"] = json!("2");

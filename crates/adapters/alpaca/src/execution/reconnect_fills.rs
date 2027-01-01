@@ -202,7 +202,7 @@ impl PendingFills {
         state.confirm_replacement(&order, emitter, None)?;
         let notional = order.is_notional();
         if !notional {
-            state.bind_filled_submission(&order, &report)?;
+            state.confirm_submission(&order, &report, emitter)?;
         }
         let bound = report.client_order_id.and_then(|id| state.venue_for(id));
         let confirms_venue = bound == Some(venue);

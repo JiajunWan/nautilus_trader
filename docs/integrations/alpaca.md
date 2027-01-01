@@ -629,7 +629,8 @@ or single-leg option order is a cancellation or expiry, the client first emits
 `OrderAccepted` using `submitted_at`, falling back to `created_at`. A zero-fill
 order closes immediately. Otherwise, the client recovers any missing executions
 before delivering the terminal event. A later `pending_new` snapshot for the same
-broker ID preserves the earlier acceptance.
+broker ID preserves the earlier acceptance. These rules also apply to standalone
+orders that retain their original list ID after the local emulator releases them.
 
 If a tracked multi-leg parent expires before the client sees an acknowledgement,
 the client emits `OrderAccepted` once using `submitted_at` (or `created_at`),
@@ -719,6 +720,12 @@ If the wait ends without a safe target, the strategy receives
 `OrderCancelDenied` for the unsent command. An ambiguous result after sending
 the DELETE is resolved by order updates or reconciliation. An HTTP 204
 acknowledges the request. The broker's order status confirms cancellation.
+
+If you cancel before the first `OrderAccepted`, a private update, order query
+or reconnect can confirm acceptance while the cancel is still in flight.
+`OrderAccepted` moves the order from `PENDING_CANCEL` to `ACCEPTED`. A subsequent
+partial fill moves it to `PARTIALLY_FILLED`. A new cancel-all request can then
+target the same order again. Wait for the cancellation outcome before retrying.
 
 While an accepted order has a pending cancel, runtime order queries and
 reconnects publish only new fills from a `PartiallyFilled` snapshot. The
@@ -1169,8 +1176,7 @@ An ambiguous cancel response leaves the order outcome to venue evidence. A
 `pending_new` submission receipt alone does not confirm acceptance. If an order
 query or reconnect snapshot first confirms execution of a standalone equity
 or single-leg option order, the client binds the broker order ID and publishes
-acceptance before the fills. This includes orders the local emulator releases
-individually with their original order list ID.
+acceptance before the fills.
 
 On a connected client, order queries and private updates share one recovery
 task per broker order ID. Repeated queries during recovery do not extend its
